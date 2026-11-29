@@ -89,17 +89,18 @@ pub fn ingest_photo_bytes(
     if !dry_run && existing_b2_key.is_none()
         && let Some(client) = b2
     {
-        if let Some(lp) = local_path {
-            client
-                .upload_file(lp, &b2_key)
-                .map_err(|e| e.to_string())?;
+        let upload_res = if let Some(lp) = local_path {
+            client.upload_file(lp, &b2_key)
         } else {
             let tmp_dir = store.orig_cache_dir.join("tmp-upload");
-            client
-                .upload_bytes(bytes, &b2_key, &tmp_dir)
-                .map_err(|e| e.to_string())?;
+            client.upload_bytes(bytes, &b2_key, &tmp_dir)
+        };
+        match upload_res {
+            Ok(()) => archived_b2 = true,
+            Err(e) => {
+                tracing::warn!("B2 upload deferred for {filename} ({b2_key}): {e}");
+            }
         }
-        archived_b2 = true;
     }
 
     let record = AssetRecord {
