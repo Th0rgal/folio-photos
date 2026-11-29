@@ -267,7 +267,7 @@ def buildFrame (rt : Runtime.RuntimeState FolioState) (serifFont : Text.FontHand
     let favBadge := if pinCount > 0 then s!"{favCount} · {pinCount} pin" else toString favCount
     b ← drawSideRow b (if st.navSection == .favorites then rt.semiboldFont else rt.primaryFont) rt.monoFont
           idNavFavorites itemX sy itemW 28 "Favorites" favBadge
-          (st.navSection == .favorites) (hov == some idNavFavorites) (some pal.amber)
+          (st.navSection == .favorites) (hov == some idNavFavorites) (some pal.rose)
           activeBg hoverBg pal.fg pal.fgStrong pal.fgSubtle
     sy := sy + 30
 
@@ -437,7 +437,7 @@ def buildFrame (rt : Runtime.RuntimeState FolioState) (serifFont : Text.FontHand
     let m2X := bodyX + boxW + 12
     b := pushQuad b m2X mY boxW 86 pal.surface 10 1 pal.border
     b ← drawText b rt.primaryFont 10 (m2X + 14) (mY + 22) pal.fgSubtle "OFFLINE FAVORITES"
-    b ← drawText b rt.monoFont 20 (m2X + 14) (mY + 52) pal.amber s!"{st.stats.pinnedFavorites} pinned" "tnum"
+    b ← drawText b rt.monoFont 20 (m2X + 14) (mY + 52) pal.rose s!"{st.stats.pinnedFavorites} pinned" "tnum"
     b ← drawText b rt.monoFont 10 (m2X + 14) (mY + 72) pal.fgMuted (formatBytes st.stats.pinnedBytes) "tnum"
 
     let m3X := bodyX + 2 * (boxW + 12)
@@ -508,8 +508,8 @@ def buildFrame (rt : Runtime.RuntimeState FolioState) (serifFont : Text.FontHand
           if let some t := tileOpt then
             -- Subtle coral-rose Favorite heart badge (top-left, matches Android Monolith UI)
             if t.favorite then
-              b := pushQuad b (tx + 8) (ty + 8) 22 20 0x141414B8 10 1 0xEAE5DC38
-              b ← drawText b rt.semiboldFont 11 (tx + 14) (ty + 22) 0xEF7F8BFF "♥"
+              b := pushQuad b (tx + 8) (ty + 8) 22 22 0x161413C8 11 1 0xEAE5DC38
+              b ← drawText b rt.semiboldFont 11 (tx + 14) (ty + 23) pal.rose "♥"
 
             -- Optional edited indicator pill (rotation/crop)
             if t.hasEdits then
@@ -560,7 +560,7 @@ def buildFrame (rt : Runtime.RuntimeState FolioState) (serifFont : Text.FontHand
     let stageW := max 240 (vw - inspW)
     let vBarH : Int := 52
 
-    -- Top darkroom bar
+    -- Top darkroom bar (calm Monolith frosted darkroom chrome)
     b := pushRRect b 0 0 stageW vBarH drBarBg 0 0 1 0 drBorder
     let vTitle := match curTile with
       | some t =>
@@ -569,55 +569,39 @@ def buildFrame (rt : Runtime.RuntimeState FolioState) (serifFont : Text.FontHand
       | none => "Darkroom"
     b ← drawText b rt.semiboldFont 13 18 31 drFg vTitle
 
-    -- Right-aligned lightbox action controls
+    -- Right-aligned simplified frosted action controls (`♥`, `[`/`]`, `Crop`, `Info`, `Copy`, `×`)
     let mut cx := stageW - 14
-    cx := cx - 44
-    b ← drawButton b rt.primaryFont idViewerClose cx 12 44 28 "Esc"
-          (hov == some idViewerClose) 0x2A1A13FF 0x3D2319FF pal.bad drFg 11 6
-    cx := cx - 54
-    b ← drawButton b rt.primaryFont idViewerInspector cx 12 48 28 "Info"
-          (hov == some idViewerInspector) (if st.inspectorOpen then 0x2C3440FF else drBtnBg) drBtnHov
-          (if st.inspectorOpen then pal.accent else drBorder) (if st.inspectorOpen then pal.accent else drFg) 11 6
-    cx := cx - 54
-    b ← drawButton b rt.primaryFont idViewerCopy cx 12 48 28 "Copy"
-          (hov == some idViewerCopy) drBtnBg drBtnHov drBorder drFg 11 6
-    cx := cx - 44
-    b ← drawButton b rt.monoFont idViewerTag cx 12 38 28 "#Tag"
-          (hov == some idViewerTag) drBtnBg drBtnHov drBorder drMuted 10 6
+    cx := cx - 34
+    b ← drawButton b rt.primaryFont idViewerClose cx 11 34 30 "×"
+          (hov == some idViewerClose) 0x161413C8 0x2B2B30FF 0xEAE5DC30 drFg 15 15
+    cx := cx - 56
+    b ← drawButton b rt.primaryFont idViewerCopy cx 11 48 30 "Copy"
+          (hov == some idViewerCopy) 0x161413C8 drBtnHov 0xEAE5DC30 drFg 11 15
+    cx := cx - 56
+    b ← drawButton b rt.primaryFont idViewerInspector cx 11 48 30 "Info"
+          (hov == some idViewerInspector) (if st.inspectorOpen then 0x252D38FF else 0x161413C8) drBtnHov
+          (if st.inspectorOpen then pal.accent else 0xEAE5DC30) (if st.inspectorOpen then pal.accent else drFg) 11 15
+    cx := cx - 58
+    b ← drawButton b rt.primaryFont idViewerCrop cx 11 50 30 "Crop"
+          (hov == some idViewerCrop) (if st.cropActive then 0x252D38FF else 0x161413C8) drBtnHov
+          (if st.cropActive then pal.accent else 0xEAE5DC30) (if st.cropActive then pal.accent else drFg) 11 15
+    cx := cx - 36
+    b ← drawButton b rt.monoFont idViewerRotateCw cx 11 30 30 "]"
+          (hov == some idViewerRotateCw) 0x161413C8 drBtnHov 0xEAE5DC30 drFg 12 15
+    cx := cx - 34
+    b ← drawButton b rt.monoFont idViewerRotateCcw cx 11 30 30 "["
+          (hov == some idViewerRotateCcw) 0x161413C8 drBtnHov 0xEAE5DC30 drFg 12 15
     cx := cx - 44
     let isFav := curTile.map (·.favorite) |>.getD false
-    b ← drawButton b rt.semiboldFont idViewerFavorite cx 12 38 28 (if isFav then "★" else "☆")
-          (hov == some idViewerFavorite) (if isFav then 0x2E2614FF else drBtnBg) drBtnHov
-          (if isFav then pal.amber else drBorder) (if isFav then pal.amber else drFg) 13 6
-    cx := cx - 54
-    b ← drawButton b rt.primaryFont idViewerCrop cx 12 48 28 "Crop"
-          (hov == some idViewerCrop) (if st.cropActive then 0x2C3440FF else drBtnBg) drBtnHov
-          (if st.cropActive then pal.accent else drBorder) (if st.cropActive then pal.accent else drFg) 11 6
-    cx := cx - 34
-    b ← drawButton b rt.monoFont idViewerRotateCw cx 12 28 28 "]"
-          (hov == some idViewerRotateCw) drBtnBg drBtnHov drBorder drFg 12 6
-    cx := cx - 32
-    b ← drawButton b rt.monoFont idViewerRotateCcw cx 12 28 28 "["
-          (hov == some idViewerRotateCcw) drBtnBg drBtnHov drBorder drFg 12 6
+    b ← drawButton b rt.semiboldFont idViewerFavorite cx 11 36 30 (if isFav then "♥" else "♡")
+          (hov == some idViewerFavorite) (if isFav then 0x2D1B20FF else 0x161413C8) drBtnHov
+          (if isFav then pal.rose else 0xEAE5DC30) (if isFav then pal.rose else drFg) 13 15
 
-    -- Zoom readout (`100%`–`500%`) + prev/next buttons if stage wide enough
-    if cx > 340 then
-      cx := cx - 34
-      b ← drawButton b rt.monoFont idViewerZoomIn cx 12 26 28 "+"
-            (hov == some idViewerZoomIn) drBtnBg drBtnHov drBorder drFg 12 6
-      cx := cx - 52
-      b ← drawButton b rt.monoFont idViewerZoomReset cx 12 48 28 s!"{st.viewerZoomPct}%"
-            (hov == some idViewerZoomReset) drBtnBg drBtnHov drBorder pal.accent 10 6
-      cx := cx - 30
-      b ← drawButton b rt.monoFont idViewerZoomOut cx 12 26 28 "-"
-            (hov == some idViewerZoomOut) drBtnBg drBtnHov drBorder drFg 12 6
-    if cx > 340 then
-      cx := cx - 40
-      b ← drawButton b rt.monoFont idViewerNext cx 12 32 28 "->"
-            (hov == some idViewerNext) drBtnBg drBtnHov drBorder drFg 11 6
-      cx := cx - 36
-      b ← drawButton b rt.monoFont idViewerPrev cx 12 32 28 "<-"
-            (hov == some idViewerPrev) drBtnBg drBtnHov drBorder drFg 11 6
+    -- Quiet zoom pill only when zoomed != 100%
+    if st.viewerZoomPct != 100 && cx > 320 then
+      cx := cx - 56
+      b ← drawButton b rt.monoFont idViewerZoomReset cx 11 48 30 s!"{st.viewerZoomPct}%"
+            (hov == some idViewerZoomReset) 0x161413C8 drBtnHov 0xEAE5DC30 pal.accent 10 15
 
     -- Image stage (centered, aspect-preserving, scaled by `viewerZoomPct`)
     let padV : Int := if st.cropActive then 54 else 28

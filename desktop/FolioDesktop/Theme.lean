@@ -27,6 +27,7 @@ structure Palette where
   good : Color
   accent : Color
   amber : Color
+  rose : Color
   bad : Color
   photoCornerPx : Nat
   deriving DecidableEq, Repr, Inhabited
@@ -46,6 +47,7 @@ def palette : ThemeMode → Palette
       good := 0x199E70FF
       accent := 0x86AEE4FF
       amber := 0xD9B23AFF
+      rose := 0xEF7F8BFF
       bad := 0xE05D5DFF
       photoCornerPx := 4 }
   | .light =>
@@ -62,6 +64,7 @@ def palette : ThemeMode → Palette
       good := 0x10855BFF
       accent := 0x2D6FD1FF
       amber := 0xC98500FF
+      rose := 0xD4586AFF
       bad := 0xC0283AFF
       photoCornerPx := 4 }
 
