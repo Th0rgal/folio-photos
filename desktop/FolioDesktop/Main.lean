@@ -489,7 +489,8 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
         (m, none)
     else
       let limit := (rt.scrollRegions.find? (·.id == Ui.idGridScroll)).map (·.limitY) |>.getD 0
-      let step := dy * 6
+      -- Smooth 1:1 natural touchpad scroll gain
+      let step := dy * 3
       let nextInt := Int.ofNat st.scrollYSub + step
       let clamped := if nextInt < 0 then 0 else min limit nextInt.toNat
       if clamped == st.scrollYSub then (m, none)

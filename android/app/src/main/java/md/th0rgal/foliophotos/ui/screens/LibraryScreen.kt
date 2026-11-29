@@ -25,6 +25,7 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -38,20 +39,29 @@ import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import coil.Coil
+import coil.request.ImageRequest
+import coil.size.Precision
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.withContext
 import md.th0rgal.foliophotos.data.FolioRepository
 import md.th0rgal.foliophotos.data.HubHealth
 import md.th0rgal.foliophotos.data.LibraryFilter
@@ -121,6 +131,58 @@ fun LibraryScreen(
     }
     val orderedVisibleAssets = remember(groupedByMonth) {
         groupedByMonth.flatMap { it.value }
+    }
+    val indexBySha = remember(orderedVisibleAssets) {
+        HashMap<String, Int>(orderedVisibleAssets.size * 2).apply {
+            orderedVisibleAssets.forEachIndexed { idx, asset -> put(asset.sha256, idx) }
+        }
+    }
+
+    // Resolve thumbnail file/URL paths off the main scroll thread once when asset list changes
+    var thumbModels by remember { mutableStateOf<Map<String, Pair<Any, Boolean>>>(emptyMap()) }
+    LaunchedEffect(orderedVisibleAssets) {
+        thumbModels = withContext(Dispatchers.IO) {
+            HashMap<String, Pair<Any, Boolean>>(orderedVisibleAssets.size * 2).apply {
+                for (a in orderedVisibleAssets) {
+                    val m = repo.resolveThumbnailModel(a)
+                    val baked = repo.isViewerModelAlreadyEdited(a, m)
+                    put(a.sha256, m to baked)
+                }
+            }
+        }
+    }
+
+    val gridState = rememberLazyGridState()
+    val context = LocalContext.current
+
+    // Directional prefetcher: enqueue 18 upcoming 320px thumbnails into Coil RAM cache ahead of scroll
+    LaunchedEffect(gridState, orderedVisibleAssets, thumbModels) {
+        if (orderedVisibleAssets.isEmpty() || thumbModels.isEmpty()) return@LaunchedEffect
+        val imageLoader = Coil.imageLoader(context)
+        snapshotFlow {
+            gridState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+        }
+            .distinctUntilChanged()
+            .collect { lastVisibleItemIndex ->
+                val approxAssetIdx = lastVisibleItemIndex.coerceIn(0, orderedVisibleAssets.lastIndex)
+                val endIdx = (approxAssetIdx + 18).coerceAtMost(orderedVisibleAssets.lastIndex)
+                for (i in approxAssetIdx..endIdx) {
+                    val a = orderedVisibleAssets[i]
+                    val model = thumbModels[a.sha256]?.first ?: continue
+                    val cacheKey = "t320_${a.sha256}_${a.editSignature}"
+                    imageLoader.enqueue(
+                        ImageRequest.Builder(context)
+                            .data(model)
+                            .size(320, 320)
+                            .precision(Precision.INEXACT)
+                            .allowHardware(true)
+                            .allowRgb565(true)
+                            .memoryCacheKey(cacheKey)
+                            .diskCacheKey(cacheKey)
+                            .build(),
+                    )
+                }
+            }
     }
 
     val counts = remember(assets) {
@@ -312,6 +374,7 @@ fun LibraryScreen(
         } else {
             LazyVerticalGrid(
                 columns = GridCells.Fixed(3),
+                state = gridState,
                 modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(
                     start = 12.dp,
@@ -325,6 +388,7 @@ fun LibraryScreen(
                 groupedByMonth.forEach { (monthKey, monthAssets) ->
                     item(
                         key = "header_$monthKey",
+                        contentType = "header",
                         span = { GridItemSpan(3) },
                     ) {
                         Row(
@@ -350,21 +414,24 @@ fun LibraryScreen(
                     items(
                         items = monthAssets,
                         key = { it.sha256 },
+                        contentType = { "photo" },
                     ) { asset ->
-                        val model = remember(asset.sha256, asset.pinnedLocalPath) {
+                        val resolved = thumbModels[asset.sha256]
+                        val model = resolved?.first ?: remember(asset.sha256, asset.pinnedLocalPath) {
                             repo.resolveThumbnailModel(asset)
                         }
-                        val alreadyBaked = remember(asset.sha256, model) {
-                            repo.isViewerModelAlreadyEdited(asset, model)
+                        val alreadyBaked = resolved?.second ?: false
+                        val openTile = remember(asset.sha256, indexBySha) {
+                            {
+                                val idx = indexBySha[asset.sha256] ?: 0
+                                onOpenPhoto(orderedVisibleAssets, idx)
+                            }
                         }
                         PhotoGridTile(
                             asset = asset,
                             imageModel = model,
                             alreadyMaterialized = alreadyBaked,
-                            onClick = {
-                                val idx = orderedVisibleAssets.indexOfFirst { it.sha256 == asset.sha256 }.coerceAtLeast(0)
-                                onOpenPhoto(orderedVisibleAssets, idx)
-                            },
+                            onClick = openTile,
                         )
                     }
                 }

@@ -478,14 +478,15 @@ def buildFrame (rt : Runtime.RuntimeState FolioState) (serifFont : Text.FontHand
           let labelEstW : Int := (hdr.label.length : Int) * 10 + 18
           b ← drawText b rt.monoFont 10 (bodyX + labelEstW) (hy + 25) pal.fgSubtle countTxt "tnum"
 
-      -- Placed justified photo tiles
+      -- Placed justified photo tiles (O(1) array indexing for 120 Hz scroll)
+      let visArr := vis.toArray
       for p in gridRes.tiles do
         let tx : Int := bodyX + (p.x : Int)
         let ty : Int := bodyY + (p.y : Int) - scrollPx
         let tw : Int := p.w
         let th : Int := p.h
         if ty + th >= bodyY - 24 && ty <= bodyY + bodyH + 24 then
-          let tileOpt := vis[p.tileIdx]?
+          let tileOpt := visArr[p.tileIdx]?
           let tileEnt : EntityId := idTileBase + p.tileIdx
           let isHov := hov == some tileEnt
 
@@ -505,10 +506,10 @@ def buildFrame (rt : Runtime.RuntimeState FolioState) (serifFont : Text.FontHand
             b := pushHit b tileEnt tx hitY0 tw (hitY1 - hitY0)
 
           if let some t := tileOpt then
-            -- Subtle amber Favorite star badge (top-left)
+            -- Subtle coral-rose Favorite heart badge (top-left, matches Android Monolith UI)
             if t.favorite then
-              b := pushQuad b (tx + 8) (ty + 8) 22 20 0x0B0B0CCC 5
-              b ← drawText b rt.semiboldFont 12 (tx + 14) (ty + 22) pal.amber "★"
+              b := pushQuad b (tx + 8) (ty + 8) 22 20 0x141414B8 10 1 0xEAE5DC38
+              b ← drawText b rt.semiboldFont 11 (tx + 14) (ty + 22) 0xEF7F8BFF "♥"
 
             -- Optional edited indicator pill (rotation/crop)
             if t.hasEdits then

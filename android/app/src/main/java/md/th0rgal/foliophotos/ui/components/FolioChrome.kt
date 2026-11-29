@@ -2,6 +2,7 @@ package md.th0rgal.foliophotos.ui.components
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
@@ -36,6 +37,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
+import coil.size.Precision
 import dev.chrisbanes.haze.HazeState
 import dev.chrisbanes.haze.HazeStyle
 import dev.chrisbanes.haze.HazeTint
@@ -333,6 +335,19 @@ fun PhotoGridTile(
     val c = FolioThemeTokens.colors
     val context = LocalContext.current
     val rot = if (alreadyMaterialized) 0f else asset.rotateCw.toFloat()
+    val request = remember(asset.sha256, asset.editSignature, imageModel) {
+        val cacheKey = "t320_${asset.sha256}_${asset.editSignature}"
+        ImageRequest.Builder(context)
+            .data(imageModel)
+            .size(320, 320)
+            .precision(Precision.INEXACT)
+            .allowHardware(true)
+            .allowRgb565(true)
+            .memoryCacheKey(cacheKey)
+            .diskCacheKey(cacheKey)
+            .crossfade(false)
+            .build()
+    }
 
     Box(
         modifier = modifier
@@ -340,18 +355,19 @@ fun PhotoGridTile(
             .clip(RoundedCornerShape(6.dp))
             .background(c.elevated)
             .border(0.5.dp, c.hairline, RoundedCornerShape(6.dp))
-            .orbPressClickable(onClick = onClick),
+            .clickable(onClick = onClick),
     ) {
         AsyncImage(
-            model = ImageRequest.Builder(context)
-                .data(imageModel)
-                .crossfade(140)
-                .build(),
+            model = request,
             contentDescription = asset.filename,
             contentScale = ContentScale.Crop,
-            modifier = Modifier
-                .fillMaxSize()
-                .graphicsLayer { rotationZ = rot },
+            modifier = if (rot == 0f) {
+                Modifier.fillMaxSize()
+            } else {
+                Modifier
+                    .fillMaxSize()
+                    .graphicsLayer { rotationZ = rot }
+            },
         )
 
         // Subtle frosted top-left heart badge when liked
