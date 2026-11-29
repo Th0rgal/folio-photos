@@ -14,10 +14,10 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.AutoAwesomeMosaic
 import androidx.compose.material.icons.rounded.CloudDone
+import androidx.compose.material.icons.rounded.Favorite
+import androidx.compose.material.icons.rounded.FavoriteBorder
 import androidx.compose.material.icons.rounded.PhotoLibrary
-import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -51,55 +51,79 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-val MonolithFrostedHairline = Color(0xFFEAE5DC).copy(alpha = 0.22f)
+val MonolithHeartRose = Color(0xFFEF7F8B)
+val MonolithFrostedHairline = Color(0xFFEAE5DC).copy(alpha = 0.20f)
+val MonolithFrostedHairlineLight = Color(0xFF171614).copy(alpha = 0.12f)
 
 /**
- * Real-time Haze frosted-glass pill matching Fuji Bridge's Monolith chrome:
- * `#131110` translucent glass (56% tint, 24dp blur, 0.04 noise) + 1dp warm stone `0xFFEAE5DC` (22%) hairline.
+ * Light, subtle Monolith-native real-time Haze frosted-glass pill:
+ * - Dark glass: `#161413` @ 48% tint + 22dp haze blur + 0.75dp warm stone hairline (`0xFFEAE5DC` @ 20%)
+ * - Light glass: `#FBFAF6` @ 64% tint + 22dp haze blur + 0.75dp ink hairline (`0xFF171614` @ 12%)
  */
 @Composable
 fun FrostedGlassPill(
-    hazeState: HazeState,
+    hazeState: HazeState? = null,
     modifier: Modifier = Modifier,
     cornerRadius: Dp = 999.dp,
-    borderColor: Color = MonolithFrostedHairline,
+    darkGlass: Boolean = true,
+    borderColor: Color? = null,
     content: @Composable () -> Unit,
 ) {
     val shape = RoundedCornerShape(cornerRadius)
-    val style = remember {
+    val darkStyle = remember {
         HazeStyle(
-            backgroundColor = Color(0xFF131110),
-            tint = HazeTint(Color(0xFF131110).copy(alpha = 0.56f)),
-            blurRadius = 24.dp,
-            noiseFactor = 0.04f,
+            backgroundColor = Color(0xFF161413),
+            tint = HazeTint(Color(0xFF161413).copy(alpha = 0.48f)),
+            blurRadius = 22.dp,
+            noiseFactor = 0.03f,
         )
     }
-    Box(
-        modifier = modifier
+    val lightStyle = remember {
+        HazeStyle(
+            backgroundColor = Color(0xFFFBFAF6),
+            tint = HazeTint(Color(0xFFFBFAF6).copy(alpha = 0.64f)),
+            blurRadius = 22.dp,
+            noiseFactor = 0.02f,
+        )
+    }
+    val resolvedBorder = borderColor ?: if (darkGlass) MonolithFrostedHairline else MonolithFrostedHairlineLight
+    val surfaceModifier = if (hazeState != null) {
+        Modifier
             .clip(shape)
-            .hazeEffect(state = hazeState, style = style)
-            .border(1.dp, borderColor, shape),
-    ) {
+            .hazeEffect(state = hazeState, style = if (darkGlass) darkStyle else lightStyle)
+            .border(0.75.dp, resolvedBorder, shape)
+    } else {
+        Modifier
+            .clip(shape)
+            .background(
+                if (darkGlass) Color(0xFF161413).copy(alpha = 0.52f)
+                else Color(0xFFFBFAF6).copy(alpha = 0.68f),
+            )
+            .border(0.75.dp, resolvedBorder, shape)
+    }
+    Box(modifier = modifier.then(surfaceModifier)) {
         content()
     }
 }
 
 @Composable
 fun FrostedCircleButton(
-    hazeState: HazeState,
+    hazeState: HazeState? = null,
     icon: ImageVector,
     contentDescription: String,
     modifier: Modifier = Modifier,
     size: Dp = 42.dp,
     iconSize: Dp = 20.dp,
-    tint: Color = Color(0xFFF4F4F5),
-    borderColor: Color = MonolithFrostedHairline,
+    darkGlass: Boolean = true,
+    tint: Color = if (darkGlass) Color(0xFFF4F4F5) else Color(0xFF171614),
+    borderColor: Color? = null,
     enabled: Boolean = true,
     onClick: () -> Unit,
 ) {
     FrostedGlassPill(
         hazeState = hazeState,
         cornerRadius = 999.dp,
+        darkGlass = darkGlass,
         borderColor = borderColor,
         modifier = modifier
             .size(size)
@@ -125,67 +149,49 @@ fun FolioBottomPillBar(
     hazeState: HazeState? = null,
 ) {
     val c = FolioThemeTokens.colors
-    val pillShape = RoundedCornerShape(999.dp)
-    val darkHazeStyle = remember {
-        HazeStyle(
-            backgroundColor = Color(0xFF131110),
-            tint = HazeTint(Color(0xFF131110).copy(alpha = 0.58f)),
-            blurRadius = 24.dp,
-            noiseFactor = 0.04f,
-        )
-    }
-    val lightHazeStyle = remember {
-        HazeStyle(
-            backgroundColor = Color(0xFFF3F1EB),
-            tint = HazeTint(Color(0xFFF3F1EB).copy(alpha = 0.72f)),
-            blurRadius = 24.dp,
-            noiseFactor = 0.03f,
-        )
-    }
-    val borderColor = if (c.isDark) MonolithFrostedHairline else c.pillBorder
-    val pillSurfaceModifier = if (hazeState != null) {
-        Modifier
-            .clip(pillShape)
-            .hazeEffect(state = hazeState, style = if (c.isDark) darkHazeStyle else lightHazeStyle)
-            .border(1.dp, borderColor, pillShape)
-    } else {
-        Modifier
-            .clip(pillShape)
-            .background(if (c.isDark) Color(0xD6131110) else c.pillBackground)
-            .border(1.dp, borderColor, pillShape)
-    }
-
-    Row(
-        modifier = modifier
-            .then(pillSurfaceModifier)
-            .padding(horizontal = 6.dp, vertical = 5.dp),
-        horizontalArrangement = Arrangement.spacedBy(4.dp),
-        verticalAlignment = Alignment.CenterVertically,
+    FrostedGlassPill(
+        hazeState = hazeState,
+        cornerRadius = 999.dp,
+        darkGlass = c.isDark,
+        modifier = modifier,
     ) {
-        PillTabItem(
-            label = FolioTab.LIBRARY.label,
-            icon = Icons.Rounded.PhotoLibrary,
-            selected = activeTab == FolioTab.LIBRARY,
-            badge = null,
-            colors = c,
-            onClick = { onSelect(FolioTab.LIBRARY) },
-        )
-        PillTabItem(
-            label = FolioTab.FAVORITES.label,
-            icon = Icons.Rounded.Star,
-            selected = activeTab == FolioTab.FAVORITES,
-            badge = favoritesCount.takeIf { it > 0 }?.toString(),
-            colors = c,
-            onClick = { onSelect(FolioTab.FAVORITES) },
-        )
-        PillTabItem(
-            label = FolioTab.VAULT.label,
-            icon = Icons.Rounded.CloudDone,
-            selected = activeTab == FolioTab.VAULT,
-            badge = null,
-            colors = c,
-            onClick = { onSelect(FolioTab.VAULT) },
-        )
+        Row(
+            modifier = Modifier.padding(horizontal = 5.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            PillTabItem(
+                label = FolioTab.LIBRARY.label,
+                icon = Icons.Rounded.PhotoLibrary,
+                selected = activeTab == FolioTab.LIBRARY,
+                badge = null,
+                accentTint = null,
+                colors = c,
+                onClick = { onSelect(FolioTab.LIBRARY) },
+            )
+            PillTabItem(
+                label = FolioTab.FAVORITES.label,
+                icon = if (activeTab == FolioTab.FAVORITES || favoritesCount > 0) {
+                    Icons.Rounded.Favorite
+                } else {
+                    Icons.Rounded.FavoriteBorder
+                },
+                selected = activeTab == FolioTab.FAVORITES,
+                badge = favoritesCount.takeIf { it > 0 }?.toString(),
+                accentTint = if (activeTab == FolioTab.FAVORITES || favoritesCount > 0) MonolithHeartRose else null,
+                colors = c,
+                onClick = { onSelect(FolioTab.FAVORITES) },
+            )
+            PillTabItem(
+                label = FolioTab.VAULT.label,
+                icon = Icons.Rounded.CloudDone,
+                selected = activeTab == FolioTab.VAULT,
+                badge = null,
+                accentTint = null,
+                colors = c,
+                onClick = { onSelect(FolioTab.VAULT) },
+            )
+        }
     }
 }
 
@@ -195,30 +201,60 @@ private fun PillTabItem(
     icon: ImageVector,
     selected: Boolean,
     badge: String?,
+    accentTint: Color?,
     colors: FolioColors,
     onClick: () -> Unit,
 ) {
-    val bg = if (selected) colors.ink else Color.Transparent
-    val fg = if (selected) colors.canvas else colors.muted
+    val selectedBg = if (colors.isDark) {
+        Color(0xFFEAE5DC).copy(alpha = 0.14f)
+    } else {
+        Color(0xFF171614).copy(alpha = 0.08f)
+    }
+    val selectedBorder = if (colors.isDark) {
+        Color(0xFFEAE5DC).copy(alpha = 0.18f)
+    } else {
+        Color(0xFF171614).copy(alpha = 0.10f)
+    }
+    val fg = if (selected) {
+        colors.ink
+    } else if (colors.isDark) {
+        Color(0xFFD2CBC0).copy(alpha = 0.72f)
+    } else {
+        colors.muted
+    }
+    val iconTint = when {
+        accentTint != null && selected -> accentTint
+        accentTint != null -> accentTint.copy(alpha = 0.85f)
+        else -> fg
+    }
+    val shape = RoundedCornerShape(999.dp)
     Row(
         modifier = Modifier
-            .clip(RoundedCornerShape(999.dp))
-            .background(bg)
+            .clip(shape)
+            .then(
+                if (selected) {
+                    Modifier
+                        .background(selectedBg)
+                        .border(0.5.dp, selectedBorder, shape)
+                } else {
+                    Modifier
+                },
+            )
             .orbPressClickable(onClick = onClick)
-            .padding(horizontal = 14.dp, vertical = 9.dp),
+            .padding(horizontal = 13.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
     ) {
         Icon(
             imageVector = icon,
             contentDescription = label,
-            tint = if (selected) fg else if (label == "Favorites" && badge != null) colors.amber else fg,
+            tint = iconTint,
             modifier = Modifier.size(16.dp),
         )
         Text(
             text = label,
             fontFamily = FolioBodySans,
-            fontSize = 13.sp,
+            fontSize = 12.sp,
             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
             color = fg,
             maxLines = 1,
@@ -227,9 +263,9 @@ private fun PillTabItem(
             Text(
                 text = badge,
                 style = folioMonoStyle(
-                    size = 10.sp,
+                    size = 9.5.sp,
                     weight = FontWeight.Medium,
-                    color = if (selected) colors.canvas.copy(alpha = 0.78f) else colors.muted,
+                    color = fg.copy(alpha = 0.72f),
                 ),
             )
         }
@@ -244,31 +280,42 @@ fun SourceFilterPill(
     onClick: () -> Unit,
 ) {
     val c = FolioThemeTokens.colors
+    val shape = RoundedCornerShape(999.dp)
+    val bg = when {
+        selected && c.isDark -> Color(0xFFEAE5DC).copy(alpha = 0.15f)
+        selected && !c.isDark -> Color(0xFF171614).copy(alpha = 0.09f)
+        c.isDark -> Color(0xFF161413).copy(alpha = 0.42f)
+        else -> Color(0xFFFBFAF6).copy(alpha = 0.60f)
+    }
+    val border = when {
+        selected && c.isDark -> Color(0xFFEAE5DC).copy(alpha = 0.30f)
+        selected && !c.isDark -> Color(0xFF171614).copy(alpha = 0.22f)
+        c.isDark -> MonolithFrostedHairline
+        else -> MonolithFrostedHairlineLight
+    }
     Row(
         modifier = Modifier
-            .clip(RoundedCornerShape(999.dp))
-            .background(if (selected) c.ink else c.surface)
-            .border(1.dp, if (selected) c.ink else c.hairline, RoundedCornerShape(999.dp))
+            .clip(shape)
+            .background(bg)
+            .border(0.75.dp, border, shape)
             .orbPressClickable(onClick = onClick)
-            .padding(horizontal = 11.dp, vertical = 6.dp),
+            .padding(horizontal = 12.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(5.dp),
     ) {
         Text(
             text = label,
-            style = folioMonoStyle(
-                size = 10.sp,
-                weight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                color = if (selected) c.canvas else c.muted,
-                letterSpacing = 0.8.sp,
-            ),
+            fontFamily = FolioBodySans,
+            fontSize = 12.5.sp,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+            color = if (selected) c.ink else c.muted,
         )
         if (count != null && count > 0) {
             Text(
                 text = count.toString(),
                 style = folioMonoStyle(
-                    size = 9.5.sp,
-                    color = if (selected) c.canvas.copy(alpha = 0.72f) else c.muted.copy(alpha = 0.78f),
+                    size = 10.sp,
+                    color = if (selected) c.ink.copy(alpha = 0.70f) else c.muted.copy(alpha = 0.72f),
                 ),
             )
         }
@@ -290,9 +337,9 @@ fun PhotoGridTile(
     Box(
         modifier = modifier
             .aspectRatio(1f)
-            .clip(RoundedCornerShape(4.dp))
+            .clip(RoundedCornerShape(6.dp))
             .background(c.elevated)
-            .border(0.5.dp, c.hairline, RoundedCornerShape(4.dp))
+            .border(0.5.dp, c.hairline, RoundedCornerShape(6.dp))
             .orbPressClickable(onClick = onClick),
     ) {
         AsyncImage(
@@ -307,52 +354,37 @@ fun PhotoGridTile(
                 .graphicsLayer { rotationZ = rot },
         )
 
-        // Subtle status dots in bottom corners (quiet Monolith language)
+        // Subtle frosted top-left heart badge when liked
         if (asset.favorite) {
             Box(
                 modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .padding(5.dp)
-                    .size(16.dp)
+                    .align(Alignment.TopStart)
+                    .padding(6.dp)
+                    .size(20.dp)
                     .clip(CircleShape)
-                    .background(Color(0xAA0B0B0C)),
+                    .background(Color(0xFF141414).copy(alpha = 0.52f))
+                    .border(0.5.dp, Color(0xFFEAE5DC).copy(alpha = 0.24f), CircleShape),
                 contentAlignment = Alignment.Center,
             ) {
                 Icon(
-                    imageVector = Icons.Rounded.Star,
+                    imageVector = Icons.Rounded.Favorite,
                     contentDescription = "Favorite",
-                    tint = c.amber,
-                    modifier = Modifier.size(10.dp),
+                    tint = MonolithHeartRose,
+                    modifier = Modifier.size(11.dp),
                 )
             }
         }
 
-        Row(
-            modifier = Modifier
-                .align(Alignment.BottomStart)
-                .padding(5.dp),
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            if (asset.isPinnedOffline || asset.archivedB2) {
-                Box(
-                    modifier = Modifier
-                        .size(6.dp)
-                        .clip(CircleShape)
-                        .background(if (asset.isPinnedOffline) c.green else c.green.copy(alpha = 0.75f))
-                        .border(0.75.dp, Color(0x990B0B0C), CircleShape),
-                )
-            }
-            if (asset.hasRawPair) {
-                Text(
-                    text = "RAW",
-                    style = folioMonoStyle(size = 8.sp, weight = FontWeight.Medium, color = Color(0xFFE6E6E5)),
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(3.dp))
-                        .background(Color(0xA60B0B0C))
-                        .padding(horizontal = 3.5.dp, vertical = 1.dp),
-                )
-            }
+        // Tiny quiet green dot when synced / pinned offline
+        if (asset.isPinnedOffline || asset.archivedB2) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .padding(6.dp)
+                    .size(5.dp)
+                    .clip(CircleShape)
+                    .background(if (asset.isPinnedOffline) c.green else c.green.copy(alpha = 0.75f)),
+            )
         }
     }
 }

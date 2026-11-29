@@ -48,25 +48,21 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.Label
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ChevronLeft
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Crop
+import androidx.compose.material.icons.rounded.Favorite
+import androidx.compose.material.icons.rounded.FavoriteBorder
 import androidx.compose.material.icons.rounded.Rotate90DegreesCw
 import androidx.compose.material.icons.rounded.Share
-import androidx.compose.material.icons.rounded.Star
-import androidx.compose.material.icons.rounded.StarOutline
 import androidx.compose.material.icons.rounded.Tune
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
-import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -106,15 +102,16 @@ import md.th0rgal.foliophotos.data.PhotoAsset
 import md.th0rgal.foliophotos.ui.components.FrostedCircleButton
 import md.th0rgal.foliophotos.ui.components.FrostedGlassPill
 import md.th0rgal.foliophotos.ui.components.MonolithFrostedHairline
+import md.th0rgal.foliophotos.ui.components.MonolithHeartRose
 import md.th0rgal.foliophotos.ui.components.formatBytes
 import md.th0rgal.foliophotos.ui.components.formatCaptureDate
 import md.th0rgal.foliophotos.ui.components.formatExifLine
+import md.th0rgal.foliophotos.ui.components.formatShortDate
 import md.th0rgal.foliophotos.ui.theme.FolioBodySans
-import md.th0rgal.foliophotos.ui.theme.FolioDisplaySerif
-import md.th0rgal.foliophotos.ui.theme.FolioThemeTokens
 import md.th0rgal.foliophotos.ui.theme.ObsidianDarkColors
 import md.th0rgal.foliophotos.ui.theme.folioMonoStyle
 import md.th0rgal.foliophotos.ui.theme.orbPressClickable
+import java.util.Locale
 import kotlin.math.abs
 
 private enum class CropAspect(val label: String, val ratio: Float?) {
@@ -128,12 +125,12 @@ private enum class DragHandle { NONE, TL, TR, BL, BR, MOVE }
 
 /**
  * Full-bleed Monolith / Fuji Bridge frosted-glass swipeable photo viewer:
- * - Real-time Haze source layer with ambient blurred photo backdrop (fades cleanly to neutral #0B0B0C in cropMode)
- * - HorizontalPager across the active filtered/ordered library with pinch-to-zoom & double-tap zoom
- * - Floating FrostedGlassPill top bar, subtle edge chevrons, expandable Recipe/EXIF/B2 card,
- *   interactive crop preset bar, and frosted action dock
+ * - Real-time Haze source layer with ambient blurred photo backdrop
+ * - HorizontalPager across the active library with pinch-to-zoom & double-tap zoom
+ * - Calm 4-control floating frosted dock: Heart · Recipe/Info Pill · Edit (Rotate/Crop) · Share
+ * - Expandable frosted Recipe + EXIF + #Tags + B2 Provenance + Pin Original card
  */
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ViewerScreen(
     repo: FolioRepository,
@@ -146,7 +143,6 @@ fun ViewerScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val dark = ObsidianDarkColors
-    val themeColors = FolioThemeTokens.colors
 
     val safeInitial = initialIndex.coerceIn(0, assets.lastIndex)
     val pagerState = rememberPagerState(initialPage = safeInitial, pageCount = { assets.size })
@@ -165,10 +161,12 @@ fun ViewerScreen(
     var draftCrop by remember(currentAsset.sha256, currentAsset.crop) {
         mutableStateOf(currentAsset.crop ?: CropRect(0.08f, 0.08f, 0.84f, 0.84f))
     }
+    var cropTouched by remember(currentAsset.sha256, currentAsset.crop) {
+        mutableStateOf(currentAsset.crop != null)
+    }
     var selectedAspect by remember(currentAsset.sha256) { mutableStateOf(CropAspect.FREE) }
 
     var infoExpanded by remember { mutableStateOf(false) }
-    var showTagsSheet by remember { mutableStateOf(false) }
     var isSharing by remember { mutableStateOf(false) }
 
     LaunchedEffect(currentAsset.sha256) {
@@ -186,7 +184,6 @@ fun ViewerScreen(
     BackHandler {
         when {
             cropMode -> cropMode = false
-            showTagsSheet -> showTagsSheet = false
             infoExpanded -> infoExpanded = false
             else -> onClose()
         }
@@ -207,7 +204,7 @@ fun ViewerScreen(
                 .fillMaxSize()
                 .hazeSource(state = hazeState),
         ) {
-            // Monolith ambient blurred photo backdrop (transitions cleanly to neutral #0B0B0C in cropMode)
+            // Monolith ambient blurred photo backdrop (transitions cleanly to neutral #0B0B0C in edit mode)
             AnimatedVisibility(
                 visible = !cropMode,
                 enter = fadeIn(tween(220)),
@@ -395,10 +392,13 @@ fun ViewerScreen(
             InteractiveCropOverlay(
                 crop = draftCrop,
                 aspectRatio = selectedAspect.ratio,
-                onCropChange = { draftCrop = it },
+                onCropChange = {
+                    draftCrop = it
+                    cropTouched = true
+                },
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(top = 88.dp, bottom = 196.dp, start = 20.dp, end = 20.dp),
+                    .padding(top = 88.dp, bottom = 204.dp, start = 20.dp, end = 20.dp),
             )
         }
 
@@ -428,7 +428,7 @@ fun ViewerScreen(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         Text(
-                            text = if (cropMode) "Crop & Frame" else currentAsset.stem,
+                            text = if (cropMode) "Edit Frame" else currentAsset.stem,
                             fontFamily = FolioBodySans,
                             color = Color(0xFFF4F4F5),
                             fontSize = 14.sp,
@@ -465,7 +465,7 @@ fun ViewerScreen(
                 FrostedCircleButton(
                     hazeState = hazeState,
                     icon = Icons.Rounded.Close,
-                    contentDescription = if (cropMode) "Cancel crop" else "Close",
+                    contentDescription = if (cropMode) "Cancel edit" else "Close",
                     onClick = { if (cropMode) cropMode = false else onClose() },
                 )
             }
@@ -522,7 +522,7 @@ fun ViewerScreen(
             }
         }
 
-        // Floating Bottom Frosted-Glass Recipe/EXIF/B2 Card or Crop Preset Bar + Action Dock
+        // Floating Bottom Frosted Card (Edit Bar or Recipe/EXIF/Tags Card) + 4-Control Monolith Dock
         AnimatedVisibility(
             visible = chromeVisible || cropMode,
             enter = fadeIn() + slideInVertically { it / 2 },
@@ -531,7 +531,7 @@ fun ViewerScreen(
                 .align(Alignment.BottomCenter)
                 .fillMaxWidth()
                 .navigationBarsPadding()
-                .padding(horizontal = 14.dp, vertical = 14.dp),
+                .padding(horizontal = 16.dp, vertical = 14.dp),
         ) {
             Column(
                 modifier = Modifier
@@ -545,7 +545,7 @@ fun ViewerScreen(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                // Expandable Frosted Crop Preset Bar (Free · 3:2 · 4:5 · 1:1 · Reset · Save)
+                // Inline Frosted Edit Bar: Rotate 90° · Aspect Presets (Free / 3:2 / 4:5 / 1:1) · Reset · Save
                 if (cropMode) {
                     FrostedGlassPill(
                         hazeState = hazeState,
@@ -560,9 +560,39 @@ fun ViewerScreen(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .horizontalScroll(rememberScrollState()),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                horizontalArrangement = Arrangement.spacedBy(7.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
+                                // Rotate 90° pill inside the inline edit bar
+                                Row(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .background(Color(0xFFEAE5DC).copy(alpha = 0.14f))
+                                        .border(0.75.dp, MonolithFrostedHairline, RoundedCornerShape(999.dp))
+                                        .orbPressClickable { draftRotate = (draftRotate + 90) % 360 }
+                                        .padding(horizontal = 11.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Rotate90DegreesCw,
+                                        contentDescription = "Rotate 90°",
+                                        tint = Color(0xFFF4F4F5),
+                                        modifier = Modifier.size(14.dp),
+                                    )
+                                    Text(
+                                        text = "90°",
+                                        style = folioMonoStyle(size = 11.sp, weight = FontWeight.Medium, color = Color(0xFFF4F4F5)),
+                                    )
+                                }
+
+                                Box(
+                                    modifier = Modifier
+                                        .width(1.dp)
+                                        .height(16.dp)
+                                        .background(Color(0xFFEAE5DC).copy(alpha = 0.20f)),
+                                )
+
                                 CropAspect.entries.forEach { aspect ->
                                     val selected = selectedAspect == aspect
                                     Text(
@@ -576,16 +606,17 @@ fun ViewerScreen(
                                             .clip(RoundedCornerShape(999.dp))
                                             .background(
                                                 if (selected) Color(0xFFF4F4F5)
-                                                else Color(0xFFEAE5DC).copy(alpha = 0.12f),
+                                                else Color(0xFFEAE5DC).copy(alpha = 0.10f),
                                             )
                                             .border(
                                                 0.75.dp,
                                                 if (selected) Color(0xFFF4F4F5)
-                                                else Color(0xFFEAE5DC).copy(alpha = 0.22f),
+                                                else MonolithFrostedHairline,
                                                 RoundedCornerShape(999.dp),
                                             )
                                             .orbPressClickable {
                                                 selectedAspect = aspect
+                                                cropTouched = true
                                                 aspect.ratio?.let { r ->
                                                     val cx = draftCrop.x + draftCrop.w / 2f
                                                     val cy = draftCrop.y + draftCrop.h / 2f
@@ -600,7 +631,7 @@ fun ViewerScreen(
                                                     draftCrop = CropRect(nx, ny, nw, nh)
                                                 }
                                             }
-                                            .padding(horizontal = 13.dp, vertical = 6.dp),
+                                            .padding(horizontal = 12.dp, vertical = 6.dp),
                                     )
                                 }
                             }
@@ -618,11 +649,12 @@ fun ViewerScreen(
                                     color = dark.danger,
                                     modifier = Modifier
                                         .clip(RoundedCornerShape(999.dp))
-                                        .background(Color(0xFFEAE5DC).copy(alpha = 0.10f))
+                                        .background(Color(0xFFEAE5DC).copy(alpha = 0.08f))
                                         .border(0.75.dp, dark.danger.copy(alpha = 0.35f), RoundedCornerShape(999.dp))
                                         .orbPressClickable {
                                             draftRotate = 0
                                             draftCrop = CropRect(0f, 0f, 1f, 1f)
+                                            cropTouched = false
                                             selectedAspect = CropAspect.FREE
                                             repo.setEdit(currentAsset.sha256, 0, null)
                                             cropMode = false
@@ -640,7 +672,8 @@ fun ViewerScreen(
                                         .clip(RoundedCornerShape(999.dp))
                                         .background(Color(0xFFF4F4F5))
                                         .orbPressClickable {
-                                            repo.setEdit(currentAsset.sha256, draftRotate, draftCrop.clamped())
+                                            val cropToSave = if (cropTouched) draftCrop.clamped() else null
+                                            repo.setEdit(currentAsset.sha256, draftRotate, cropToSave)
                                             cropMode = false
                                         }
                                         .padding(horizontal = 18.dp, vertical = 8.dp),
@@ -649,98 +682,42 @@ fun ViewerScreen(
                         }
                     }
                 } else if (infoExpanded) {
-                    // Expandable Frosted Fujifilm Recipe + EXIF + Backblaze B2 Provenance Card
+                    // Expandable Frosted Recipe + EXIF + #Tags + B2 Provenance + Pin Original Card
                     FrostedInfoAndRecipeCard(
                         hazeState = hazeState,
                         asset = currentAsset,
+                        onAddTag = { tag -> repo.addTag(currentAsset.sha256, tag) },
+                        onRemoveTag = { tag -> repo.removeTag(currentAsset.sha256, tag) },
                         onTogglePinOriginal = { pin -> repo.setPinOriginal(currentAsset.sha256, pin) },
                     )
                 }
 
-                // Floating Frosted Action Dock
-                val pillLabel = remember(currentAsset) {
-                    currentAsset.recipeFilm?.takeIf { it.isNotBlank() }
-                        ?: currentAsset.recipe?.film?.takeIf { it.isNotBlank() }
-                        ?: formatCompactExifPill(currentAsset)
-                        ?: "Info"
-                }
+                // 4-Control Sleek Monolith Frosted Bottom Dock:
+                // 1. Heart  2. Recipe/Info Pill  3. Edit (Crop/Rotate)  4. Share
+                val pillLabel = remember(currentAsset) { formatInfoPillLabel(currentAsset) }
 
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(7.dp, Alignment.CenterHorizontally),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
                 ) {
-                    // Favorite ★ (warm amber #D9B23A when favorited)
+                    // 1. Clean Minimalist Heart (warm coral-rose #EF7F8B when liked)
                     FrostedCircleButton(
                         hazeState = hazeState,
-                        icon = if (currentAsset.favorite) Icons.Rounded.Star else Icons.Rounded.StarOutline,
-                        contentDescription = if (currentAsset.favorite) "Unfavorite" else "Favorite",
-                        size = 40.dp,
-                        iconSize = 19.dp,
-                        tint = if (currentAsset.favorite) Color(0xFFD9B23A) else Color(0xFFF4F4F5),
+                        icon = if (currentAsset.favorite) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
+                        contentDescription = if (currentAsset.favorite) "Remove favorite" else "Favorite",
+                        size = 42.dp,
+                        iconSize = 20.dp,
+                        tint = if (currentAsset.favorite) MonolithHeartRose else Color(0xFFF4F4F5),
                         borderColor = if (currentAsset.favorite) {
-                            Color(0xFFD9B23A).copy(alpha = 0.45f)
+                            MonolithHeartRose.copy(alpha = 0.45f)
                         } else {
                             MonolithFrostedHairline
                         },
                         onClick = { repo.toggleFavorite(currentAsset.sha256) },
                     )
 
-                    // Rotate 90°
-                    FrostedCircleButton(
-                        hazeState = hazeState,
-                        icon = Icons.Rounded.Rotate90DegreesCw,
-                        contentDescription = "Rotate 90°",
-                        size = 40.dp,
-                        iconSize = 19.dp,
-                        onClick = {
-                            if (cropMode) {
-                                draftRotate = (draftRotate + 90) % 360
-                            } else {
-                                val nextRot = (currentAsset.rotateCw + 90) % 360
-                                draftRotate = nextRot
-                                repo.setEdit(currentAsset.sha256, nextRot, currentAsset.crop)
-                            }
-                        },
-                    )
-
-                    // Crop (highlights in #86AEE4 when active)
-                    val cropHighlighted = cropMode || currentAsset.crop != null
-                    FrostedCircleButton(
-                        hazeState = hazeState,
-                        icon = Icons.Rounded.Crop,
-                        contentDescription = "Crop",
-                        size = 40.dp,
-                        iconSize = 19.dp,
-                        tint = if (cropHighlighted) Color(0xFF86AEE4) else Color(0xFFF4F4F5),
-                        borderColor = if (cropMode) {
-                            Color(0xFF86AEE4).copy(alpha = 0.65f)
-                        } else {
-                            MonolithFrostedHairline
-                        },
-                        onClick = {
-                            if (cropMode) {
-                                cropMode = false
-                            } else {
-                                draftRotate = currentAsset.rotateCw
-                                draftCrop = currentAsset.crop ?: CropRect(0.08f, 0.08f, 0.84f, 0.84f)
-                                cropMode = true
-                            }
-                        },
-                    )
-
-                    // #Tags
-                    FrostedCircleButton(
-                        hazeState = hazeState,
-                        icon = Icons.AutoMirrored.Rounded.Label,
-                        contentDescription = "Tags",
-                        size = 40.dp,
-                        iconSize = 19.dp,
-                        tint = if (currentAsset.tags.isNotEmpty() || showTagsSheet) Color(0xFF86AEE4) else Color(0xFFF4F4F5),
-                        onClick = { showTagsSheet = true },
-                    )
-
-                    // Info / Recipe FrostedGlassPill
+                    // 2. Recipe / Info Frosted Pill
                     FrostedGlassPill(
                         hazeState = hazeState,
                         borderColor = if (infoExpanded) {
@@ -759,9 +736,9 @@ fun ViewerScreen(
                             },
                     ) {
                         Row(
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            horizontalArrangement = Arrangement.spacedBy(7.dp),
                         ) {
                             Icon(
                                 imageVector = Icons.Rounded.Tune,
@@ -773,7 +750,7 @@ fun ViewerScreen(
                                 text = pillLabel,
                                 fontFamily = FolioBodySans,
                                 color = Color(0xFFF4F4F5),
-                                fontSize = 12.5.sp,
+                                fontSize = 13.sp,
                                 fontWeight = FontWeight.Medium,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
@@ -781,13 +758,40 @@ fun ViewerScreen(
                         }
                     }
 
-                    // Share (FileProvider)
+                    // 3. Edit (Crop & Rotate inline frosted bar)
+                    val hasEdit = cropMode || currentAsset.crop != null || currentAsset.rotateCw != 0
+                    FrostedCircleButton(
+                        hazeState = hazeState,
+                        icon = Icons.Rounded.Crop,
+                        contentDescription = "Edit photo",
+                        size = 42.dp,
+                        iconSize = 20.dp,
+                        tint = if (hasEdit) Color(0xFF86AEE4) else Color(0xFFF4F4F5),
+                        borderColor = if (cropMode) {
+                            Color(0xFF86AEE4).copy(alpha = 0.60f)
+                        } else {
+                            MonolithFrostedHairline
+                        },
+                        onClick = {
+                            if (cropMode) {
+                                cropMode = false
+                            } else {
+                                draftRotate = currentAsset.rotateCw
+                                draftCrop = currentAsset.crop ?: CropRect(0.08f, 0.08f, 0.84f, 0.84f)
+                                cropTouched = currentAsset.crop != null
+                                selectedAspect = CropAspect.FREE
+                                cropMode = true
+                            }
+                        },
+                    )
+
+                    // 4. Share (FileProvider)
                     FrostedCircleButton(
                         hazeState = hazeState,
                         icon = Icons.Rounded.Share,
                         contentDescription = "Share photo",
-                        size = 40.dp,
-                        iconSize = 19.dp,
+                        size = 42.dp,
+                        iconSize = 20.dp,
                         tint = if (isSharing) Color(0xFF86AEE4) else Color(0xFFF4F4F5),
                         enabled = !isSharing,
                         onClick = {
@@ -812,22 +816,6 @@ fun ViewerScreen(
             }
         }
     }
-
-    // Tags Chip Editor Sheet
-    if (showTagsSheet) {
-        ModalBottomSheet(
-            onDismissRequest = { showTagsSheet = false },
-            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-            containerColor = themeColors.surface,
-            contentColor = themeColors.ink,
-        ) {
-            TagsEditorSheetContent(
-                asset = currentAsset,
-                onAddTag = { tag -> repo.addTag(currentAsset.sha256, tag) },
-                onRemoveTag = { tag -> repo.removeTag(currentAsset.sha256, tag) },
-            )
-        }
-    }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -835,6 +823,8 @@ fun ViewerScreen(
 private fun FrostedInfoAndRecipeCard(
     hazeState: HazeState,
     asset: PhotoAsset,
+    onAddTag: (String) -> Unit,
+    onRemoveTag: (String) -> Unit,
     onTogglePinOriginal: (Boolean) -> Unit,
 ) {
     val hasRecipe = !asset.recipeFilm.isNullOrBlank() || asset.recipe != null
@@ -856,12 +846,16 @@ private fun FrostedInfoAndRecipeCard(
         }
     }
 
+    var addingTag by remember(asset.sha256) { mutableStateOf(false) }
+    var tagDraft by remember(asset.sha256) { mutableStateOf("") }
+    val tagSuggestions = remember { listOf("travel", "street", "portrait", "fuji", "architecture", "print") }
+
     FrostedGlassPill(
         hazeState = hazeState,
         cornerRadius = 22.dp,
         modifier = Modifier
             .fillMaxWidth()
-            .heightIn(max = 390.dp),
+            .heightIn(max = 420.dp),
     ) {
         Column(
             modifier = Modifier
@@ -897,7 +891,7 @@ private fun FrostedInfoAndRecipeCard(
                 )
             }
 
-            // Fujifilm Recipe Tokens (Fuji Bridge style frosted pill chips)
+            // Fujifilm Recipe Tokens
             if (recipeTokens.isNotEmpty()) {
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -908,11 +902,7 @@ private fun FrostedInfoAndRecipeCard(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(999.dp))
                                 .background(Color(0xFFEAE5DC).copy(alpha = 0.12f))
-                                .border(
-                                    0.75.dp,
-                                    Color(0xFFEAE5DC).copy(alpha = 0.20f),
-                                    RoundedCornerShape(999.dp),
-                                )
+                                .border(0.75.dp, MonolithFrostedHairline, RoundedCornerShape(999.dp))
                                 .padding(horizontal = 10.dp, vertical = 5.dp),
                         ) {
                             Text(
@@ -926,7 +916,159 @@ private fun FrostedInfoAndRecipeCard(
                 }
             }
 
-            HorizontalDivider(color = Color(0xFFEAE5DC).copy(alpha = 0.14f), thickness = 1.dp)
+            HorizontalDivider(color = Color(0xFFEAE5DC).copy(alpha = 0.14f), thickness = 0.75.dp)
+
+            // Inline #Tags Chip Row + Clean "+ Tag" Adder
+            Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
+                Text(
+                    text = "TAGS",
+                    style = folioMonoStyle(
+                        size = 9.5.sp,
+                        weight = FontWeight.Medium,
+                        color = Color(0xFFD2CBC0),
+                        letterSpacing = 1.sp,
+                    ),
+                )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    asset.tags.forEach { tag ->
+                        Row(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(Color(0xFFEAE5DC).copy(alpha = 0.12f))
+                                .border(0.75.dp, MonolithFrostedHairline, RoundedCornerShape(999.dp))
+                                .orbPressClickable { onRemoveTag(tag) }
+                                .padding(horizontal = 10.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        ) {
+                            Text(
+                                text = "#$tag",
+                                style = folioMonoStyle(size = 11.sp, color = Color(0xFFF4F4F5)),
+                            )
+                            Icon(
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = "Remove $tag",
+                                tint = Color(0xFFD2CBC0),
+                                modifier = Modifier.size(12.dp),
+                            )
+                        }
+                    }
+
+                    // "+ Tag" chip
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(
+                                if (addingTag) Color(0xFF86AEE4).copy(alpha = 0.20f)
+                                else Color(0xFFEAE5DC).copy(alpha = 0.08f),
+                            )
+                            .border(
+                                0.75.dp,
+                                if (addingTag) Color(0xFF86AEE4).copy(alpha = 0.50f)
+                                else MonolithFrostedHairline,
+                                RoundedCornerShape(999.dp),
+                            )
+                            .orbPressClickable { addingTag = !addingTag }
+                            .padding(horizontal = 10.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Icon(
+                            imageVector = if (addingTag) Icons.Rounded.Close else Icons.Rounded.Add,
+                            contentDescription = "Add tag",
+                            tint = Color(0xFF86AEE4),
+                            modifier = Modifier.size(13.dp),
+                        )
+                        Text(
+                            text = if (addingTag) "Done" else "Tag",
+                            fontFamily = FolioBodySans,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = Color(0xFFF0ECE4),
+                        )
+                    }
+                }
+
+                AnimatedVisibility(visible = addingTag) {
+                    Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(Color(0xFF0E0D0C).copy(alpha = 0.55f))
+                                .border(0.75.dp, MonolithFrostedHairline, RoundedCornerShape(12.dp))
+                                .padding(horizontal = 11.dp, vertical = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Box(modifier = Modifier.weight(1f)) {
+                                if (tagDraft.isEmpty()) {
+                                    Text(
+                                        text = "New #tag…",
+                                        fontFamily = FolioBodySans,
+                                        fontSize = 12.5.sp,
+                                        color = Color(0xFFD2CBC0).copy(alpha = 0.65f),
+                                    )
+                                }
+                                BasicTextField(
+                                    value = tagDraft,
+                                    onValueChange = { tagDraft = it },
+                                    singleLine = true,
+                                    textStyle = TextStyle(
+                                        fontFamily = FolioBodySans,
+                                        fontSize = 13.sp,
+                                        color = Color(0xFFF4F4F5),
+                                    ),
+                                    cursorBrush = SolidColor(Color(0xFFF4F4F5)),
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                            }
+                            Text(
+                                text = "Add",
+                                fontFamily = FolioBodySans,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = Color(0xFF0B0B0C),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .background(Color(0xFFF4F4F5))
+                                    .orbPressClickable {
+                                        if (tagDraft.isNotBlank()) {
+                                            onAddTag(tagDraft)
+                                            tagDraft = ""
+                                        }
+                                    }
+                                    .padding(horizontal = 10.dp, vertical = 4.dp),
+                            )
+                        }
+
+                        val available = tagSuggestions.filter { it !in asset.tags }
+                        if (available.isNotEmpty()) {
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                verticalArrangement = Arrangement.spacedBy(5.dp),
+                            ) {
+                                available.forEach { sug ->
+                                    Text(
+                                        text = "+ #$sug",
+                                        style = folioMonoStyle(size = 10.sp, color = Color(0xFFD2CBC0)),
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(999.dp))
+                                            .background(Color(0xFFEAE5DC).copy(alpha = 0.08f))
+                                            .border(0.75.dp, MonolithFrostedHairline, RoundedCornerShape(999.dp))
+                                            .orbPressClickable { onAddTag(sug) }
+                                            .padding(horizontal = 9.dp, vertical = 4.dp),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            HorizontalDivider(color = Color(0xFFEAE5DC).copy(alpha = 0.14f), thickness = 0.75.dp)
 
             // EXIF Metadata
             Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
@@ -954,18 +1096,18 @@ private fun FrostedInfoAndRecipeCard(
                 }
                 if (asset.rotateCw != 0 || asset.crop != null) {
                     FrostedMetadataRow(
-                        "CRDT Edits",
+                        "Edits",
                         "Rotate ${asset.rotateCw}° · Crop ${if (asset.crop != null) "Active" else "None"}",
                     )
                 }
             }
 
-            HorizontalDivider(color = Color(0xFFEAE5DC).copy(alpha = 0.14f), thickness = 1.dp)
+            HorizontalDivider(color = Color(0xFFEAE5DC).copy(alpha = 0.14f), thickness = 0.75.dp)
 
             // Backblaze B2 Provenance & Offline Vault
             Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
                 Text(
-                    text = "BACKBLAZE B2 PROVENANCE & VAULT",
+                    text = "BACKBLAZE B2 & VAULT",
                     style = folioMonoStyle(
                         size = 9.5.sp,
                         weight = FontWeight.Medium,
@@ -990,7 +1132,7 @@ private fun FrostedInfoAndRecipeCard(
                 )
             }
 
-            HorizontalDivider(color = Color(0xFFEAE5DC).copy(alpha = 0.14f), thickness = 1.dp)
+            HorizontalDivider(color = Color(0xFFEAE5DC).copy(alpha = 0.14f), thickness = 0.75.dp)
 
             // Pin Original (Tier-2) Toggle
             Row(
@@ -1021,7 +1163,7 @@ private fun FrostedInfoAndRecipeCard(
                         checkedThumbColor = Color(0xFF0B0B0C),
                         checkedTrackColor = Color(0xFF199E70),
                         uncheckedThumbColor = Color(0xFFD2CBC0),
-                        uncheckedTrackColor = Color(0xFF131110),
+                        uncheckedTrackColor = Color(0xFF161413),
                         uncheckedBorderColor = Color(0xFFEAE5DC).copy(alpha = 0.25f),
                     ),
                 )
@@ -1053,17 +1195,30 @@ private fun FrostedMetadataRow(label: String, value: String) {
     }
 }
 
+private fun formatInfoPillLabel(asset: PhotoAsset): String {
+    val film = asset.recipeFilm?.takeIf { it.isNotBlank() }
+        ?: asset.recipe?.film?.takeIf { it.isNotBlank() }
+    val exif = formatCompactExifPill(asset)
+    return when {
+        film != null && exif != null -> "$film · $exif"
+        film != null -> film
+        exif != null -> exif
+        else -> formatShortDate(asset.capturedAt).ifBlank { asset.stem }
+    }
+}
+
 private fun formatCompactExifPill(asset: PhotoAsset): String? {
     val bits = mutableListOf<String>()
     asset.focalLengthMm?.let { fl ->
-        bits.add(if (fl % 1f == 0f) "${fl.toInt()}mm" else String.format(java.util.Locale.US, "%.0fmm", fl))
+        bits.add(if (fl % 1f == 0f) "${fl.toInt()}mm" else String.format(Locale.US, "%.0fmm", fl))
     }
     asset.aperture?.let { ap ->
-        bits.add(String.format(java.util.Locale.US, "f/%.1f", ap))
+        bits.add(
+            if (ap % 1f == 0f) "f/${ap.toInt()}" else String.format(Locale.US, "f/%.1f", ap),
+        )
     }
     if (bits.isNotEmpty()) return bits.joinToString(" ")
     asset.iso?.let { return "ISO $it" }
-    asset.cameraModel?.takeIf { it.isNotBlank() }?.let { return it }
     return null
 }
 
@@ -1177,13 +1332,11 @@ private fun InteractiveCropOverlay(
             val h = currentCrop.h * size.height
             val mask = Color(0x9E0B0B0C)
 
-            // Outer darkened mask
             drawRect(mask, Offset(0f, 0f), Size(size.width, t))
             drawRect(mask, Offset(0f, t + h), Size(size.width, (size.height - t - h).coerceAtLeast(0f)))
             drawRect(mask, Offset(0f, t), Size(l, h))
             drawRect(mask, Offset(l + w, t), Size((size.width - l - w).coerceAtLeast(0f), h))
 
-            // Crop frame hairline
             drawRect(
                 color = Color(0xFFE6E6E5),
                 topLeft = Offset(l, t),
@@ -1191,7 +1344,6 @@ private fun InteractiveCropOverlay(
                 style = Stroke(width = 1.5.dp.toPx()),
             )
 
-            // Rule of thirds lines
             val thirdColor = Color(0x55E6E6E5)
             val stroke1 = 0.75.dp.toPx()
             drawLine(thirdColor, Offset(l + w / 3f, t), Offset(l + w / 3f, t + h), stroke1)
@@ -1199,7 +1351,6 @@ private fun InteractiveCropOverlay(
             drawLine(thirdColor, Offset(l, t + h / 3f), Offset(l + w, t + h / 3f), stroke1)
             drawLine(thirdColor, Offset(l, t + 2f * h / 3f), Offset(l + w, t + 2f * h / 3f), stroke1)
 
-            // Corner handles
             val handleR = 6.dp.toPx()
             val corners = listOf(
                 Offset(l, t),
@@ -1212,145 +1363,5 @@ private fun InteractiveCropOverlay(
                 drawCircle(color = Color(0xFF0B0B0C), radius = handleR * 0.45f, center = pt)
             }
         }
-    }
-}
-
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-private fun TagsEditorSheetContent(
-    asset: PhotoAsset,
-    onAddTag: (String) -> Unit,
-    onRemoveTag: (String) -> Unit,
-) {
-    val c = FolioThemeTokens.colors
-    var draft by remember { mutableStateOf("") }
-    val suggestions = remember { listOf("travel", "street", "portrait", "fuji", "architecture", "family", "print") }
-
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .navigationBarsPadding()
-            .padding(horizontal = 20.dp, vertical = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        Text(
-            text = "Tags",
-            fontFamily = FolioDisplaySerif,
-            fontSize = 24.sp,
-            color = c.ink,
-        )
-
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(12.dp))
-                .background(c.elevated)
-                .border(1.dp, c.hairline, RoundedCornerShape(12.dp))
-                .padding(horizontal = 12.dp, vertical = 9.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Box(modifier = Modifier.weight(1f)) {
-                if (draft.isEmpty()) {
-                    Text(
-                        text = "Add #tag (CRDT synced)…",
-                        fontFamily = FolioBodySans,
-                        fontSize = 13.5.sp,
-                        color = c.muted,
-                    )
-                }
-                BasicTextField(
-                    value = draft,
-                    onValueChange = { draft = it },
-                    singleLine = true,
-                    textStyle = TextStyle(
-                        fontFamily = FolioBodySans,
-                        fontSize = 14.sp,
-                        color = c.ink,
-                    ),
-                    cursorBrush = SolidColor(c.ink),
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            }
-            Box(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(c.ink)
-                    .orbPressClickable {
-                        if (draft.isNotBlank()) {
-                            onAddTag(draft)
-                            draft = ""
-                        }
-                    }
-                    .padding(horizontal = 10.dp, vertical = 6.dp),
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.Add,
-                    contentDescription = "Add tag",
-                    tint = c.canvas,
-                    modifier = Modifier.size(16.dp),
-                )
-            }
-        }
-
-        if (asset.tags.isEmpty()) {
-            Text(
-                text = "No tags yet on ${asset.filename}",
-                fontFamily = FolioBodySans,
-                fontSize = 13.sp,
-                color = c.muted,
-            )
-        } else {
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                asset.tags.forEach { tag ->
-                    Row(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(999.dp))
-                            .background(c.elevated)
-                            .border(1.dp, c.hairline, RoundedCornerShape(999.dp))
-                            .orbPressClickable { onRemoveTag(tag) }
-                            .padding(horizontal = 11.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        Text(
-                            text = "#$tag",
-                            style = folioMonoStyle(size = 11.sp, color = c.ink),
-                        )
-                        Icon(
-                            imageVector = Icons.Rounded.Close,
-                            contentDescription = "Remove $tag",
-                            tint = c.muted,
-                            modifier = Modifier.size(13.dp),
-                        )
-                    }
-                }
-            }
-        }
-
-        Text(
-            text = "QUICK ADD",
-            style = folioMonoStyle(size = 10.sp, color = c.muted, letterSpacing = 1.sp),
-        )
-        FlowRow(
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            suggestions.filter { it !in asset.tags }.forEach { sug ->
-                Text(
-                    text = "+ #$sug",
-                    style = folioMonoStyle(size = 10.5.sp, color = c.secondary),
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(999.dp))
-                        .background(c.canvas)
-                        .border(1.dp, c.hairline, RoundedCornerShape(999.dp))
-                        .orbPressClickable { onAddTag(sug) }
-                        .padding(horizontal = 10.dp, vertical = 5.dp),
-                )
-            }
-        }
-        Spacer(modifier = Modifier.height(10.dp))
     }
 }

@@ -29,18 +29,16 @@ enum class PhotoSource(val wireName: String, val label: String) {
 }
 
 enum class LibraryFilter(val label: String) {
-    ALL("ALL"),
-    FAVORITES("FAVORITES"),
-    FUJI("FUJI"),
-    PHONE("PHONE"),
-    ICLOUD("ICLOUD"),
-    GOOGLE("GOOGLE"),
+    ALL("All"),
+    FUJI("Fuji"),
+    PHONE("Phone"),
+    CLOUD("Cloud"),
 }
 
 enum class FolioTab(val label: String) {
     LIBRARY("Library"),
     FAVORITES("Favorites"),
-    VAULT("Vault"),
+    VAULT("Sync"),
 }
 
 data class CropRect(

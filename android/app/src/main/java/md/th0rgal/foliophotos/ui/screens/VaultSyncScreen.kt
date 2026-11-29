@@ -29,8 +29,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Backup
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.CloudSync
+import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.PhoneAndroid
-import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Switch
@@ -57,6 +57,7 @@ import md.th0rgal.foliophotos.data.FolioRepository
 import md.th0rgal.foliophotos.data.HubHealth
 import md.th0rgal.foliophotos.data.SyncSettings
 import md.th0rgal.foliophotos.data.VaultStats
+import md.th0rgal.foliophotos.ui.components.MonolithHeartRose
 import md.th0rgal.foliophotos.ui.components.formatBytes
 import md.th0rgal.foliophotos.ui.components.formatLastSync
 import md.th0rgal.foliophotos.ui.theme.FolioBodySans
@@ -367,7 +368,7 @@ fun VaultSyncScreen(
                 HorizontalDivider(color = c.hairline, thickness = 1.dp, modifier = Modifier.padding(vertical = 10.dp))
                 VaultToggleRow(
                     title = "Mirror Favorites to Pictures/Folio Favorites",
-                    subtitle = "Exposes edited starred JPEGs to Signal, WhatsApp, Relay, and system pickers.",
+                    subtitle = "Exposes edited favorited JPEGs to Signal, WhatsApp, Relay, and system pickers.",
                     checked = settings.mirrorFavoritesToGallery,
                     onCheckedChange = { checked ->
                         repo.updateSettings { it.copy(mirrorFavoritesToGallery = checked) }
@@ -482,9 +483,9 @@ fun VaultSyncScreen(
                     }
                 }
                 Icon(
-                    imageVector = Icons.Rounded.Star,
+                    imageVector = Icons.Rounded.Favorite,
                     contentDescription = null,
-                    tint = c.amber,
+                    tint = MonolithHeartRose,
                     modifier = Modifier.size(16.dp),
                 )
             }

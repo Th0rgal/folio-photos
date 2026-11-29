@@ -1,7 +1,12 @@
 package md.th0rgal.foliophotos.ui.screens
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -27,10 +32,9 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudOff
+import androidx.compose.material.icons.rounded.FavoriteBorder
 import androidx.compose.material.icons.rounded.PhotoLibrary
-import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
-import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -54,9 +58,11 @@ import md.th0rgal.foliophotos.data.LibraryFilter
 import md.th0rgal.foliophotos.data.PhotoAsset
 import md.th0rgal.foliophotos.data.PhotoSource
 import md.th0rgal.foliophotos.data.VaultStats
+import md.th0rgal.foliophotos.ui.components.FrostedCircleButton
+import md.th0rgal.foliophotos.ui.components.FrostedGlassPill
+import md.th0rgal.foliophotos.ui.components.MonolithHeartRose
 import md.th0rgal.foliophotos.ui.components.PhotoGridTile
 import md.th0rgal.foliophotos.ui.components.SourceFilterPill
-import md.th0rgal.foliophotos.ui.components.formatBytes
 import md.th0rgal.foliophotos.ui.components.formatMonthHeader
 import md.th0rgal.foliophotos.ui.theme.FolioBodySans
 import md.th0rgal.foliophotos.ui.theme.FolioDisplaySerif
@@ -78,21 +84,23 @@ fun LibraryScreen(
     onOpenVaultTab: () -> Unit,
 ) {
     val c = FolioThemeTokens.colors
-    var activeFilter by remember(favoritesMode) {
-        mutableStateOf(if (favoritesMode) LibraryFilter.FAVORITES else LibraryFilter.ALL)
-    }
+    var activeFilter by remember(favoritesMode) { mutableStateOf(LibraryFilter.ALL) }
+    var searchExpanded by remember(favoritesMode) { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
 
     val filtered = remember(assets, activeFilter, searchQuery, favoritesMode) {
         val q = searchQuery.trim().lowercase()
         assets.filter { a ->
-            val favMatch = if (favoritesMode || activeFilter == LibraryFilter.FAVORITES) a.favorite else true
-            val srcMatch = when (activeFilter) {
-                LibraryFilter.ALL, LibraryFilter.FAVORITES -> true
-                LibraryFilter.FUJI -> a.source == PhotoSource.FUJI
-                LibraryFilter.PHONE -> a.source == PhotoSource.PHONE
-                LibraryFilter.ICLOUD -> a.source == PhotoSource.ICLOUD
-                LibraryFilter.GOOGLE -> a.source == PhotoSource.GOOGLE
+            val favMatch = if (favoritesMode) a.favorite else true
+            val srcMatch = if (favoritesMode) {
+                true
+            } else {
+                when (activeFilter) {
+                    LibraryFilter.ALL -> true
+                    LibraryFilter.FUJI -> a.source == PhotoSource.FUJI
+                    LibraryFilter.PHONE -> a.source == PhotoSource.PHONE
+                    LibraryFilter.CLOUD -> a.source == PhotoSource.ICLOUD || a.source == PhotoSource.GOOGLE
+                }
             }
             val queryMatch = if (q.isEmpty()) true else {
                 a.stem.lowercase().contains(q) ||
@@ -118,11 +126,9 @@ fun LibraryScreen(
     val counts = remember(assets) {
         mapOf(
             LibraryFilter.ALL to assets.size,
-            LibraryFilter.FAVORITES to assets.count { it.favorite },
             LibraryFilter.FUJI to assets.count { it.source == PhotoSource.FUJI },
             LibraryFilter.PHONE to assets.count { it.source == PhotoSource.PHONE },
-            LibraryFilter.ICLOUD to assets.count { it.source == PhotoSource.ICLOUD },
-            LibraryFilter.GOOGLE to assets.count { it.source == PhotoSource.GOOGLE },
+            LibraryFilter.CLOUD to assets.count { it.source == PhotoSource.ICLOUD || it.source == PhotoSource.GOOGLE },
         )
     }
 
@@ -132,147 +138,150 @@ fun LibraryScreen(
             .background(c.canvas)
             .statusBarsPadding(),
     ) {
-        // Quiet Michelangelus header + live telemetry
-        Column(
+        // Calm top header: Michelangelus title + search toggle circle + quiet status pill
+        Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(start = 18.dp, end = 18.dp, top = 12.dp, bottom = 10.dp),
+                .padding(start = 18.dp, end = 18.dp, top = 14.dp, bottom = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
-                text = if (favoritesMode) "OFFLINE VAULT" else "FOLIO PHOTOS",
-                style = folioMonoStyle(
-                    size = 10.sp,
-                    weight = FontWeight.Medium,
-                    color = c.muted,
-                    letterSpacing = 1.4.sp,
-                ),
+                text = if (favoritesMode) "Favorites" else "Library",
+                fontFamily = FolioDisplaySerif,
+                fontSize = 30.sp,
+                fontWeight = FontWeight.Normal,
+                color = c.ink,
             )
-            Spacer(modifier = Modifier.height(2.dp))
+            Spacer(modifier = Modifier.weight(1f))
             Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.Bottom,
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Text(
-                    text = if (favoritesMode) "Favorites" else "Library",
-                    fontFamily = FolioDisplaySerif,
-                    fontSize = 32.sp,
-                    fontWeight = FontWeight.Normal,
-                    color = c.ink,
-                    modifier = Modifier.alignByBaseline(),
+                FrostedCircleButton(
+                    hazeState = null,
+                    icon = if (searchExpanded) Icons.Rounded.Close else Icons.Rounded.Search,
+                    contentDescription = if (searchExpanded) "Close search" else "Search",
+                    size = 34.dp,
+                    iconSize = 17.dp,
+                    darkGlass = c.isDark,
+                    tint = if (searchExpanded || searchQuery.isNotEmpty()) c.ink else c.muted,
+                    onClick = {
+                        if (searchExpanded) {
+                            searchExpanded = false
+                            searchQuery = ""
+                        } else {
+                            searchExpanded = true
+                        }
+                    },
                 )
-                Spacer(modifier = Modifier.weight(1f))
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+
+                FrostedGlassPill(
+                    hazeState = null,
+                    cornerRadius = 999.dp,
+                    darkGlass = c.isDark,
+                    modifier = Modifier.orbPressClickable(onClick = onOpenVaultTab),
                 ) {
                     Row(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(999.dp))
-                            .background(c.surface)
-                            .border(1.dp, c.hairline, RoundedCornerShape(999.dp))
-                            .orbPressClickable(onClick = onOpenVaultTab)
-                            .padding(horizontal = 9.dp, vertical = 4.dp),
+                        modifier = Modifier.padding(horizontal = 11.dp, vertical = 7.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         Box(
                             modifier = Modifier
                                 .size(6.dp)
                                 .clip(CircleShape)
-                                .background(if (hubHealth.ok) c.green else c.amber),
+                                .background(
+                                    when {
+                                        isSyncing -> c.blue
+                                        hubHealth.ok -> c.green
+                                        else -> c.amber
+                                    },
+                                ),
                         )
                         Text(
-                            text = if (favoritesMode) {
-                                "${stats.pinnedFavorites} PINNED · ${formatBytes(stats.pinnedBytes)}"
-                            } else {
-                                "${filtered.size} PHOTOS"
-                            },
-                            style = folioMonoStyle(size = 9.5.sp, color = c.secondary),
-                        )
-                    }
-
-                    Box(
-                        modifier = Modifier
-                            .size(30.dp)
-                            .clip(CircleShape)
-                            .background(c.surface)
-                            .border(1.dp, c.hairline, CircleShape)
-                            .orbPressClickable(enabled = !isSyncing, onClick = onSyncNow),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Refresh,
-                            contentDescription = "Sync now",
-                            tint = if (isSyncing) c.blue else c.muted,
-                            modifier = Modifier.size(16.dp),
+                            text = if (isSyncing) "Syncing" else "${filtered.size}",
+                            style = folioMonoStyle(
+                                size = 10.5.sp,
+                                weight = FontWeight.Medium,
+                                color = c.secondary,
+                            ),
                         )
                     }
                 }
             }
         }
 
-        // Instant Search Bar (1dp hairline card)
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 18.dp)
-                .clip(RoundedCornerShape(12.dp))
-                .background(c.surface)
-                .border(1.dp, c.hairline, RoundedCornerShape(12.dp))
-                .padding(horizontal = 12.dp, vertical = 9.dp),
-            verticalAlignment = Alignment.CenterVertically,
+        // Collapsible subtle frosted search bar (hidden by default so photos breathe)
+        AnimatedVisibility(
+            visible = searchExpanded,
+            enter = expandVertically(tween(180)) + fadeIn(tween(160)),
+            exit = shrinkVertically(tween(150)) + fadeOut(tween(120)),
         ) {
-            Icon(
-                imageVector = Icons.Rounded.Search,
-                contentDescription = null,
-                tint = c.muted,
-                modifier = Modifier.size(16.dp),
-            )
-            Spacer(modifier = Modifier.width(8.dp))
-            Box(modifier = Modifier.weight(1f)) {
-                if (searchQuery.isEmpty()) {
-                    Text(
-                        text = "Search camera, Classic Neg., #tags, month…",
-                        fontFamily = FolioBodySans,
-                        fontSize = 13.5.sp,
-                        color = c.muted,
-                    )
-                }
-                BasicTextField(
-                    value = searchQuery,
-                    onValueChange = { searchQuery = it },
-                    singleLine = true,
-                    textStyle = TextStyle(
-                        fontFamily = FolioBodySans,
-                        fontSize = 13.5.sp,
-                        color = c.ink,
-                    ),
-                    cursorBrush = SolidColor(c.ink),
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            }
-            if (searchQuery.isNotEmpty()) {
-                Icon(
-                    imageVector = Icons.Rounded.Close,
-                    contentDescription = "Clear",
-                    tint = c.muted,
+            FrostedGlassPill(
+                hazeState = null,
+                cornerRadius = 14.dp,
+                darkGlass = c.isDark,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 18.dp, end = 18.dp, bottom = 10.dp),
+            ) {
+                Row(
                     modifier = Modifier
-                        .size(18.dp)
-                        .orbPressClickable { searchQuery = "" },
-                )
+                        .fillMaxWidth()
+                        .padding(horizontal = 13.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Search,
+                        contentDescription = null,
+                        tint = c.muted,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Box(modifier = Modifier.weight(1f)) {
+                        if (searchQuery.isEmpty()) {
+                            Text(
+                                text = "Search recipe, camera, #tag…",
+                                fontFamily = FolioBodySans,
+                                fontSize = 13.5.sp,
+                                color = c.muted,
+                            )
+                        }
+                        BasicTextField(
+                            value = searchQuery,
+                            onValueChange = { searchQuery = it },
+                            singleLine = true,
+                            textStyle = TextStyle(
+                                fontFamily = FolioBodySans,
+                                fontSize = 13.5.sp,
+                                color = c.ink,
+                            ),
+                            cursorBrush = SolidColor(c.ink),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                    if (searchQuery.isNotEmpty()) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "Clear",
+                            tint = c.muted,
+                            modifier = Modifier
+                                .size(17.dp)
+                                .orbPressClickable { searchQuery = "" },
+                        )
+                    }
+                }
             }
         }
 
-        Spacer(modifier = Modifier.height(10.dp))
-
-        // Relay-style single-row hairline source pills
+        // 4 calm source filter pills: All · Fuji · Phone · Cloud
         if (!favoritesMode) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .horizontalScroll(rememberScrollState())
                     .padding(horizontal = 18.dp),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                horizontalArrangement = Arrangement.spacedBy(7.dp),
             ) {
                 LibraryFilter.entries.forEach { filter ->
                     SourceFilterPill(
@@ -283,16 +292,16 @@ fun LibraryScreen(
                     )
                 }
             }
-            Spacer(modifier = Modifier.height(10.dp))
+            Spacer(modifier = Modifier.height(8.dp))
         }
 
-        // Photo grid or quiet offline empty state
+        // Photo grid or calm centered empty state
         if (filtered.isEmpty()) {
             EmptyLibraryState(
                 favoritesMode = favoritesMode,
                 hasAnyAssets = assets.isNotEmpty(),
                 hubConnected = hubHealth.ok,
-                hubUrl = repo.settings.value.hubUrl,
+                isSyncing = isSyncing,
                 onSyncNow = onSyncNow,
                 onOpenVaultTab = onOpenVaultTab,
                 modifier = Modifier
@@ -310,8 +319,8 @@ fun LibraryScreen(
                     top = 4.dp,
                     bottom = bottomPadding,
                 ),
-                horizontalArrangement = Arrangement.spacedBy(3.dp),
-                verticalArrangement = Arrangement.spacedBy(3.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 groupedByMonth.forEach { (monthKey, monthAssets) ->
                     item(
@@ -369,85 +378,84 @@ private fun EmptyLibraryState(
     favoritesMode: Boolean,
     hasAnyAssets: Boolean,
     hubConnected: Boolean,
-    hubUrl: String,
+    isSyncing: Boolean,
     onSyncNow: () -> Unit,
     onOpenVaultTab: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val c = FolioThemeTokens.colors
     Box(
-        modifier = modifier.padding(horizontal = 28.dp),
+        modifier = modifier.padding(horizontal = 30.dp),
         contentAlignment = Alignment.Center,
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(16.dp))
-                .background(c.surface)
-                .border(1.dp, c.hairline, RoundedCornerShape(16.dp))
-                .padding(horizontal = 22.dp, vertical = 26.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+        FrostedGlassPill(
+            hazeState = null,
+            cornerRadius = 22.dp,
+            darkGlass = c.isDark,
+            modifier = Modifier.fillMaxWidth(),
         ) {
-            Icon(
-                imageVector = when {
-                    favoritesMode -> Icons.Rounded.Star
-                    !hubConnected && !hasAnyAssets -> Icons.Rounded.CloudOff
-                    else -> Icons.Rounded.PhotoLibrary
-                },
-                contentDescription = null,
-                tint = if (favoritesMode) c.amber else c.muted,
-                modifier = Modifier.size(28.dp),
-            )
-            Text(
-                text = when {
-                    favoritesMode -> "No favorites pinned yet"
-                    hasAnyAssets -> "No matching photos"
-                    else -> "Ready for dgx-spark"
-                },
-                fontFamily = FolioDisplaySerif,
-                fontSize = 22.sp,
-                color = c.ink,
-                textAlign = TextAlign.Center,
-            )
-            Text(
-                text = when {
-                    favoritesMode -> "Star any photo to pin its 2048px Tier-1 copy offline in your Favorites Vault and Razr cover screen."
-                    hasAnyAssets -> "Try clearing your search or switching source filters."
-                    else -> "Connect over lean-mesh to $hubUrl or scan Razr DCIM/Camera photos from the Vault tab."
-                },
-                fontFamily = FolioBodySans,
-                fontSize = 13.5.sp,
-                lineHeight = 19.sp,
-                color = c.muted,
-                textAlign = TextAlign.Center,
-            )
-            Spacer(modifier = Modifier.height(4.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 24.dp, vertical = 28.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Icon(
+                    imageVector = when {
+                        favoritesMode -> Icons.Rounded.FavoriteBorder
+                        !hubConnected && !hasAnyAssets -> Icons.Rounded.CloudOff
+                        else -> Icons.Rounded.PhotoLibrary
+                    },
+                    contentDescription = null,
+                    tint = if (favoritesMode) MonolithHeartRose else c.muted,
+                    modifier = Modifier.size(28.dp),
+                )
                 Text(
-                    text = "Sync Now",
+                    text = when {
+                        favoritesMode -> "No favorites yet"
+                        hasAnyAssets -> "No matching photos"
+                        else -> "Library is empty"
+                    },
+                    fontFamily = FolioDisplaySerif,
+                    fontSize = 22.sp,
+                    color = c.ink,
+                    textAlign = TextAlign.Center,
+                )
+                Text(
+                    text = when {
+                        favoritesMode -> "Heart any photo to keep a crisp offline copy here and on your cover screen."
+                        hasAnyAssets -> "Try clearing your search or switching source filters."
+                        else -> "Sync with dgx-spark or scan phone camera photos in settings."
+                    },
                     fontFamily = FolioBodySans,
-                    fontSize = 13.sp,
+                    fontSize = 13.5.sp,
+                    lineHeight = 19.sp,
+                    color = c.muted,
+                    textAlign = TextAlign.Center,
+                )
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = if (isSyncing) "Syncing…" else "Sync",
+                    fontFamily = FolioBodySans,
+                    fontSize = 13.5.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = c.canvas,
                     modifier = Modifier
-                        .clip(RoundedCornerShape(10.dp))
+                        .clip(RoundedCornerShape(999.dp))
                         .background(c.ink)
-                        .orbPressClickable(onClick = onSyncNow)
-                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                        .orbPressClickable(enabled = !isSyncing, onClick = onSyncNow)
+                        .padding(horizontal = 28.dp, vertical = 10.dp),
                 )
                 Text(
-                    text = "Vault & Hub",
+                    text = "Hub & Vault Settings",
                     fontFamily = FolioBodySans,
-                    fontSize = 13.sp,
+                    fontSize = 12.5.sp,
                     fontWeight = FontWeight.Medium,
-                    color = c.ink,
+                    color = c.muted,
                     modifier = Modifier
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(c.elevated)
-                        .border(1.dp, c.hairline, RoundedCornerShape(10.dp))
                         .orbPressClickable(onClick = onOpenVaultTab)
-                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                        .padding(horizontal = 10.dp, vertical = 4.dp),
                 )
             }
         }

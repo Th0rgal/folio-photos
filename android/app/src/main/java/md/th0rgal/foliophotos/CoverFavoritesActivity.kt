@@ -36,11 +36,11 @@ import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Favorite
+import androidx.compose.material.icons.rounded.FavoriteBorder
 import androidx.compose.material.icons.rounded.GridView
 import androidx.compose.material.icons.rounded.OpenInFull
 import androidx.compose.material.icons.rounded.Share
-import androidx.compose.material.icons.rounded.Star
-import androidx.compose.material.icons.rounded.StarOutline
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -67,9 +67,15 @@ import androidx.compose.ui.unit.max
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
+import dev.chrisbanes.haze.HazeState
+import dev.chrisbanes.haze.hazeSource
 import kotlinx.coroutines.launch
 import md.th0rgal.foliophotos.data.FolioRepository
 import md.th0rgal.foliophotos.data.PhotoAsset
+import md.th0rgal.foliophotos.ui.components.FrostedCircleButton
+import md.th0rgal.foliophotos.ui.components.FrostedGlassPill
+import md.th0rgal.foliophotos.ui.components.MonolithFrostedHairline
+import md.th0rgal.foliophotos.ui.components.MonolithHeartRose
 import md.th0rgal.foliophotos.ui.components.PhotoGridTile
 import md.th0rgal.foliophotos.ui.components.formatShortDate
 import md.th0rgal.foliophotos.ui.theme.FolioBodySans
@@ -217,7 +223,7 @@ private fun CoverFavoritesContent(
                         color = c.ink,
                     )
                     Text(
-                        text = "Star any photo in Folio Photos to view it here offline in Airplane Mode.",
+                        text = "Heart any photo in Folio Photos to view it here offline in Airplane Mode.",
                         fontFamily = FolioBodySans,
                         fontSize = 12.sp,
                         color = c.muted,
@@ -254,11 +260,13 @@ private fun CoverFavoritesContent(
         } else {
             val pagerState = rememberPagerState(initialPage = 0, pageCount = { favorites.size })
             val currentAsset = favorites[pagerState.currentPage.coerceIn(0, favorites.lastIndex)]
+            val coverHazeState = remember { HazeState() }
 
             if (showGrid) {
                 Column(
                     modifier = Modifier
                         .fillMaxSize()
+                        .hazeSource(state = coverHazeState)
                         .statusBarsPadding()
                         .padding(horizontal = 12.dp, vertical = 8.dp),
                 ) {
@@ -312,7 +320,9 @@ private fun CoverFavoritesContent(
                 // Swipeable full-bleed darkroom pager over offline Favorites
                 HorizontalPager(
                     state = pagerState,
-                    modifier = Modifier.fillMaxSize(),
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .hazeSource(state = coverHazeState),
                 ) { page ->
                     val item = favorites[page]
                     val model = remember(item.sha256, item.pinnedLocalPath, item.editSignature) {
@@ -353,61 +363,53 @@ private fun CoverFavoritesContent(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
-                    Row(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(999.dp))
-                            .background(Color(0xC8141414))
-                            .border(1.dp, Color(0xFF2E2D2B), RoundedCornerShape(999.dp))
-                            .padding(horizontal = 10.dp, vertical = 5.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(6.dp)
-                                .clip(CircleShape)
-                                .background(if (currentAsset.isPinnedOffline) Color(0xFF199E70) else Color(0xFFD9B23A)),
-                        )
-                        Text(
-                            text = "${pagerState.currentPage + 1}/${favorites.size}",
-                            style = folioMonoStyle(size = 10.5.sp, weight = FontWeight.Medium, color = Color(0xFFE6E6E5)),
-                        )
-                        currentAsset.recipeFilm?.let { film ->
-                            Text(
-                                text = "· $film",
-                                style = folioMonoStyle(size = 9.5.sp, color = Color(0xFFD9B23A)),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
+                    FrostedGlassPill(hazeState = coverHazeState) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(6.dp)
+                                    .clip(CircleShape)
+                                    .background(if (currentAsset.isPinnedOffline) Color(0xFF199E70) else Color(0xFFD9B23A)),
                             )
+                            Text(
+                                text = "${pagerState.currentPage + 1}/${favorites.size}",
+                                style = folioMonoStyle(size = 10.5.sp, weight = FontWeight.Medium, color = Color(0xFFF4F4F5)),
+                            )
+                            currentAsset.recipeFilm?.let { film ->
+                                Text(
+                                    text = "· $film",
+                                    style = folioMonoStyle(size = 9.5.sp, color = Color(0xFFD2CBC0)),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
                         }
                     }
 
-                    Box(
-                        modifier = Modifier
-                            .size(32.dp)
-                            .clip(CircleShape)
-                            .background(Color(0xC8141414))
-                            .border(1.dp, Color(0xFF2E2D2B), CircleShape)
-                            .orbPressClickable(onClick = onOpenFullApp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.OpenInFull,
-                            contentDescription = "Open full app",
-                            tint = Color(0xFFE6E6E5),
-                            modifier = Modifier.size(15.dp),
-                        )
-                    }
+                    FrostedCircleButton(
+                        hazeState = coverHazeState,
+                        icon = Icons.Rounded.OpenInFull,
+                        contentDescription = "Open full app",
+                        size = 34.dp,
+                        iconSize = 15.dp,
+                        onClick = onOpenFullApp,
+                    )
                 }
             }
 
             // Bottom-left camera-safe dock strictly outside the bottom-right 220dp x 155dp twin-camera zone
             CoverBottomSafeDock(
+                hazeState = coverHazeState,
                 asset = currentAsset,
                 showGrid = showGrid,
+                darkGlass = !showGrid || c.isDark,
                 cameraSafeEndPadding = cameraSafeEndPadding,
                 onToggleGrid = { showGrid = !showGrid },
-                onToggleStar = { repo.toggleFavorite(currentAsset.sha256) },
+                onToggleFavorite = { repo.toggleFavorite(currentAsset.sha256) },
                 onShare = {
                     scope.launch {
                         val uri = repo.prepareShareUri(currentAsset) ?: return@launch
@@ -427,14 +429,17 @@ private fun CoverFavoritesContent(
 
 @Composable
 private fun CoverBottomSafeDock(
+    hazeState: HazeState,
     asset: PhotoAsset,
     showGrid: Boolean,
+    darkGlass: Boolean,
     cameraSafeEndPadding: Dp,
     onToggleGrid: () -> Unit,
-    onToggleStar: () -> Unit,
+    onToggleFavorite: () -> Unit,
     onShare: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val defaultIconTint = if (darkGlass) Color(0xFFF4F4F5) else Color(0xFF171614)
     Column(
         modifier = modifier
             .fillMaxWidth()
@@ -442,85 +447,71 @@ private fun CoverBottomSafeDock(
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         if (!showGrid) {
-            Column(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(Color(0xCC141414))
-                    .border(1.dp, Color(0xFF2E2D2B), RoundedCornerShape(12.dp))
-                    .padding(horizontal = 10.dp, vertical = 6.dp),
+            FrostedGlassPill(
+                hazeState = hazeState,
+                cornerRadius = 14.dp,
+                darkGlass = true,
             ) {
-                Text(
-                    text = asset.caption ?: asset.stem,
-                    fontFamily = FolioBodySans,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Medium,
-                    color = Color(0xFFE6E6E5),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                val dateText = formatShortDate(asset.capturedAt)
-                if (dateText.isNotBlank()) {
+                Column(
+                    modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
+                ) {
                     Text(
-                        text = dateText,
-                        style = folioMonoStyle(size = 9.5.sp, color = Color(0xFFD2CBC0)),
+                        text = asset.caption ?: asset.stem,
+                        fontFamily = FolioBodySans,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = Color(0xFFF4F4F5),
                         maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
+                    val dateText = formatShortDate(asset.capturedAt)
+                    if (dateText.isNotBlank()) {
+                        Text(
+                            text = dateText,
+                            style = folioMonoStyle(size = 9.5.sp, color = Color(0xFFD2CBC0)),
+                            maxLines = 1,
+                        )
+                    }
                 }
             }
         }
 
-        // Compact single-row pill controls left of twin cameras
+        // Compact single-row frosted pill controls left of twin cameras
         Row(
-            modifier = Modifier
-                .clip(RoundedCornerShape(999.dp))
-                .background(Color(0xDC1A1918))
-                .border(1.dp, Color(0xFF2E2D2B), RoundedCornerShape(999.dp))
-                .padding(horizontal = 6.dp, vertical = 5.dp),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            horizontalArrangement = Arrangement.spacedBy(7.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            CoverPillButton(
+            FrostedCircleButton(
+                hazeState = hazeState,
                 icon = Icons.Rounded.GridView,
                 contentDescription = "Grid",
-                tint = if (showGrid) Color(0xFF86AEE4) else Color(0xFFE6E6E5),
+                size = 38.dp,
+                iconSize = 17.dp,
+                darkGlass = darkGlass,
+                tint = if (showGrid) Color(0xFF86AEE4) else defaultIconTint,
                 onClick = onToggleGrid,
             )
-            CoverPillButton(
-                icon = if (asset.favorite) Icons.Rounded.Star else Icons.Rounded.StarOutline,
-                contentDescription = "Favorite",
-                tint = if (asset.favorite) Color(0xFFD9B23A) else Color(0xFFE6E6E5),
-                onClick = onToggleStar,
+            FrostedCircleButton(
+                hazeState = hazeState,
+                icon = if (asset.favorite) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
+                contentDescription = if (asset.favorite) "Remove favorite" else "Favorite",
+                size = 38.dp,
+                iconSize = 17.dp,
+                darkGlass = darkGlass,
+                tint = if (asset.favorite) MonolithHeartRose else defaultIconTint,
+                borderColor = if (asset.favorite) MonolithHeartRose.copy(alpha = 0.45f) else if (darkGlass) MonolithFrostedHairline else null,
+                onClick = onToggleFavorite,
             )
-            CoverPillButton(
+            FrostedCircleButton(
+                hazeState = hazeState,
                 icon = Icons.Rounded.Share,
                 contentDescription = "Share",
-                tint = Color(0xFFE6E6E5),
+                size = 38.dp,
+                iconSize = 17.dp,
+                darkGlass = darkGlass,
+                tint = defaultIconTint,
                 onClick = onShare,
             )
         }
-    }
-}
-
-@Composable
-private fun CoverPillButton(
-    icon: androidx.compose.ui.graphics.vector.ImageVector,
-    contentDescription: String,
-    tint: Color,
-    onClick: () -> Unit,
-) {
-    Box(
-        modifier = Modifier
-            .size(34.dp)
-            .clip(CircleShape)
-            .background(Color(0xFF242322))
-            .orbPressClickable(onClick = onClick),
-        contentAlignment = Alignment.Center,
-    ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = contentDescription,
-            tint = tint,
-            modifier = Modifier.size(16.dp),
-        )
     }
 }
