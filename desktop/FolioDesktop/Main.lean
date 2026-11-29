@@ -635,8 +635,16 @@ def runSelfTest : IO UInt32 := do
       IO.eprintln s!"FAIL: grouped tile out of bounds: {reprStr p}"
       return 1
 
-  -- 3. Verify pure reducer transitions (favorite, 4x rotate identity, crop presets, zoom clamp, involutions)
+  -- 3. Verify pure reducer transitions (default favorites, Fuji recipe clear, 4x rotate identity, crop presets, zoom clamp, involutions)
   let s0 : FolioState := { tiles := demo.tiles, stats := demo.stats }
+  if s0.navSection != .favorites then
+    IO.eprintln s!"FAIL: expected default navSection=.favorites, got {reprStr s0.navSection}"
+    return 1
+  let sFujiRec := reduce (reduce s0 (.setSourceFilter .fuji)) (.setRecipeFilter "Classic Chrome")
+  let sAfterSrc := reduce sFujiRec (.setSourceFilter .icloud)
+  if !sAfterSrc.activeRecipe.isEmpty || sAfterSrc.navSection == .recipes then
+    IO.eprintln "FAIL: switching source away from Fuji did not clear activeRecipe"
+    return 1
   let firstSha := (demo.tiles.head!).sha256
   let sRot4 := reduce (reduce (reduce (reduce s0 (.rotateCw firstSha)) (.rotateCw firstSha)) (.rotateCw firstSha)) (.rotateCw firstSha)
   let origRot := (findTileBySha s0.tiles firstSha).map (·.rotateCw) |>.getD 999
@@ -703,6 +711,19 @@ def runSelfTest : IO UInt32 := do
 -- Main Entry Point (`--self-test`, `--headless-golden`, Live Wayland + Vulkan)
 -- =============================================================================
 
+private def openExtraFonts : IO Ui.ExtraFonts := do
+  let serif ← Text.openFont 6 "Michelangelus,IBM Plex Serif,Georgia,serif"
+  let faSolid ← Text.openFont 7 "Font Awesome 7 Free:style=Solid,Font Awesome 6 Free:style=Solid,Lilex Nerd Font"
+  let faRegular ← Text.openFont 8 "Font Awesome 7 Free:style=Regular,Font Awesome 6 Free:style=Regular,Lilex Nerd Font"
+  let faBrands ← Text.openFont 9 "Font Awesome 7 Brands,Font Awesome 6 Brands,Lilex Nerd Font"
+  return { serif, faSolid, faRegular, faBrands }
+
+private def closeExtraFonts (f : Ui.ExtraFonts) : IO Unit := do
+  Text.closeFont f.serif
+  Text.closeFont f.faSolid
+  Text.closeFont f.faRegular
+  Text.closeFont f.faBrands
+
 def main (args : List String) : IO UInt32 := do
   if args.contains "--self-test" then
     return ← runSelfTest
@@ -711,6 +732,7 @@ def main (args : List String) : IO UInt32 := do
   let mode : ThemeMode := if baseCfg.darkTheme then .dark else .light
   let demoForced := args.contains "--demo"
   let openViewerFlag := args.contains "--viewer"
+  let fujiFlag := args.contains "--fuji"
   let gpuMode := match baseCfg.gpuMode with
     | .auto => .present
     | other => other
@@ -723,19 +745,21 @@ def main (args : List String) : IO UInt32 := do
   if let some outPath := rcfg.headlessGolden then
     let cacheRef ← IO.mkRef ({} : ImageLruCache)
     let mut initSt ← demoStateWithCache mode cacheRef
+    if fujiFlag then
+      initSt := reduce initSt (.setSourceFilter .fuji)
     if openViewerFlag then
-      if let some first := initSt.tiles.head? then
-        initSt := { (reduce initSt (.openViewer first.sha256)) with inspectorOpen := true }
+      if let some first := (visibleTiles initSt).head?.orElse (fun _ => initSt.tiles.head?) then
+        initSt := { (reduce initSt (.openViewer first.sha256)) with inspectorOpen := args.contains "--inspector" }
     let cache ← cacheRef.get
     let rt0 ← Runtime.initRuntime { rcfg with headless := true } initSt
-    let serifFont ← Text.openFont 6 "Michelangelus,IBM Plex Serif,Georgia,serif"
+    let extraFonts ← openExtraFonts
     let rtWithImgs :=
       { rt0 with atlas := { rt0.atlas with images := cache.buffers, imagesGen := cache.gen } }
-    let rt1 ← Runtime.stepFrameWithRegions rtWithImgs (fun _ s _ => (s, none)) (fun rt => Ui.buildFrame rt serifFont)
+    let rt1 ← Runtime.stepFrameWithRegions rtWithImgs (fun _ s _ => (s, none)) (fun rt => Ui.buildFrame rt extraFonts)
     if let some parent := outPath.parent then
       IO.FS.createDirAll parent
     Vulkan.writeFramebufferPNG rt1.vulkan outPath
-    Text.closeFont serifFont
+    closeExtraFonts extraFonts
     Runtime.shutdownRuntime rt1
     IO.println s!"wrote golden {outPath} ({rcfg.width}x{rcfg.height}, theme={reprStr mode}, images={cache.buffers.size})"
     return 0
@@ -748,7 +772,7 @@ def main (args : List String) : IO UInt32 := do
         statusMessage := if demoForced then "Loading curated demo library..." else "Connecting to folio-photosd..." }
     let initModel : LiveModel := { ui := initSt, demoForced := demoForced }
     let rt0 ← Runtime.openWindowRuntime rcfg "folio-photos" initModel
-    let serifFont ← Text.openFont 6 "Michelangelus,IBM Plex Serif,Georgia,serif"
+    let extraFonts ← openExtraFonts
     let qRef ← IO.mkRef (#[] : Array BgUpdate)
     let cacheRef ← IO.mkRef ({} : ImageLruCache)
 
@@ -780,7 +804,7 @@ def main (args : List String) : IO UInt32 := do
               activeScrollbarDrag := rt.activeScrollbarDrag
               focusableOrder := rt.focusableOrder
               pressedEntity := rt.pressedEntity }
-          Ui.buildFrame rtUi serifFont)
+          Ui.buildFrame rtUi extraFonts)
         (fun rt => do
           let mut model := rt.app
           if !model.pendingCmds.isEmpty then
@@ -797,7 +821,7 @@ def main (args : List String) : IO UInt32 := do
         (fun _ _ _ => none)
         (some wakeFd)
         (fun m => !m.pendingCmds.isEmpty)
-    Text.closeFont serifFont
+    closeExtraFonts extraFonts
     Runtime.shutdownRuntime rt
     return 0
   catch e =>

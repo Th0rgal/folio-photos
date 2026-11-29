@@ -166,6 +166,20 @@ private def drawText (b : Builder) (font : Text.FontHandle) (pt : Nat)
   let (ac', _, glyphs) ← Text.layoutTextRun b.ac font (pt * subPerPx) b.sc (sub x) (sub y) col txt features
   return { b with ac := ac', prims := b.prims ++ glyphs }
 
+structure ExtraFonts where
+  serif : Text.FontHandle
+  faSolid : Text.FontHandle
+  faRegular : Text.FontHandle
+  faBrands : Text.FontHandle
+
+private def sourceIcon (fonts : ExtraFonts) : SourceFilter → (Text.FontHandle × String × Int)
+  | .all    => (fonts.faSolid, "\uF302", 0)   -- images
+  | .fuji   => (fonts.faSolid, "\uF030", 0)   -- camera
+  | .phone  => (fonts.faSolid, "\uF3CD", 2)   -- mobile-screen (narrower glyph)
+  | .icloud => (fonts.faBrands, "\uF179", 2)  -- Apple logo (narrower glyph)
+  | .google => (fonts.faBrands, "\uF3AA", 0)  -- Google Drive logo
+  | .canon  => (fonts.faSolid, "\uF083", 0)   -- camera-retro
+
 private def drawButton (b : Builder) (font : Text.FontHandle) (id : EntityId)
     (x y w h : Int) (label : String) (hovered : Bool)
     (fill fillHov border fg : Color) (pt : Nat := 12) (rad : Nat := 7) : IO Builder := do
@@ -176,6 +190,31 @@ private def drawButton (b : Builder) (font : Text.FontHandle) (id : EntityId)
   let tx := max (x + 8) (x + (w - estW) / 2)
   let ty := y + (h / 2) + 4
   drawText b2 font pt tx ty fg label
+
+private def drawIconButton (b : Builder) (iconFont : Text.FontHandle) (id : EntityId)
+    (x y w h : Int) (glyph : String) (hovered : Bool)
+    (fill fillHov border fg : Color) (pt : Nat := 13) (rad : Nat := 15) (xNudge : Int := 0) : IO Builder := do
+  let f := if hovered then fillHov else fill
+  let b1 := pushQuad b x y w h f rad (if border == 0 then 0 else 1) border
+  let b2 := pushHit b1 id x y w h
+  let tx := x + (w - (pt : Int)) / 2 + xNudge
+  let ty := y + (h / 2) + ((pt : Int) * 36 / 100)
+  drawText b2 iconFont pt tx ty fg glyph
+
+private def drawIconTextButton (b : Builder) (iconFont labelFont : Text.FontHandle) (id : EntityId)
+    (x y w h : Int) (glyph label : String) (hovered : Bool)
+    (fill fillHov border iconFg labelFg : Color) (iconPt : Nat := 11) (labelPt : Nat := 11)
+    (rad : Nat := 15) : IO Builder := do
+  let f := if hovered then fillHov else fill
+  let b1 := pushQuad b x y w h f rad (if border == 0 then 0 else 1) border
+  let b2 := pushHit b1 id x y w h
+  let estLabelW : Int := (label.length : Int) * (labelPt : Int) * 54 / 100
+  let totalW : Int := (iconPt : Int) + 6 + estLabelW
+  let startX := max (x + 9) (x + (w - totalW) / 2)
+  let iconTy := y + (h / 2) + ((iconPt : Int) * 36 / 100)
+  let labelTy := y + (h / 2) + 4
+  let b3 ← drawText b2 iconFont iconPt startX iconTy iconFg glyph
+  drawText b3 labelFont labelPt (startX + (iconPt : Int) + 6) labelTy labelFg label
 
 private def drawPill (b : Builder) (font : Text.FontHandle) (id : EntityId)
     (x y w h : Int) (label : String) (active hovered : Bool)
@@ -190,19 +229,41 @@ private def drawPill (b : Builder) (font : Text.FontHandle) (id : EntityId)
   let ty := y + (h / 2) + 4
   drawText b2 font pt tx ty fg label
 
+private def drawPillWithIcon (b : Builder) (iconFont labelFont : Text.FontHandle) (id : EntityId)
+    (x y w h : Int) (glyph label : String) (active hovered : Bool)
+    (bgNorm bgAct bgHov border fgNorm fgAct iconAct : Color) (pt : Nat := 11) : IO Builder := do
+  let fill := if active then bgAct else if hovered then bgHov else bgNorm
+  let fg := if active then fgAct else fgNorm
+  let ic := if active then iconAct else fgNorm
+  let bw := if active || border != 0 then 1 else 0
+  let b1 := pushQuad b x y w h fill 6 bw border
+  let b2 := pushHit b1 id x y w h
+  let iconPt : Nat := 11
+  let estLabelW : Int := (label.length : Int) * (pt : Int) * 54 / 100
+  let totalW : Int := (iconPt : Int) + 6 + estLabelW
+  let startX := max (x + 8) (x + (w - totalW) / 2)
+  let b3 ← drawText b2 iconFont iconPt startX (y + (h / 2) + 4) ic glyph
+  drawText b3 labelFont pt (startX + (iconPt : Int) + 6) (y + (h / 2) + 4) fg label
+
 private def drawSideRow (b : Builder) (labelFont badgeFont : Text.FontHandle)
     (id : EntityId) (x y w h : Int) (label badge : String)
     (active hovered : Bool) (dotCol : Option Color)
-    (actBg hovBg fgNorm fgAct fgSubtle : Color) : IO Builder := do
+    (actBg hovBg fgNorm fgAct fgSubtle : Color)
+    (icon : Option (Text.FontHandle × String × Color × Int) := none) : IO Builder := do
   let mut b0 := b
   let fill := if active then actBg else if hovered then hovBg else 0
   if fill != 0 then
     b0 := pushQuad b0 x y w h fill 6
   b0 := pushHit b0 id x y w h
   let mut textX := x + 10
-  if let some dc := dotCol then
-    b0 := pushQuad b0 (x + 10) (y + (h - 7) / 2) 7 7 dc 4
-    textX := x + 23
+  match icon with
+  | some (icFont, glyph, icCol, xOff) =>
+    b0 ← drawText b0 icFont 12 (x + 10 + xOff) (y + (h / 2) + 4) icCol glyph
+    textX := x + 30
+  | none =>
+    if let some dc := dotCol then
+      b0 := pushQuad b0 (x + 10) (y + (h - 7) / 2) 7 7 dc 4
+      textX := x + 23
   b0 ← drawText b0 labelFont 12 textX (y + (h / 2) + 4) (if active then fgAct else fgNorm) (truncateStr label 20)
   if !badge.isEmpty then
     let estB : Int := (badge.length : Int) * 6 + 6
@@ -215,7 +276,7 @@ private def formatTone (opt : Option Int) : String :=
   | some v => if v > 0 then s!"+{v}" else toString v
 
 /-- Build the complete scene, hit-test list, focus order, and scroll regions for Folio Photos. -/
-def buildFrame (rt : Runtime.RuntimeState FolioState) (serifFont : Text.FontHandle) :
+def buildFrame (rt : Runtime.RuntimeState FolioState) (fonts : ExtraFonts) :
     IO (Runtime.FrameView × List Runtime.ScrollRegion) := do
   let st := rt.app
   let pal := palette st.theme
@@ -224,7 +285,7 @@ def buildFrame (rt : Runtime.RuntimeState FolioState) (serifFont : Text.FontHand
   let vw : Int := max 360 ((bw : Int) * (scaleDen : Int) / max 1 (sc : Int))
   let vh : Int := max 240 ((bh : Int) * (scaleDen : Int) / max 1 (sc : Int))
   let hov := rt.hoveredEntity
-  let headFont := if serifFont.facePtr != 0 then serifFont else rt.semiboldFont
+  let headFont := if fonts.serif.facePtr != 0 then fonts.serif else rt.semiboldFont
 
   let mut b : Builder := { sc := sc, ac := rt.atlas }
 
@@ -258,26 +319,31 @@ def buildFrame (rt : Runtime.RuntimeState FolioState) (serifFont : Text.FontHand
     let pinCount := max st.stats.pinnedFavorites (st.tiles.filter (·.pinnedOffline)).length
     let editCount := (st.tiles.filter (·.hasEdits)).length
 
+    let allActive := st.navSection == .allPhotos && st.activeTag.isEmpty && st.activeRecipe.isEmpty
     b ← drawSideRow b (if st.navSection == .allPhotos then rt.semiboldFont else rt.primaryFont) rt.monoFont
           idNavAll itemX sy itemW 28 "All Photos" (toString totalCount)
-          (st.navSection == .allPhotos && st.activeTag.isEmpty && st.activeRecipe.isEmpty)
-          (hov == some idNavAll) none activeBg hoverBg pal.fg pal.fgStrong pal.fgSubtle
+          allActive (hov == some idNavAll) none activeBg hoverBg pal.fg pal.fgStrong pal.fgSubtle
+          (some (fonts.faSolid, "\uF302", if allActive then pal.fgStrong else pal.fgMuted, 0))
     sy := sy + 30
 
     let favBadge := if pinCount > 0 then s!"{favCount} · {pinCount} pin" else toString favCount
-    b ← drawSideRow b (if st.navSection == .favorites then rt.semiboldFont else rt.primaryFont) rt.monoFont
+    let favActive := st.navSection == .favorites
+    b ← drawSideRow b (if favActive then rt.semiboldFont else rt.primaryFont) rt.monoFont
           idNavFavorites itemX sy itemW 28 "Favorites" favBadge
-          (st.navSection == .favorites) (hov == some idNavFavorites) (some pal.rose)
+          favActive (hov == some idNavFavorites) none
           activeBg hoverBg pal.fg pal.fgStrong pal.fgSubtle
+          (some (fonts.faSolid, "\uF004", pal.rose, 1))
     sy := sy + 30
 
-    b ← drawSideRow b (if st.navSection == .recentEdits then rt.semiboldFont else rt.primaryFont) rt.monoFont
+    let editsActive := st.navSection == .recentEdits
+    b ← drawSideRow b (if editsActive then rt.semiboldFont else rt.primaryFont) rt.monoFont
           idNavRecentEdits itemX sy itemW 28 "Recent Edits" (if editCount > 0 then toString editCount else "")
-          (st.navSection == .recentEdits) (hov == some idNavRecentEdits) none
+          editsActive (hov == some idNavRecentEdits) none
           activeBg hoverBg pal.fg pal.fgStrong pal.fgSubtle
+          (some (fonts.faSolid, "\uF1DE", if editsActive then pal.fgStrong else pal.fgMuted, 0))
     sy := sy + 42
 
-    -- SOURCES section
+    -- SOURCES section (with Apple, Google Drive, Phone, Camera icons)
     b ← drawText b rt.primaryFont 10 18 sy pal.fgSubtle "SOURCES"
     sy := sy + 10
     let sources : List (EntityId × SourceFilter × String) :=
@@ -290,15 +356,18 @@ def buildFrame (rt : Runtime.RuntimeState FolioState) (serifFont : Text.FontHand
     for (sid, sf, lbl) in sources do
       let cnt := (st.tiles.filter (fun t => sf.matchesSource t.source)).length
       let isAct := st.sourceFilter == sf
+      let (icFont, icGlyph, icOff) := sourceIcon fonts sf
+      let icCol := if isAct then pal.accent else pal.fgMuted
       b ← drawSideRow b (if isAct then rt.semiboldFont else rt.primaryFont) rt.monoFont
             sid itemX sy itemW 26 lbl (if cnt > 0 then toString cnt else "")
-            isAct (hov == some sid) (if isAct then some pal.accent else none)
+            isAct (hov == some sid) none
             activeBg hoverBg pal.fgMuted pal.fgStrong pal.fgSubtle
+            (some (icFont, icGlyph, icCol, icOff))
       sy := sy + 27
 
-    -- FUJI RECIPES section (if vertical space permits)
+    -- FUJI RECIPES section (shown only when Fuji source is selected)
     let bottomReserve : Int := 72
-    if sy + 64 < vh - bottomReserve && !st.recipes.isEmpty then
+    if st.sourceFilter == .fuji && sy + 64 < vh - bottomReserve && !st.recipes.isEmpty then
       sy := sy + 14
       b ← drawText b rt.primaryFont 10 18 sy pal.fgSubtle "FUJI RECIPES"
       sy := sy + 10
@@ -356,22 +425,28 @@ def buildFrame (rt : Runtime.RuntimeState FolioState) (serifFont : Text.FontHand
   let topH : Int := 52
   b := pushRRect b mainX 0 mainW topH pal.bg 0 0 1 0 pal.border
 
-  -- Source pills on left of toolbar
+  -- Source pills on left of toolbar (with crisp source icons)
   let toolbarSources : List (EntityId × SourceFilter × Int) :=
     [ (idSrcAll, .all, 44)
-    , (idSrcFuji, .fuji, 48)
-    , (idSrcPhone, .phone, 56)
-    , (idSrcICloud, .icloud, 58)
-    , (idSrcGoogle, .google, 60)
-    , (idSrcCanon, .canon, 56)
+    , (idSrcFuji, .fuji, 64)
+    , (idSrcPhone, .phone, 72)
+    , (idSrcICloud, .icloud, 74)
+    , (idSrcGoogle, .google, 76)
+    , (idSrcCanon, .canon, 72)
     ]
   let mut pxCursor := mainX + 16
   let rightReserve : Int := 314
   for (sid, sf, pw) in toolbarSources do
     if pxCursor + pw < mainX + mainW - rightReserve then
       let isAct := st.sourceFilter == sf
-      b ← drawPill b (if isAct then rt.semiboldFont else rt.primaryFont) sid pxCursor 13 pw 26 sf.label
-            isAct (hov == some sid) 0 activeBg hoverBg (if isAct then pal.border else 0) pal.fgMuted pal.fgStrong 11
+      if sf == .all then
+        b ← drawPill b (if isAct then rt.semiboldFont else rt.primaryFont) sid pxCursor 13 pw 26 sf.label
+              isAct (hov == some sid) 0 activeBg hoverBg (if isAct then pal.border else 0) pal.fgMuted pal.fgStrong 11
+      else
+        let (icFont, icGlyph, _) := sourceIcon fonts sf
+        b ← drawPillWithIcon b icFont (if isAct then rt.semiboldFont else rt.primaryFont) sid pxCursor 13 pw 26
+              icGlyph sf.label isAct (hov == some sid) 0 activeBg hoverBg
+              (if isAct then pal.border else 0) pal.fgMuted pal.fgStrong pal.accent 11
       pxCursor := pxCursor + pw + 5
 
   -- Active recipe / tag filter chip (when selected and room permits)
@@ -509,7 +584,7 @@ def buildFrame (rt : Runtime.RuntimeState FolioState) (serifFont : Text.FontHand
             -- Subtle coral-rose Favorite heart badge (top-left, matches Android Monolith UI)
             if t.favorite then
               b := pushQuad b (tx + 8) (ty + 8) 22 22 0x161413C8 11 1 0xEAE5DC38
-              b ← drawText b rt.semiboldFont 11 (tx + 14) (ty + 23) pal.rose "♥"
+              b ← drawText b fonts.faSolid 10 (tx + 14) (ty + 22) pal.rose "\uF004"
 
             -- Optional edited indicator pill (rotation/crop)
             if t.hasEdits then
@@ -542,71 +617,38 @@ def buildFrame (rt : Runtime.RuntimeState FolioState) (serifFont : Text.FontHand
         b := pushQuad b (bodyX + bodyW + 6) barY 4 barH pal.fgSubtle 2
 
   -- ===========================================================================
-  -- 4. `#0B0B0C` PURE DARKROOM FULLSCREEN LIGHTBOX OVERLAY
+  -- 4. `#0B0B0C` PURE DARKROOM FULLSCREEN LIGHTBOX (Apple Photos Floating Overlays)
   -- ===========================================================================
   if let some sha := st.viewerSha then
     let curTile := findTileBySha st.tiles sha
+    let visForViewer := visibleTiles st
+    let curIdxOpt : Option Nat :=
+      let rec findI (xs : List PhotoTile) (i : Nat) : Option Nat :=
+        match xs with
+        | [] => none
+        | x :: rest => if x.sha256 == sha then some i else findI rest (i + 1)
+      findI visForViewer 0
     let drBg := pal.darkroom -- 0x0B0B0CFF
-    let drBarBg : Color := 0x121214F0
     let drBtnBg : Color := 0x1D1D20FF
     let drBtnHov : Color := 0x2B2B30FF
     let drBorder : Color := 0x2F2F34FF
-    let drFg : Color := 0xE6E6E5FF
-    let drMuted : Color := 0x8E8E93FF
+    let drFg : Color := 0xF4F4F5FF
+    let drMuted : Color := 0xA1A1AAFF
+    let glassBg : Color := 0x131214BC
+    let glassHov : Color := 0x27262AE0
+    let glassBorder : Color := 0xEAE5DC38
+    let glassActBg : Color := 0x223246DC
+    let glassFavBg : Color := 0x3C1A23DC
 
     b := pushQuad b 0 0 vw vh drBg 0
 
     let inspW : Int := if st.inspectorOpen then min 320 (vw / 3) else 0
     let stageW := max 240 (vw - inspW)
-    let vBarH : Int := 52
 
-    -- Top darkroom bar (calm Monolith frosted darkroom chrome)
-    b := pushRRect b 0 0 stageW vBarH drBarBg 0 0 1 0 drBorder
-    let vTitle := match curTile with
-      | some t =>
-        let extra := if !t.recipeFilm.isEmpty then s!" · {t.recipeFilm}" else if !t.cameraModel.isEmpty then s!" · {t.cameraModel}" else ""
-        truncateStr (t.stem ++ extra) 34
-      | none => "Darkroom"
-    b ← drawText b rt.semiboldFont 13 18 31 drFg vTitle
-
-    -- Right-aligned simplified frosted action controls (`♥`, `[`/`]`, `Crop`, `Info`, `Copy`, `×`)
-    let mut cx := stageW - 14
-    cx := cx - 34
-    b ← drawButton b rt.primaryFont idViewerClose cx 11 34 30 "×"
-          (hov == some idViewerClose) 0x161413C8 0x2B2B30FF 0xEAE5DC30 drFg 15 15
-    cx := cx - 56
-    b ← drawButton b rt.primaryFont idViewerCopy cx 11 48 30 "Copy"
-          (hov == some idViewerCopy) 0x161413C8 drBtnHov 0xEAE5DC30 drFg 11 15
-    cx := cx - 56
-    b ← drawButton b rt.primaryFont idViewerInspector cx 11 48 30 "Info"
-          (hov == some idViewerInspector) (if st.inspectorOpen then 0x252D38FF else 0x161413C8) drBtnHov
-          (if st.inspectorOpen then pal.accent else 0xEAE5DC30) (if st.inspectorOpen then pal.accent else drFg) 11 15
-    cx := cx - 58
-    b ← drawButton b rt.primaryFont idViewerCrop cx 11 50 30 "Crop"
-          (hov == some idViewerCrop) (if st.cropActive then 0x252D38FF else 0x161413C8) drBtnHov
-          (if st.cropActive then pal.accent else 0xEAE5DC30) (if st.cropActive then pal.accent else drFg) 11 15
-    cx := cx - 36
-    b ← drawButton b rt.monoFont idViewerRotateCw cx 11 30 30 "]"
-          (hov == some idViewerRotateCw) 0x161413C8 drBtnHov 0xEAE5DC30 drFg 12 15
-    cx := cx - 34
-    b ← drawButton b rt.monoFont idViewerRotateCcw cx 11 30 30 "["
-          (hov == some idViewerRotateCcw) 0x161413C8 drBtnHov 0xEAE5DC30 drFg 12 15
-    cx := cx - 44
-    let isFav := curTile.map (·.favorite) |>.getD false
-    b ← drawButton b rt.semiboldFont idViewerFavorite cx 11 36 30 (if isFav then "♥" else "♡")
-          (hov == some idViewerFavorite) (if isFav then 0x2D1B20FF else 0x161413C8) drBtnHov
-          (if isFav then pal.rose else 0xEAE5DC30) (if isFav then pal.rose else drFg) 13 15
-
-    -- Quiet zoom pill only when zoomed != 100%
-    if st.viewerZoomPct != 100 && cx > 320 then
-      cx := cx - 56
-      b ← drawButton b rt.monoFont idViewerZoomReset cx 11 48 30 s!"{st.viewerZoomPct}%"
-            (hov == some idViewerZoomReset) 0x161413C8 drBtnHov 0xEAE5DC30 pal.accent 10 15
-
-    -- Image stage (centered, aspect-preserving, scaled by `viewerZoomPct`)
-    let padV : Int := if st.cropActive then 54 else 28
-    let availW := max 120 (stageW - 2 * 32)
-    let availH := max 120 (vh - vBarH - 2 * padV)
+    -- Full-bleed image stage (fills 0..vh cleanly beneath Apple-style floating overlays)
+    let padV : Int := if st.cropActive then 66 else 12
+    let availW := max 120 (stageW - 24)
+    let availH := max 120 (vh - 2 * padV)
     let texToUse := st.viewerTexId.orElse (fun _ => curTile.bind (·.texId))
     let (natW, natH) : Nat × Nat :=
       match texToUse.bind (fun idx => b.ac.images[idx]?) with
@@ -622,9 +664,9 @@ def buildFrame (rt : Runtime.RuntimeState FolioState) (serifFont : Text.FontHand
     let drawW := max 40 ((baseW * zoomMul) / 100)
     let drawH := max 40 ((baseH * zoomMul) / 100)
     let imgX := (stageW - drawW) / 2
-    let imgY := vBarH + (vh - vBarH - drawH) / 2
+    let imgY := (vh - drawH) / 2
 
-    b := { b with prims := b.prims.push (.clipPush (devRect sc 0 vBarH stageW (vh - vBarH))) }
+    b := { b with prims := b.prims.push (.clipPush (devRect sc 0 0 stageW vh)) }
     match texToUse with
     | some tid =>
       b := { b with prims := b.prims.push (.image tid ⟨0, 0, 0, 0⟩ (devRect sc imgX imgY drawW drawH) (pxN sc pal.photoCornerPx)) }
@@ -665,25 +707,94 @@ def buildFrame (rt : Runtime.RuntimeState FolioState) (serifFont : Text.FontHand
 
     b := { b with prims := b.prims.push .clipPop }
 
-    -- Floating Crop Presets Bar (`Free`, `3:2`, `4:5`, `1:1`, `Reset`, `Save`)
+    -- Top-left floating translucent title pill over the image
+    let vTitle := match curTile with
+      | some t =>
+        let extra := if !t.recipeFilm.isEmpty then s!" · {t.recipeFilm}" else if !t.cameraModel.isEmpty then s!" · {t.cameraModel}" else ""
+        truncateStr (t.stem ++ extra) 30
+      | none => "Darkroom"
+    let counterTxt := match curIdxOpt with
+      | some i => s!"{i + 1}/{visForViewer.length}"
+      | none => ""
+    let titleEstW : Int := (vTitle.length : Int) * 7 + (if counterTxt.isEmpty then 0 else (counterTxt.length : Int) * 6 + 14) + 28
+    let titlePillW : Int := min (max 120 titleEstW) (max 140 (stageW - 140))
+    b := pushQuad b 16 14 titlePillW 34 glassBg 17 1 glassBorder
+    b ← drawText b rt.semiboldFont 12 30 35 drFg vTitle
+    if !counterTxt.isEmpty && titlePillW > 160 then
+      let cntW : Int := (counterTxt.length : Int) * 6 + 12
+      b ← drawText b rt.monoFont 10 (16 + titlePillW - cntW - 2) 35 drMuted counterTxt "tnum"
+
+    -- Top-right floating circular Close pill (and optional Zoom pill when zoomed)
+    let closeX := stageW - 16 - 34
+    b ← drawIconButton b fonts.faSolid idViewerClose closeX 14 34 34 "\uF00D"
+          (hov == some idViewerClose) glassBg glassHov glassBorder drFg 13 17
+    if st.viewerZoomPct != 100 then
+      b ← drawButton b rt.monoFont idViewerZoomReset (closeX - 58) 14 50 34 s!"{st.viewerZoomPct}%"
+            (hov == some idViewerZoomReset) glassBg glassHov glassBorder pal.accent 10 17
+
+    -- Left & right edge floating Prev / Next circular glass chevrons
+    if visForViewer.length > 1 then
+      let navY := (vh - 38) / 2
+      b ← drawIconButton b fonts.faSolid idViewerPrev 16 navY 38 38 "\uF053"
+            (hov == some idViewerPrev) glassBg glassHov glassBorder drFg 13 19 2
+      b ← drawIconButton b fonts.faSolid idViewerNext (stageW - 16 - 38) navY 38 38 "\uF054"
+            (hov == some idViewerNext) glassBg glassHov glassBorder drFg 13 19 3
+
+    -- Floating Bottom-Center Overlay: Apple Photos Frosted Action Dock OR Crop Presets Bar
     if st.cropActive then
-      let barW : Int := 396
+      let barW : Int := 404
       let barH : Int := 42
       let barX := (stageW - barW) / 2
       let barY := vh - barH - 18
-      b := pushQuad b barX barY barW barH 0x141416F2 10 1 drBorder
-      b ← drawPill b rt.monoFont idCropFree (barX + 10) (barY + 7) 52 28 "Free"
-            (st.cropPreset == .free) (hov == some idCropFree) drBtnBg 0x2C3440FF drBtnHov drBorder drMuted pal.accent 11
-      b ← drawPill b rt.monoFont idCrop3x2 (barX + 68) (barY + 7) 46 28 "3:2"
-            (st.cropPreset == .ratio3x2) (hov == some idCrop3x2) drBtnBg 0x2C3440FF drBtnHov drBorder drMuted pal.accent 11
-      b ← drawPill b rt.monoFont idCrop4x5 (barX + 120) (barY + 7) 46 28 "4:5"
-            (st.cropPreset == .ratio4x5) (hov == some idCrop4x5) drBtnBg 0x2C3440FF drBtnHov drBorder drMuted pal.accent 11
-      b ← drawPill b rt.monoFont idCrop1x1 (barX + 172) (barY + 7) 46 28 "1:1"
-            (st.cropPreset == .ratio1x1) (hov == some idCrop1x1) drBtnBg 0x2C3440FF drBtnHov drBorder drMuted pal.accent 11
-      b ← drawButton b rt.primaryFont idCropReset (barX + 232) (barY + 7) 68 28 "Reset"
-            (hov == some idCropReset) drBtnBg drBtnHov drBorder drMuted 11 6
-      b ← drawButton b rt.semiboldFont idCropSave (barX + 308) (barY + 7) 78 28 "Save"
-            (hov == some idCropSave) pal.good 0x22B482FF 0 0xFFFFFFFF 11 6
+      b := pushQuad b barX barY barW barH 0x131214CC 21 1 glassBorder
+      b ← drawPill b rt.monoFont idCropFree (barX + 12) (barY + 7) 52 28 "Free"
+            (st.cropPreset == .free) (hov == some idCropFree) drBtnBg glassActBg drBtnHov glassBorder drMuted pal.accent 11
+      b ← drawPill b rt.monoFont idCrop3x2 (barX + 70) (barY + 7) 46 28 "3:2"
+            (st.cropPreset == .ratio3x2) (hov == some idCrop3x2) drBtnBg glassActBg drBtnHov glassBorder drMuted pal.accent 11
+      b ← drawPill b rt.monoFont idCrop4x5 (barX + 122) (barY + 7) 46 28 "4:5"
+            (st.cropPreset == .ratio4x5) (hov == some idCrop4x5) drBtnBg glassActBg drBtnHov glassBorder drMuted pal.accent 11
+      b ← drawPill b rt.monoFont idCrop1x1 (barX + 174) (barY + 7) 46 28 "1:1"
+            (st.cropPreset == .ratio1x1) (hov == some idCrop1x1) drBtnBg glassActBg drBtnHov glassBorder drMuted pal.accent 11
+      b ← drawButton b rt.primaryFont idCropReset (barX + 234) (barY + 7) 68 28 "Reset"
+            (hov == some idCropReset) drBtnBg drBtnHov glassBorder drMuted 11 14
+      b ← drawButton b rt.semiboldFont idCropSave (barX + 310) (barY + 7) 80 28 "Save"
+            (hov == some idCropSave) pal.good 0x22B482FF 0 0xFFFFFFFF 11 14
+    else
+      let dockW : Int := 332
+      let dockH : Int := 42
+      let dockX := (stageW - dockW) / 2
+      let dockY := vh - dockH - 18
+      let btnY := dockY + 6
+      b := pushQuad b dockX dockY dockW dockH glassBg 21 1 glassBorder
+      let isFav := curTile.map (·.favorite) |>.getD false
+      let favFont := if isFav then fonts.faSolid else fonts.faRegular
+      let mut dx := dockX + 8
+      b ← drawIconButton b favFont idViewerFavorite dx btnY 36 30 "\uF004"
+            (hov == some idViewerFavorite) (if isFav then glassFavBg else 0) glassHov
+            (if isFav then pal.rose else 0) (if isFav then pal.rose else drFg) 13 15
+      dx := dx + 42
+      b := pushQuad b dx (dockY + 12) 1 18 0xEAE5DC26 0
+      dx := dx + 7
+      b ← drawIconButton b fonts.faSolid idViewerRotateCcw dx btnY 32 30 "\uF2EA"
+            (hov == some idViewerRotateCcw) 0 glassHov 0 drFg 12 15
+      dx := dx + 34
+      b ← drawIconButton b fonts.faSolid idViewerRotateCw dx btnY 32 30 "\uF2F9"
+            (hov == some idViewerRotateCw) 0 glassHov 0 drFg 12 15
+      dx := dx + 36
+      b ← drawIconTextButton b fonts.faSolid rt.primaryFont idViewerCrop dx btnY 62 30 "\uF125" "Crop"
+            (hov == some idViewerCrop) (if st.cropActive then glassActBg else 0) glassHov
+            (if st.cropActive then pal.accent else 0) (if st.cropActive then pal.accent else drFg)
+            (if st.cropActive then pal.accent else drFg) 11 11 15
+      dx := dx + 68
+      b := pushQuad b dx (dockY + 12) 1 18 0xEAE5DC26 0
+      dx := dx + 7
+      b ← drawIconTextButton b fonts.faSolid rt.primaryFont idViewerInspector dx btnY 58 30 "\uF05A" "Info"
+            (hov == some idViewerInspector) (if st.inspectorOpen then glassActBg else 0) glassHov
+            (if st.inspectorOpen then pal.accent else 0) (if st.inspectorOpen then pal.accent else drFg)
+            (if st.inspectorOpen then pal.accent else drFg) 11 11 15
+      dx := dx + 62
+      b ← drawIconTextButton b fonts.faSolid rt.primaryFont idViewerCopy dx btnY 64 30 "\uF0C5" "Copy"
+            (hov == some idViewerCopy) 0 glassHov 0 drFg drFg 11 11 15
 
     -- Right-side EXIF + Fuji Recipe + B2 Provenance Inspector Drawer (`Lilex`)
     if inspW > 0 then

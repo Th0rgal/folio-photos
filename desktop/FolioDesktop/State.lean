@@ -238,7 +238,7 @@ structure FolioState where
   theme : ThemeMode := .dark
   sidebarHidden : Bool := false
   sourceFilter : SourceFilter := .all
-  navSection : NavSection := .allPhotos
+  navSection : NavSection := .favorites
   activeTag : String := ""
   activeRecipe : String := ""
   searchQuery : String := ""
@@ -404,7 +404,13 @@ def reduce (s : FolioState) (act : FolioAction) : FolioState :=
   | .toggleTheme =>
     { s with theme := match s.theme with | .dark => .light | .light => .dark }
   | .setSourceFilter src =>
-    { s with sourceFilter := src, scrollYSub := 0 }
+    let clearRec := src != .fuji
+    let nextNav := if clearRec && s.navSection == .recipes then .allPhotos else s.navSection
+    { s with
+      sourceFilter := src
+      activeRecipe := if clearRec then "" else s.activeRecipe
+      navSection := nextNav
+      scrollYSub := 0 }
   | .setNavSection nav =>
     let clearTag := match nav with | .tags => s.activeTag | _ => ""
     let clearRec := match nav with | .recipes => s.activeRecipe | _ => ""
