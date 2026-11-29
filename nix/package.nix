@@ -178,6 +178,9 @@ SH
     if [[ -f desktop/assets/folio-photos.desktop ]]; then
       install -Dm0644 desktop/assets/folio-photos.desktop "$out/share/applications/folio-photos.desktop"
     fi
+    if [[ -f desktop/assets/folio-photos.svg ]]; then
+      install -Dm0644 desktop/assets/folio-photos.svg "$out/share/icons/hicolor/scalable/apps/folio-photos.svg"
+    fi
     runHook postInstall
   '';
 

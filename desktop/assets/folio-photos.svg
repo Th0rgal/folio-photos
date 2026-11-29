@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <rect x="6" y="6" width="116" height="116" rx="28" fill="#141414" stroke="#2F2F2F" stroke-width="2.5"/>
+  <!-- Outer frame -->
+  <rect x="26" y="30" width="76" height="68" rx="10" fill="#1C1C1C" stroke="#E6E6E5" stroke-width="3.5"/>
+  <!-- Subtle viewfinder inner hairline -->
+  <rect x="34" y="38" width="60" height="52" rx="5" fill="#141414" stroke="#3A3A3A" stroke-width="1.5"/>
+  <!-- Minimalist geometric horizon / mountain + amber sun star -->
+  <path d="M36 82 L55 58 L69 72 L78 63 L92 82 Z" fill="#E6E6E5" fill-opacity="0.9"/>
+  <circle cx="77" cy="49" r="5.5" fill="#D9B23A"/>
+</svg>
