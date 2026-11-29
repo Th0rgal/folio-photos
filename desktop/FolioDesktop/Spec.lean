@@ -152,6 +152,21 @@ theorem zoomBy_within_bounds (s : FolioState) (delta : Int) :
   simp only [reduce]
   exact clampZoomPct_bounds _
 
+theorem setZoomAt_within_bounds (s : FolioState) (targetPct : Nat)
+    (ax ay mx my : Int) :
+    100 ≤ (reduce s (.setZoomAt targetPct ax ay mx my)).viewerZoomPct ∧
+    (reduce s (.setZoomAt targetPct ax ay mx my)).viewerZoomPct ≤ 500 := by
+  unfold reduce
+  dsimp only
+  split
+  · dsimp only [minZoomPct]; omega
+  · dsimp only; exact clampZoomPct_bounds targetPct
+
+theorem setZoomAt_100_resets_pan (s : FolioState) (ax ay mx my : Int) :
+    (reduce s (.setZoomAt 100 ax ay mx my)).viewerPanX = 0 ∧
+    (reduce s (.setZoomAt 100 ax ay mx my)).viewerPanY = 0 := by
+  simp [reduce, clampZoomPct, minZoomPct, maxZoomPct]
+
 theorem toggleSidebar_involution (s : FolioState) :
     reduce (reduce s .toggleSidebar) .toggleSidebar = s := by
   cases s

@@ -234,6 +234,49 @@ def maxRowHeightPx : Nat := 360
   else if h > maxRowHeightPx then maxRowHeightPx
   else h
 
+@[inline] def clampInt (lo hi v : Int) : Int :=
+  if v < lo then lo else if v > hi then hi else v
+
+/-- Shared logical-pixel geometry for the darkroom lightbox (used by both `Ui.lean` and `Main.lean`). -/
+structure LightboxGeom where
+  stageW : Int
+  inspW : Int
+  baseW : Int
+  baseH : Int
+  drawW : Int
+  drawH : Int
+  maxPanX : Int
+  maxPanY : Int
+  panX : Int
+  panY : Int
+  imgX : Int
+  imgY : Int
+  deriving DecidableEq, Repr, Inhabited
+
+def computeLightboxGeom (vw vh : Int) (inspectorOpen cropActive : Bool)
+    (natW natH zoomPct : Nat) (rawPanX rawPanY : Int) : LightboxGeom :=
+  let inspW : Int := if inspectorOpen then min 320 (vw / 3) else 0
+  let stageW : Int := max 240 (vw - inspW)
+  let padV : Int := if cropActive then 66 else 12
+  let availW : Int := max 120 (stageW - 24)
+  let availH : Int := max 120 (vh - 2 * padV)
+  let nw : Int := max 1 natW
+  let nh : Int := max 1 natH
+  let fitByW_H : Int := (availW * nh) / nw
+  let (baseW, baseH) :=
+    if fitByW_H <= availH then (availW, max 40 fitByW_H)
+    else (max 40 ((availH * nw) / nh), availH)
+  let z : Int := clampZoomPct zoomPct
+  let drawW : Int := max 40 ((baseW * z) / 100)
+  let drawH : Int := max 40 ((baseH * z) / 100)
+  let maxPanX : Int := max 0 ((drawW - stageW + 32) / 2)
+  let maxPanY : Int := max 0 ((drawH - vh + 32) / 2)
+  let panX : Int := if z <= (minZoomPct : Int) then 0 else clampInt (-maxPanX) maxPanX rawPanX
+  let panY : Int := if z <= (minZoomPct : Int) then 0 else clampInt (-maxPanY) maxPanY rawPanY
+  let imgX : Int := (stageW - drawW) / 2 + panX
+  let imgY : Int := (vh - drawH) / 2 + panY
+  { stageW, inspW, baseW, baseH, drawW, drawH, maxPanX, maxPanY, panX, panY, imgX, imgY }
+
 structure FolioState where
   theme : ThemeMode := .dark
   sidebarHidden : Bool := false
@@ -244,6 +287,9 @@ structure FolioState where
   searchQuery : String := ""
   viewerSha : Option String := none
   viewerZoomPct : Nat := 100
+  viewerPanX : Int := 0
+  viewerPanY : Int := 0
+  hudVisible : Bool := true
   viewerTexId : Option Nat := none
   cropActive : Bool := false
   cropBox : CropBox := {}
@@ -326,10 +372,15 @@ inductive FolioAction where
   | rotateCcw (sha : String)
   | toggleCrop
   | applyCropPreset (preset : CropPreset)
+  | setCropBox (box : CropBox)
   | saveCrop (sha : String)
   | resetEdits (sha : String)
   | zoomBy (delta : Int)
+  | setZoomAt (targetPct : Nat) (anchorDx anchorDy maxPanX maxPanY : Int)
+  | panBy (dx dy maxPanX maxPanY : Int)
   | resetZoom
+  | setHudVisible (visible : Bool)
+  | toggleHud
   | toggleSidebar
   | toggleTheme
   | setSourceFilter (src : SourceFilter)
@@ -372,7 +423,13 @@ def reduce (s : FolioState) (act : FolioAction) : FolioState :=
       | none =>
         if s.cropBox.isFull then { xM := 80, yM := 80, wM := 840, hM := 840 }
         else s.cropBox
-    { s with cropActive := nextActive, cropBox := if nextActive then initBox else s.cropBox }
+    { s with
+      cropActive := nextActive
+      cropBox := if nextActive then initBox else s.cropBox
+      viewerZoomPct := if nextActive then minZoomPct else s.viewerZoomPct
+      viewerPanX := if nextActive then 0 else s.viewerPanX
+      viewerPanY := if nextActive then 0 else s.viewerPanY
+      hudVisible := true }
   | .applyCropPreset preset =>
     let curTile := s.viewerSha.bind (findTileBySha s.tiles)
     let (w, h) := match curTile with
@@ -382,6 +439,11 @@ def reduce (s : FolioState) (act : FolioAction) : FolioState :=
       cropActive := true
       cropPreset := preset
       cropBox := cropBoxForPreset preset w h }
+  | .setCropBox box =>
+    { s with
+      cropActive := true
+      cropPreset := .free
+      cropBox := CropBox.clamp box }
   | .saveCrop sha =>
     let savedCrop := if s.cropBox.isFull then none else some (CropBox.clamp s.cropBox)
     let nextTiles := mapTileBySha s.tiles sha (fun t => { t with crop := savedCrop })
@@ -396,9 +458,41 @@ def reduce (s : FolioState) (act : FolioAction) : FolioState :=
   | .zoomBy delta =>
     let next : Int := Int.ofNat s.viewerZoomPct + delta
     let clampedNat : Nat := if next < 0 then 0 else next.toNat
-    { s with viewerZoomPct := clampZoomPct clampedNat }
+    let z := clampZoomPct clampedNat
+    { s with
+      viewerZoomPct := z
+      viewerPanX := if z <= minZoomPct then 0 else s.viewerPanX
+      viewerPanY := if z <= minZoomPct then 0 else s.viewerPanY }
+  | .setZoomAt targetPct anchorDx anchorDy maxPanX maxPanY =>
+    let nextZ := clampZoomPct targetPct
+    if nextZ <= minZoomPct then
+      { s with viewerZoomPct := minZoomPct, viewerPanX := 0, viewerPanY := 0 }
+    else
+      let oldZ : Int := max (minZoomPct : Int) (Int.ofNat s.viewerZoomPct)
+      let newZ : Int := Int.ofNat nextZ
+      let rawPx : Int := anchorDx - ((anchorDx - s.viewerPanX) * newZ) / oldZ
+      let rawPy : Int := anchorDy - ((anchorDy - s.viewerPanY) * newZ) / oldZ
+      let limX := max 0 maxPanX
+      let limY := max 0 maxPanY
+      { s with
+        viewerZoomPct := nextZ
+        viewerPanX := clampInt (-limX) limX rawPx
+        viewerPanY := clampInt (-limY) limY rawPy }
+  | .panBy dx dy maxPanX maxPanY =>
+    if s.viewerZoomPct <= minZoomPct then
+      { s with viewerPanX := 0, viewerPanY := 0 }
+    else
+      let limX := max 0 maxPanX
+      let limY := max 0 maxPanY
+      { s with
+        viewerPanX := clampInt (-limX) limX (s.viewerPanX + dx)
+        viewerPanY := clampInt (-limY) limY (s.viewerPanY + dy) }
   | .resetZoom =>
-    { s with viewerZoomPct := minZoomPct }
+    { s with viewerZoomPct := minZoomPct, viewerPanX := 0, viewerPanY := 0 }
+  | .setHudVisible vis =>
+    { s with hudVisible := vis }
+  | .toggleHud =>
+    { s with hudVisible := !s.hudVisible }
   | .toggleSidebar =>
     { s with sidebarHidden := !s.sidebarHidden }
   | .toggleTheme =>
@@ -437,6 +531,9 @@ def reduce (s : FolioState) (act : FolioAction) : FolioState :=
     { s with
       viewerSha := some sha
       viewerZoomPct := minZoomPct
+      viewerPanX := 0
+      viewerPanY := 0
+      hudVisible := true
       viewerTexId := none
       cropActive := false
       cropBox := initCrop
@@ -467,6 +564,9 @@ def reduce (s : FolioState) (act : FolioAction) : FolioState :=
             { s with
               viewerSha := some next.sha256
               viewerZoomPct := minZoomPct
+              viewerPanX := 0
+              viewerPanY := 0
+              hudVisible := true
               viewerTexId := none
               cropActive := false
               cropBox := next.crop.getD {} }
@@ -506,7 +606,7 @@ def reduce (s : FolioState) (act : FolioAction) : FolioState :=
     else if s.cropActive then
       { s with cropActive := false }
     else if s.viewerSha.isSome then
-      { s with viewerSha := none, viewerTexId := none, viewerZoomPct := minZoomPct }
+      { s with viewerSha := none, viewerTexId := none, viewerZoomPct := minZoomPct, viewerPanX := 0, viewerPanY := 0, hudVisible := true }
     else
       { s with searchQuery := "", activeTag := "", activeRecipe := "" }
 

@@ -92,6 +92,7 @@ def idRecipeBase : EntityId := 200      -- up to 249
 def idTagBase : EntityId := 300         -- up to 349
 def idPaletteActionBase : EntityId := 400 -- up to 449
 def idQuickTagBase : EntityId := 500    -- up to 549
+def idFilmstripBase : EntityId := 600   -- up to 649 (filmstrip neighbors around current photo)
 def idTileBase : EntityId := 10000      -- 10000 + tile index in visibleTiles
 
 def formatBytes (n : Nat) : String :=
@@ -151,6 +152,15 @@ private def pushQuad (b : Builder) (x y w h : Int) (fill : Color) (rad : Nat := 
     (bw : Nat := 0) (border : Color := 0) : Builder :=
   let bwPx := if bw > 0 then max 1 (pxN b.sc bw) else 0
   { b with prims := b.prims.push (.quad (devRect b.sc x y w h) fill (pxN b.sc rad) bwPx border) }
+
+/-- Multi-layered macOS vibrancy glass capsule (soft shadow + translucent obsidian fill + top sheen + hairline). -/
+private def pushGlassPill (b : Builder) (x y w h : Int) (fill border : Color) (rad : Nat) : Builder :=
+  let r := devRect b.sc x y w h
+  let radPx := pxN b.sc rad
+  let bwPx := max 1 (pxN b.sc 1)
+  let b1 := { b with prims := b.prims.push (.shadow r 0x0000005C radPx (max 1 (pxN b.sc 12))) }
+  let b2 := { b1 with prims := b1.prims.push (.quad r fill radPx bwPx border) }
+  { b2 with prims := b2.prims.push (.linear r 0xFFFFFF14 0xFFFFFF00 180 radPx) }
 
 private def pushRRect (b : Builder) (x y w h : Int) (fill : Color)
     (bt br bb bl : Nat) (border : Color) : Builder :=
@@ -617,11 +627,12 @@ def buildFrame (rt : Runtime.RuntimeState FolioState) (fonts : ExtraFonts) :
         b := pushQuad b (bodyX + bodyW + 6) barY 4 barH pal.fgSubtle 2
 
   -- ===========================================================================
-  -- 4. `#0B0B0C` PURE DARKROOM FULLSCREEN LIGHTBOX (Apple Photos Floating Overlays)
+  -- 4. `#0B0B0C` PURE DARKROOM FULLSCREEN LIGHTBOX (Apple Preview & Photos Glass HUD)
   -- ===========================================================================
   if let some sha := st.viewerSha then
     let curTile := findTileBySha st.tiles sha
     let visForViewer := visibleTiles st
+    let visArrV := visForViewer.toArray
     let curIdxOpt : Option Nat :=
       let rec findI (xs : List PhotoTile) (i : Nat) : Option Nat :=
         match xs with
@@ -634,21 +645,14 @@ def buildFrame (rt : Runtime.RuntimeState FolioState) (fonts : ExtraFonts) :
     let drBorder : Color := 0x2F2F34FF
     let drFg : Color := 0xF4F4F5FF
     let drMuted : Color := 0xA1A1AAFF
-    let glassBg : Color := 0x131214BC
-    let glassHov : Color := 0x27262AE0
-    let glassBorder : Color := 0xEAE5DC38
-    let glassActBg : Color := 0x223246DC
-    let glassFavBg : Color := 0x3C1A23DC
+    let glassBg : Color := 0x121215C4
+    let glassHov : Color := 0x29292EE6
+    let glassBorder : Color := 0xEAE5DC3C
+    let glassActBg : Color := 0x223246E0
+    let glassFavBg : Color := 0x3C1A23E0
 
     b := pushQuad b 0 0 vw vh drBg 0
 
-    let inspW : Int := if st.inspectorOpen then min 320 (vw / 3) else 0
-    let stageW := max 240 (vw - inspW)
-
-    -- Full-bleed image stage (fills 0..vh cleanly beneath Apple-style floating overlays)
-    let padV : Int := if st.cropActive then 66 else 12
-    let availW := max 120 (stageW - 24)
-    let availH := max 120 (vh - 2 * padV)
     let texToUse := st.viewerTexId.orElse (fun _ => curTile.bind (·.texId))
     let (natW, natH) : Nat × Nat :=
       match texToUse.bind (fun idx => b.ac.images[idx]?) with
@@ -656,33 +660,33 @@ def buildFrame (rt : Runtime.RuntimeState FolioState) (fonts : ExtraFonts) :
       | none => match curTile with
         | some t => t.effectiveDims
         | none => (3, 2)
-    let fitByW_H : Int := (availW * (natH : Int)) / (natW : Int)
-    let (baseW, baseH) :=
-      if fitByW_H <= availH then (availW, max 40 fitByW_H)
-      else (max 40 ((availH * (natW : Int)) / (natH : Int)), availH)
-    let zoomMul : Int := st.viewerZoomPct
-    let drawW := max 40 ((baseW * zoomMul) / 100)
-    let drawH := max 40 ((baseH * zoomMul) / 100)
-    let imgX := (stageW - drawW) / 2
-    let imgY := (vh - drawH) / 2
+    let g := computeLightboxGeom vw vh st.inspectorOpen st.cropActive natW natH
+      st.viewerZoomPct st.viewerPanX st.viewerPanY
+    let stageW := g.stageW
+    let inspW := g.inspW
+    let drawW := g.drawW
+    let drawH := g.drawH
+    let imgX := g.imgX
+    let imgY := g.imgY
 
     b := { b with prims := b.prims.push (.clipPush (devRect sc 0 0 stageW vh)) }
     match texToUse with
     | some tid =>
       b := { b with prims := b.prims.push (.image tid ⟨0, 0, 0, 0⟩ (devRect sc imgX imgY drawW drawH) (pxN sc pal.photoCornerPx)) }
+      -- Subtle 1px darkroom hairline so dark edges never melt into #0B0B0C
+      b := pushQuad b imgX imgY drawW drawH 0 pal.photoCornerPx 1 0xFFFFFF1A
     | none =>
       b := pushQuad b imgX imgY drawW drawH 0x161618FF 4 1 drBorder
       b ← drawText b rt.monoFont 12 (imgX + 20) (imgY + drawH / 2) drMuted "Rendering full-resolution photo..."
 
-    -- Interactive rule-of-thirds crop overlay (`Shift+C`)
+    -- Interactive rule-of-thirds crop overlay (`Shift+C`, draggable corners + box move)
     if st.cropActive then
       let cb := st.cropBox.clamp
       let cropX := imgX + (drawW * (cb.xM : Int)) / 1000
       let cropY := imgY + (drawH * (cb.yM : Int)) / 1000
       let cropW := max 24 ((drawW * (cb.wM : Int)) / 1000)
       let cropH := max 24 ((drawH * (cb.hM : Int)) / 1000)
-      let maskCol : Color := 0x000000A8
-      -- Dim outside crop box (4 surrounding bands)
+      let maskCol : Color := 0x000000AC
       if cropY > imgY then
         b := pushQuad b imgX imgY drawW (cropY - imgY) maskCol 0
       if cropY + cropH < imgY + drawH then
@@ -692,109 +696,215 @@ def buildFrame (rt : Runtime.RuntimeState FolioState) (fonts : ExtraFonts) :
       if cropX + cropW < imgX + drawW then
         b := pushQuad b (cropX + cropW) cropY ((imgX + drawW) - (cropX + cropW)) cropH maskCol 0
       -- Crisp outer crop border + rule-of-thirds lines
-      b := pushQuad b cropX cropY cropW cropH 0 0 2 0xFFFFFFFF
-      let thirdCol : Color := 0xFFFFFF66
+      b := pushQuad b cropX cropY cropW cropH 0 0 1 0xFFFFFFE6
+      let thirdCol : Color := 0xFFFFFF58
       b := pushQuad b (cropX + cropW / 3) cropY 1 cropH thirdCol 0
       b := pushQuad b (cropX + (cropW * 2) / 3) cropY 1 cropH thirdCol 0
       b := pushQuad b cropX (cropY + cropH / 3) cropW 1 thirdCol 0
       b := pushQuad b cropX (cropY + (cropH * 2) / 3) cropW 1 thirdCol 0
-      -- Corner handles
-      let hSz : Int := 10
-      b := pushQuad b (cropX - 2) (cropY - 2) hSz hSz pal.accent 2
-      b := pushQuad b (cropX + cropW - hSz + 2) (cropY - 2) hSz hSz pal.accent 2
-      b := pushQuad b (cropX - 2) (cropY + cropH - hSz + 2) hSz hSz pal.accent 2
-      b := pushQuad b (cropX + cropW - hSz + 2) (cropY + cropH - hSz + 2) hSz hSz pal.accent 2
+      -- macOS Preview style L-bracket corner handles
+      let arm : Int := 16
+      let thk : Int := 3
+      let hCol : Color := 0xFFFFFFFF
+      -- Top-left
+      b := pushQuad b (cropX - 1) (cropY - 1) arm thk hCol 1
+      b := pushQuad b (cropX - 1) (cropY - 1) thk arm hCol 1
+      -- Top-right
+      b := pushQuad b (cropX + cropW - arm + 1) (cropY - 1) arm thk hCol 1
+      b := pushQuad b (cropX + cropW - thk + 1) (cropY - 1) thk arm hCol 1
+      -- Bottom-left
+      b := pushQuad b (cropX - 1) (cropY + cropH - thk + 1) arm thk hCol 1
+      b := pushQuad b (cropX - 1) (cropY + cropH - arm + 1) thk arm hCol 1
+      -- Bottom-right
+      b := pushQuad b (cropX + cropW - arm + 1) (cropY + cropH - thk + 1) arm thk hCol 1
+      b := pushQuad b (cropX + cropW - thk + 1) (cropY + cropH - arm + 1) thk arm hCol 1
 
     b := { b with prims := b.prims.push .clipPop }
 
-    -- Top-left floating translucent title pill over the image
-    let vTitle := match curTile with
-      | some t =>
-        let extra := if !t.recipeFilm.isEmpty then s!" · {t.recipeFilm}" else if !t.cameraModel.isEmpty then s!" · {t.cameraModel}" else ""
-        truncateStr (t.stem ++ extra) 30
-      | none => "Darkroom"
-    let counterTxt := match curIdxOpt with
-      | some i => s!"{i + 1}/{visForViewer.length}"
-      | none => ""
-    let titleEstW : Int := (vTitle.length : Int) * 7 + (if counterTxt.isEmpty then 0 else (counterTxt.length : Int) * 6 + 14) + 28
-    let titlePillW : Int := min (max 120 titleEstW) (max 140 (stageW - 140))
-    b := pushQuad b 16 14 titlePillW 34 glassBg 17 1 glassBorder
-    b ← drawText b rt.semiboldFont 12 30 35 drFg vTitle
-    if !counterTxt.isEmpty && titlePillW > 160 then
-      let cntW : Int := (counterTxt.length : Int) * 6 + 12
-      b ← drawText b rt.monoFont 10 (16 + titlePillW - cntW - 2) 35 drMuted counterTxt "tnum"
+    let showHud := st.hudVisible || st.cropActive
+    if showHud then
+      -- Top-left floating frosted title pill + optional inline EXIF shooting telemetry pill
+      let vTitle := match curTile with
+        | some t =>
+          let extra := if !t.recipeFilm.isEmpty then s!" · {t.recipeFilm}" else if !t.cameraModel.isEmpty then s!" · {t.cameraModel}" else ""
+          truncateStr (t.stem ++ extra) 30
+        | none => "Darkroom"
+      let counterTxt := match curIdxOpt with
+        | some i => s!"{i + 1}/{visForViewer.length}"
+        | none => ""
+      let titleEstW : Int := (vTitle.length : Int) * 7 + (if counterTxt.isEmpty then 0 else (counterTxt.length : Int) * 6 + 14) + 28
+      let titlePillW : Int := min (max 120 titleEstW) (max 140 (stageW - 140))
+      b := pushGlassPill b 16 14 titlePillW 34 glassBg glassBorder 17
+      b ← drawText b rt.semiboldFont 12 30 35 drFg vTitle
+      if !counterTxt.isEmpty && titlePillW > 160 then
+        let cntW : Int := (counterTxt.length : Int) * 6 + 12
+        b ← drawText b rt.monoFont 10 (16 + titlePillW - cntW - 2) 35 drMuted counterTxt "tnum"
 
-    -- Top-right floating circular Close pill (and optional Zoom pill when zoomed)
-    let closeX := stageW - 16 - 34
-    b ← drawIconButton b fonts.faSolid idViewerClose closeX 14 34 34 "\uF00D"
-          (hov == some idViewerClose) glassBg glassHov glassBorder drFg 13 17
-    if st.viewerZoomPct != 100 then
-      b ← drawButton b rt.monoFont idViewerZoomReset (closeX - 58) 14 50 34 s!"{st.viewerZoomPct}%"
-            (hov == some idViewerZoomReset) glassBg glassHov glassBorder pal.accent 10 17
+      -- Quick-peek inline EXIF telemetry pill (when Inspector drawer is closed)
+      if !st.inspectorOpen then
+        if let some t := curTile then
+          let isoStr := if t.iso > 0 then s!"ISO {t.iso}" else ""
+          let exifParts := [t.focalLength, t.aperture, t.shutter, isoStr].filter (fun s => !s.isEmpty)
+          if !exifParts.isEmpty then
+            let exifTxt := String.intercalate " · " exifParts
+            let exifW : Int := min (max 96 ((exifTxt.length : Int) * 6 + 24)) (max 120 (stageW - 160))
+            if 16 + titlePillW + 8 + exifW < stageW - 110 then
+              b := pushGlassPill b (16 + titlePillW + 8) 14 exifW 34 glassBg glassBorder 17
+              b ← drawText b rt.monoFont 10 (16 + titlePillW + 20) 35 drMuted exifTxt "tnum"
+            else
+              b := pushGlassPill b 16 54 exifW 26 glassBg glassBorder 13
+              b ← drawText b rt.monoFont 10 28 71 drMuted exifTxt "tnum"
 
-    -- Left & right edge floating Prev / Next circular glass chevrons
-    if visForViewer.length > 1 then
-      let navY := (vh - 38) / 2
-      b ← drawIconButton b fonts.faSolid idViewerPrev 16 navY 38 38 "\uF053"
-            (hov == some idViewerPrev) glassBg glassHov glassBorder drFg 13 19 2
-      b ← drawIconButton b fonts.faSolid idViewerNext (stageW - 16 - 38) navY 38 38 "\uF054"
-            (hov == some idViewerNext) glassBg glassHov glassBorder drFg 13 19 3
+      -- Top-right floating circular Close pill (and Zoom % reset pill when zoomed)
+      let closeX := stageW - 16 - 34
+      b := { b with prims := b.prims.push (.shadow (devRect sc closeX 14 34 34) 0x0000005C (pxN sc 17) (max 1 (pxN sc 10))) }
+      b ← drawIconButton b fonts.faSolid idViewerClose closeX 14 34 34 "\uF00D"
+            (hov == some idViewerClose) glassBg glassHov glassBorder drFg 13 17
+      if st.viewerZoomPct != 100 then
+        b := { b with prims := b.prims.push (.shadow (devRect sc (closeX - 62) 14 54 34) 0x0000005C (pxN sc 17) (max 1 (pxN sc 10))) }
+        b ← drawButton b rt.monoFont idViewerZoomReset (closeX - 62) 14 54 34 s!"{st.viewerZoomPct}%"
+              (hov == some idViewerZoomReset) glassBg glassHov glassBorder pal.accent 10 17
 
-    -- Floating Bottom-Center Overlay: Apple Photos Frosted Action Dock OR Crop Presets Bar
-    if st.cropActive then
-      let barW : Int := 404
-      let barH : Int := 42
-      let barX := (stageW - barW) / 2
-      let barY := vh - barH - 18
-      b := pushQuad b barX barY barW barH 0x131214CC 21 1 glassBorder
-      b ← drawPill b rt.monoFont idCropFree (barX + 12) (barY + 7) 52 28 "Free"
-            (st.cropPreset == .free) (hov == some idCropFree) drBtnBg glassActBg drBtnHov glassBorder drMuted pal.accent 11
-      b ← drawPill b rt.monoFont idCrop3x2 (barX + 70) (barY + 7) 46 28 "3:2"
-            (st.cropPreset == .ratio3x2) (hov == some idCrop3x2) drBtnBg glassActBg drBtnHov glassBorder drMuted pal.accent 11
-      b ← drawPill b rt.monoFont idCrop4x5 (barX + 122) (barY + 7) 46 28 "4:5"
-            (st.cropPreset == .ratio4x5) (hov == some idCrop4x5) drBtnBg glassActBg drBtnHov glassBorder drMuted pal.accent 11
-      b ← drawPill b rt.monoFont idCrop1x1 (barX + 174) (barY + 7) 46 28 "1:1"
-            (st.cropPreset == .ratio1x1) (hov == some idCrop1x1) drBtnBg glassActBg drBtnHov glassBorder drMuted pal.accent 11
-      b ← drawButton b rt.primaryFont idCropReset (barX + 234) (barY + 7) 68 28 "Reset"
-            (hov == some idCropReset) drBtnBg drBtnHov glassBorder drMuted 11 14
-      b ← drawButton b rt.semiboldFont idCropSave (barX + 310) (barY + 7) 80 28 "Save"
-            (hov == some idCropSave) pal.good 0x22B482FF 0 0xFFFFFFFF 11 14
-    else
-      let dockW : Int := 332
-      let dockH : Int := 42
-      let dockX := (stageW - dockW) / 2
-      let dockY := vh - dockH - 18
-      let btnY := dockY + 6
-      b := pushQuad b dockX dockY dockW dockH glassBg 21 1 glassBorder
-      let isFav := curTile.map (·.favorite) |>.getD false
-      let favFont := if isFav then fonts.faSolid else fonts.faRegular
-      let mut dx := dockX + 8
-      b ← drawIconButton b favFont idViewerFavorite dx btnY 36 30 "\uF004"
-            (hov == some idViewerFavorite) (if isFav then glassFavBg else 0) glassHov
-            (if isFav then pal.rose else 0) (if isFav then pal.rose else drFg) 13 15
-      dx := dx + 42
-      b := pushQuad b dx (dockY + 12) 1 18 0xEAE5DC26 0
-      dx := dx + 7
-      b ← drawIconButton b fonts.faSolid idViewerRotateCcw dx btnY 32 30 "\uF2EA"
-            (hov == some idViewerRotateCcw) 0 glassHov 0 drFg 12 15
-      dx := dx + 34
-      b ← drawIconButton b fonts.faSolid idViewerRotateCw dx btnY 32 30 "\uF2F9"
-            (hov == some idViewerRotateCw) 0 glassHov 0 drFg 12 15
-      dx := dx + 36
-      b ← drawIconTextButton b fonts.faSolid rt.primaryFont idViewerCrop dx btnY 62 30 "\uF125" "Crop"
-            (hov == some idViewerCrop) (if st.cropActive then glassActBg else 0) glassHov
-            (if st.cropActive then pal.accent else 0) (if st.cropActive then pal.accent else drFg)
-            (if st.cropActive then pal.accent else drFg) 11 11 15
-      dx := dx + 68
-      b := pushQuad b dx (dockY + 12) 1 18 0xEAE5DC26 0
-      dx := dx + 7
-      b ← drawIconTextButton b fonts.faSolid rt.primaryFont idViewerInspector dx btnY 58 30 "\uF05A" "Info"
-            (hov == some idViewerInspector) (if st.inspectorOpen then glassActBg else 0) glassHov
-            (if st.inspectorOpen then pal.accent else 0) (if st.inspectorOpen then pal.accent else drFg)
-            (if st.inspectorOpen then pal.accent else drFg) 11 11 15
-      dx := dx + 62
-      b ← drawIconTextButton b fonts.faSolid rt.primaryFont idViewerCopy dx btnY 64 30 "\uF0C5" "Copy"
-            (hov == some idViewerCopy) 0 glassHov 0 drFg drFg 11 11 15
+      -- Left & right edge floating Prev / Next circular glass chevrons
+      if visForViewer.length > 1 then
+        let navY := (vh - 38) / 2
+        b := { b with prims := b.prims.push (.shadow (devRect sc 16 navY 38 38) 0x0000005C (pxN sc 19) (max 1 (pxN sc 10))) }
+        b ← drawIconButton b fonts.faSolid idViewerPrev 16 navY 38 38 "\uF053"
+              (hov == some idViewerPrev) glassBg glassHov glassBorder drFg 13 19 2
+        b := { b with prims := b.prims.push (.shadow (devRect sc (stageW - 16 - 38) navY 38 38) 0x0000005C (pxN sc 19) (max 1 (pxN sc 10))) }
+        b ← drawIconButton b fonts.faSolid idViewerNext (stageW - 16 - 38) navY 38 38 "\uF054"
+              (hov == some idViewerNext) glassBg glassHov glassBorder drFg 13 19 3
+
+      -- Floating Bottom-Center Overlay: Crop Presets Bar OR (Filmstrip Scrubber + Apple Action Dock)
+      if st.cropActive then
+        let barW : Int := 404
+        let barH : Int := 42
+        let barX := (stageW - barW) / 2
+        let barY := vh - barH - 18
+        b := pushGlassPill b barX barY barW barH 0x131214D4 glassBorder 21
+        b ← drawPill b rt.monoFont idCropFree (barX + 12) (barY + 7) 52 28 "Free"
+              (st.cropPreset == .free) (hov == some idCropFree) drBtnBg glassActBg drBtnHov glassBorder drMuted pal.accent 11
+        b ← drawPill b rt.monoFont idCrop3x2 (barX + 70) (barY + 7) 46 28 "3:2"
+              (st.cropPreset == .ratio3x2) (hov == some idCrop3x2) drBtnBg glassActBg drBtnHov glassBorder drMuted pal.accent 11
+        b ← drawPill b rt.monoFont idCrop4x5 (barX + 122) (barY + 7) 46 28 "4:5"
+              (st.cropPreset == .ratio4x5) (hov == some idCrop4x5) drBtnBg glassActBg drBtnHov glassBorder drMuted pal.accent 11
+        b ← drawPill b rt.monoFont idCrop1x1 (barX + 174) (barY + 7) 46 28 "1:1"
+              (st.cropPreset == .ratio1x1) (hov == some idCrop1x1) drBtnBg glassActBg drBtnHov glassBorder drMuted pal.accent 11
+        b ← drawButton b rt.primaryFont idCropReset (barX + 234) (barY + 7) 68 28 "Reset"
+              (hov == some idCropReset) drBtnBg drBtnHov glassBorder drMuted 11 14
+        b ← drawButton b rt.semiboldFont idCropSave (barX + 310) (barY + 7) 80 28 "Save"
+              (hov == some idCropSave) pal.good 0x22B482FF 0 0xFFFFFFFF 11 14
+      else
+        let dockW : Int := 332
+        let dockH : Int := 42
+        let dockX := (stageW - dockW) / 2
+        let dockY := vh - dockH - 18
+        let btnY := dockY + 6
+
+        -- Apple Photos floating Filmstrip Scrubber right above the action dock
+        if let some curIdx := curIdxOpt then
+          if visArrV.size > 1 && stageW >= 420 && vh >= 480 then
+            let halfWin : Nat := 4
+            let startIdx : Nat := if curIdx >= halfWin then curIdx - halfWin else 0
+            let endIdx : Nat := min visArrV.size (startIdx + 9)
+            let startIdx := if endIdx - startIdx < 9 && endIdx >= 9 then endIdx - 9 else startIdx
+            let count := endIdx - startIdx
+            if count > 1 then
+              let thumbW : Int := 38
+              let thumbH : Int := 26
+              let curW : Int := 46
+              let curH : Int := 32
+              let gap : Int := 5
+              let stripInnerW : Int := ((count - 1 : Nat) : Int) * (thumbW + gap) + curW
+              let stripW : Int := stripInnerW + 18
+              let stripH : Int := 44
+              let stripX := (stageW - stripW) / 2
+              let stripY := dockY - stripH - 8
+              b := pushGlassPill b stripX stripY stripW stripH glassBg glassBorder 14
+              let mut fx := stripX + 9
+              for k in [0:count] do
+                let tidx := startIdx + k
+                let isCur := tidx == curIdx
+                let fw := if isCur then curW else thumbW
+                let fh := if isCur then curH else thumbH
+                let fy := stripY + (stripH - fh) / 2
+                let fid : EntityId := idFilmstripBase + k
+                let isFHov := hov == some fid
+                if let some ft := visArrV[tidx]? then
+                  match ft.texId with
+                  | some tslot =>
+                    b := { b with prims := b.prims.push (.image tslot ⟨0, 0, 0, 0⟩ (devRect sc fx fy fw fh) (pxN sc 4)) }
+                  | none =>
+                    b := pushQuad b fx fy fw fh 0x242428FF 4
+                  if isCur then
+                    b := pushQuad b fx fy fw fh 0 4 2 0xFFFFFFFF
+                  else if isFHov then
+                    b := pushQuad b fx fy fw fh 0 4 1 pal.accent
+                  else
+                    b := pushQuad b fx fy fw fh 0 4 1 0xFFFFFF28
+                  b := pushHit b fid fx fy fw fh
+                fx := fx + fw + gap
+
+        -- Bottom floating frosted action dock
+        b := pushGlassPill b dockX dockY dockW dockH glassBg glassBorder 21
+        let isFav := curTile.map (·.favorite) |>.getD false
+        let favFont := if isFav then fonts.faSolid else fonts.faRegular
+        let mut dx := dockX + 8
+        b ← drawIconButton b favFont idViewerFavorite dx btnY 36 30 "\uF004"
+              (hov == some idViewerFavorite) (if isFav then glassFavBg else 0) glassHov
+              (if isFav then pal.rose else 0) (if isFav then pal.rose else drFg) 13 15
+        dx := dx + 42
+        b := pushQuad b dx (dockY + 12) 1 18 0xEAE5DC26 0
+        dx := dx + 7
+        b ← drawIconButton b fonts.faSolid idViewerRotateCcw dx btnY 32 30 "\uF2EA"
+              (hov == some idViewerRotateCcw) 0 glassHov 0 drFg 12 15
+        dx := dx + 34
+        b ← drawIconButton b fonts.faSolid idViewerRotateCw dx btnY 32 30 "\uF2F9"
+              (hov == some idViewerRotateCw) 0 glassHov 0 drFg 12 15
+        dx := dx + 36
+        b ← drawIconTextButton b fonts.faSolid rt.primaryFont idViewerCrop dx btnY 62 30 "\uF125" "Crop"
+              (hov == some idViewerCrop) (if st.cropActive then glassActBg else 0) glassHov
+              (if st.cropActive then pal.accent else 0) (if st.cropActive then pal.accent else drFg)
+              (if st.cropActive then pal.accent else drFg) 11 11 15
+        dx := dx + 68
+        b := pushQuad b dx (dockY + 12) 1 18 0xEAE5DC26 0
+        dx := dx + 7
+        b ← drawIconTextButton b fonts.faSolid rt.primaryFont idViewerInspector dx btnY 58 30 "\uF05A" "Info"
+              (hov == some idViewerInspector) (if st.inspectorOpen then glassActBg else 0) glassHov
+              (if st.inspectorOpen then pal.accent else 0) (if st.inspectorOpen then pal.accent else drFg)
+              (if st.inspectorOpen then pal.accent else drFg) 11 11 15
+        dx := dx + 62
+        b ← drawIconTextButton b fonts.faSolid rt.primaryFont idViewerCopy dx btnY 64 30 "\uF0C5" "Copy"
+              (hov == some idViewerCopy) 0 glassHov 0 drFg drFg 11 11 15
+
+    -- macOS Preview style Mini Zoom Navigator Inset (bottom-right when zoomed > 125%)
+    if st.viewerZoomPct > 125 && !st.cropActive && stageW >= 540 then
+      let navMaxW : Int := 116
+      let navMaxH : Int := 78
+      let navFitH : Int := (navMaxW * (natH : Int)) / (max 1 natW : Int)
+      let (nw, nh) :=
+        if navFitH <= navMaxH then (navMaxW, max 32 navFitH)
+        else (max 32 ((navMaxH * (natW : Int)) / (max 1 natH : Int)), navMaxH)
+      let pad : Int := 6
+      let boxW := nw + pad * 2
+      let boxH := nh + pad * 2
+      let bx := stageW - boxW - 16
+      let by_ := vh - boxH - 18
+      b := pushGlassPill b bx by_ boxW boxH glassBg glassBorder 10
+      let tx := bx + pad
+      let ty := by_ + pad
+      if let some tid := texToUse then
+        b := { b with prims := b.prims.push (.image tid ⟨0, 0, 0, 0⟩ (devRect sc tx ty nw nh) (pxN sc 4)) }
+      -- Compute visible viewport box inside the image
+      let visX0 := clampInt 0 drawW (-imgX)
+      let visY0 := clampInt 0 drawH (-imgY)
+      let visX1 := clampInt 0 drawW (stageW - imgX)
+      let visY1 := clampInt 0 drawH (vh - imgY)
+      let rx := tx + (visX0 * nw) / max 1 drawW
+      let ry := ty + (visY0 * nh) / max 1 drawH
+      let rw := max 8 (((visX1 - visX0) * nw) / max 1 drawW)
+      let rh := max 8 (((visY1 - visY0) * nh) / max 1 drawH)
+      b := pushQuad b rx ry rw rh 0xFFFFFF1C 2 1 pal.accent
 
     -- Right-side EXIF + Fuji Recipe + B2 Provenance Inspector Drawer (`Lilex`)
     if inspW > 0 then
@@ -871,10 +981,11 @@ def buildFrame (rt : Runtime.RuntimeState FolioState) (fonts : ExtraFonts) :
           b ← drawText b rt.monoFont 11 (ix + 18) ry pal.accent (truncateStr tagsStr 34)
 
   -- ===========================================================================
-  -- 5. COMMAND PALETTE OVERLAY (`Cmd/Ctrl+K`)
+  -- 5. COMMAND PALETTE OVERLAY (`Cmd/Ctrl+K`, with real backdropBlur!)
   -- ===========================================================================
   if st.paletteOpen then
-    b := pushQuad b 0 0 vw vh 0x00000090 0
+    b := { b with prims := b.prims.push (.backdropBlur 6) }
+    b := pushQuad b 0 0 vw vh 0x00000078 0
     b := pushHit b idPaletteBackdrop 0 0 vw vh
     let pw : Int := min 520 (vw - 64)
     let ph : Int := min 470 (vh - 80)

@@ -255,6 +255,7 @@ def tagDataOffer : UInt64 := 12
 def tagFrameCallback : UInt64 := 13
 def tagShmBufferA : UInt64 := 14
 def tagShmBufferB : UInt64 := 15
+def tagPinchGesture : UInt64 := 16
 
 /-- Registered core + extension `wl_interface*` pointers for a Wayland session. -/
 structure ProtocolInterfaces where
@@ -279,6 +280,8 @@ structure ProtocolInterfaces where
   wpViewport : USize := 0
   zwpTextInputManager : USize := 0
   zwpTextInput : USize := 0
+  zwpPointerGestures : USize := 0
+  zwpPointerGesturePinch : USize := 0
   deriving Repr, Inhabited
 
 /-- Build extension `wl_interface*` descriptors (`xdg-shell`, `wp-fractional-scale-v1`,
@@ -426,11 +429,33 @@ def initProtocolInterfaces (loadCore : Bool := true) : IO ProtocolInterfaces := 
     ]
     events := #[]
   }
+  let zwpPointerGesturePinch ← makeInterface {
+    name := "zwp_pointer_gesture_pinch_v1"
+    version := 1
+    methods := #[
+      { name := "destroy", signature := "" }
+    ]
+    events := #[
+      { name := "begin", signature := "uuou", types := #[0, 0, wlSurface, 0] },
+      { name := "update", signature := "uffff" },
+      { name := "end", signature := "uui" }
+    ]
+  }
+  let zwpPointerGestures ← makeInterface {
+    name := "zwp_pointer_gestures_v1"
+    version := 1
+    methods := #[
+      { name := "get_swipe_gesture", signature := "no", types := #[0, wlPointer] },
+      { name := "get_pinch_gesture", signature := "no", types := #[zwpPointerGesturePinch, wlPointer] }
+    ]
+    events := #[]
+  }
   return {
     wlRegistry, wlCompositor, wlSurface, wlShm, wlSeat, wlPointer, wlKeyboard, wlCallback,
     wlShmPool, wlBuffer, wpCursorShapeManager, wpCursorShapeDevice,
     xdgWmBase, xdgSurface, xdgToplevel, wpFractionalScaleManager, wpFractionalScale,
-    wpViewporter, wpViewport, zwpTextInputManager, zwpTextInput
+    wpViewporter, wpViewport, zwpTextInputManager, zwpTextInput,
+    zwpPointerGestures, zwpPointerGesturePinch
   }
 
 /-- Decoded XKB key translation packet from `FFI.xkbKey` (`13 + utf8_len` bytes). -/
@@ -494,6 +519,8 @@ structure WindowHandles where
   shmGlobal : USize := 0
   cursorManager : USize := 0
   cursorDevice : USize := 0
+  pointerGestures : USize := 0
+  pinchGesture : USize := 0
   seatVersion : UInt32 := 1
   pointer : USize := 0
   keyboard : USize := 0
@@ -622,6 +649,7 @@ def openWindow (title appId : String) (initW initH initScale120 : Nat) : IO Wayl
   let (viewporter, _) ← bind "wp_viewporter" ifaces.wpViewporter 1 1 0 true
   let (scaleMgr, _) ← bind "wp_fractional_scale_manager_v1" ifaces.wpFractionalScaleManager 1 1 0 false
   let (cursorManager, _) ← bind "wp_cursor_shape_manager_v1" ifaces.wpCursorShapeManager 1 1 0 false
+  let (pointerGestures, _) ← bind "zwp_pointer_gestures_v1" ifaces.zwpPointerGestures 1 1 0 false
   let (seat, seatVersion) ← bind "wl_seat" ifaces.wlSeat 5 1 tagSeat false
   let (manager, _) ← bind "zwp_text_input_manager_v3" ifaces.zwpTextInputManager 1 1 0 false
   let textInput ← if seat != 0 && manager != 0 then
@@ -638,7 +666,7 @@ def openWindow (title appId : String) (initW initH initScale120 : Nat) : IO Wayl
   let _ ← marshalRequest surface 6 0 4 0 0 #[]
   return {
     headless := false, display := disp, ifaces, hasLinuxDmabuf
-    window := { surface, viewport, shmGlobal, cursorManager, seatVersion, textInput, fnFlush, fnDispatch, fnMmap, fnMunmap, fnClose, fnDisconnect, fnProxyDestroy }
+    window := { surface, viewport, shmGlobal, cursorManager, pointerGestures, seatVersion, textInput, fnFlush, fnDispatch, fnMmap, fnMunmap, fnClose, fnDisconnect, fnProxyDestroy }
     pendingW := initW, pendingH := initH, scale120 := initScale120 }
 
 /-- Destroy any live `wl_callback` proxy via `wl_proxy_destroy` (NEVER `WL_MARSHAL_FLAG_DESTROY`,
@@ -840,7 +868,10 @@ def stepWireEvent (c : WaylandClient) (ev : WlWireEvent) : IO (WaylandClient × 
         let cursorDevice ← if st.window.cursorManager != 0 then
           marshalRequest st.window.cursorManager 1 st.ifaces.wpCursorShapeDevice 1 0 0 #[.newId, .obj p]
         else pure 0
-        st := { st with window := { st.window with pointer := p, cursorDevice } }
+        let pinchGesture ← if st.window.pointerGestures != 0 then
+          marshalRequest st.window.pointerGestures 1 st.ifaces.zwpPointerGesturePinch 1 0 tagPinchGesture #[.newId, .obj p]
+        else pure 0
+        st := { st with window := { st.window with pointer := p, cursorDevice, pinchGesture } }
       if caps &&& 2 != 0 && st.window.keyboard == 0 then
         let k ← marshalRequest ev.proxy 1 st.ifaces.wlKeyboard st.window.seatVersion 0 tagKeyboard #[.newId]
         st := { st with window := { st.window with keyboard := k } }
@@ -886,6 +917,24 @@ def stepWireEvent (c : WaylandClient) (ev : WlWireEvent) : IO (WaylandClient × 
         let (dx, dy) := if axis == 0 then (0, d) else (d, 0)
         out := out.push (.time ms)
         out := out.push (.scroll st.pointerXSub st.pointerYSub dx dy)
+  else if ev.tag == tagPinchGesture then
+    if ev.opcode == 0 then
+      if let (some (WlWireArg.uint ms), some (WlWireArg.uint fingers)) := (ev.arg? 1, ev.arg? 3) then
+        out := out.push (.time ms)
+        out := out.push (.pinchBegin st.pointerXSub st.pointerYSub fingers.toNat)
+    else if ev.opcode == 1 then
+      if let (some (WlWireArg.uint ms), some (WlWireArg.fixed fdx), some (WlWireArg.fixed fdy), some (WlWireArg.fixed fscale)) :=
+          (ev.arg? 0, ev.arg? 1, ev.arg? 2, ev.arg? 3) then
+        let dx := wlFixedToSub fdx
+        let dy := wlFixedToSub fdy
+        let sRaw : Int := (fscale * 1000) / 256
+        let scaleMilli : Nat := if sRaw < 100 then 100 else min 10000 sRaw.toNat
+        out := out.push (.time ms)
+        out := out.push (.pinchUpdate st.pointerXSub st.pointerYSub dx dy scaleMilli)
+    else if ev.opcode == 2 then
+      if let (some (WlWireArg.uint ms), some (WlWireArg.int cancelled)) := (ev.arg? 1, ev.arg? 2) then
+        out := out.push (.time ms)
+        out := out.push (.pinchEnd (cancelled != 0))
   else if ev.tag == tagKeyboard then
     if ev.opcode == 0 then
       if let (some (WlWireArg.fd fd), some (WlWireArg.uint sz)) := (ev.arg? 1, ev.arg? 2) then

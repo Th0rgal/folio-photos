@@ -154,6 +154,10 @@ inductive Event where
   | drop (x y : Int) (mime : String) (fd : Nat)
   /-- Compositor timestamp (ms) of the input events that follow, for double-click and repeat. -/
   | time (ms : UInt32)
+  /-- Trackpad pinch gesture (`zwp_pointer_gestures_v1`), scale in milli-units (`1000 = 1.0x`). -/
+  | pinchBegin (x y : Int) (fingers : Nat)
+  | pinchUpdate (x y : Int) (dx dy : Int) (scaleMilli : Nat)
+  | pinchEnd (cancelled : Bool)
   deriving Repr
 
 /-- Keyboard focus: at most one owner (by type), confined to the top modal trap if any. -/
