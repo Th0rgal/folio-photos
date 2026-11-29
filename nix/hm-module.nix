@@ -12,8 +12,8 @@ in
     };
     hubUrl = lib.mkOption {
       type = lib.types.str;
-      default = "http://10.88.0.1:8742";
-      description = "dgx-spark hub URL over lean-mesh.";
+      default = "http://10.88.50.30:8742";
+      description = "dgx-spark hub URL over personal lean-mesh (wg-homemesh0).";
     };
     b2Remote = lib.mkOption {
       type = lib.types.str;

@@ -292,8 +292,13 @@ fun LibraryScreen(
                 favoritesMode = favoritesMode,
                 hasAnyAssets = assets.isNotEmpty(),
                 hubConnected = hubHealth.ok,
+                hubUrl = repo.settings.value.hubUrl,
                 onSyncNow = onSyncNow,
                 onOpenVaultTab = onOpenVaultTab,
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .padding(bottom = bottomPadding),
             )
         } else {
             LazyVerticalGrid(
@@ -364,14 +369,14 @@ private fun EmptyLibraryState(
     favoritesMode: Boolean,
     hasAnyAssets: Boolean,
     hubConnected: Boolean,
+    hubUrl: String,
     onSyncNow: () -> Unit,
     onOpenVaultTab: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     val c = FolioThemeTokens.colors
     Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(horizontal = 28.dp),
+        modifier = modifier.padding(horizontal = 28.dp),
         contentAlignment = Alignment.Center,
     ) {
         Column(
@@ -409,7 +414,7 @@ private fun EmptyLibraryState(
                 text = when {
                     favoritesMode -> "Star any photo to pin its 2048px Tier-1 copy offline in your Favorites Vault and Razr cover screen."
                     hasAnyAssets -> "Try clearing your search or switching source filters."
-                    else -> "Connect over lean-mesh to http://10.88.0.1:8742 or scan Razr DCIM/Camera photos from the Vault tab."
+                    else -> "Connect over lean-mesh to $hubUrl or scan Razr DCIM/Camera photos from the Vault tab."
                 },
                 fontFamily = FolioBodySans,
                 fontSize = 13.5.sp,

@@ -635,7 +635,7 @@ data class VaultStats(
 )
 
 data class SyncSettings(
-    val hubUrl: String = "http://10.88.0.1:8742",
+    val hubUrl: String = "http://10.88.50.30:8742",
     val deviceId: String = "razr-60-ultra",
     val pinOriginalsOnWifi: Boolean = false,
     val mirrorFavoritesToGallery: Boolean = true,

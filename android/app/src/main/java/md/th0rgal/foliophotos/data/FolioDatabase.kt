@@ -420,7 +420,9 @@ class FolioDatabase(context: Context) : SQLiteOpenHelper(
 
     @Synchronized
     fun loadSettings(): SyncSettings = SyncSettings(
-        hubUrl = getSyncValue(KEY_HUB_URL)?.takeIf { it.isNotBlank() } ?: "http://10.88.0.1:8742",
+        hubUrl = getSyncValue(KEY_HUB_URL)
+            ?.takeIf { it.isNotBlank() && it != "http://10.88.0.1:8742" }
+            ?: "http://10.88.50.30:8742",
         deviceId = getSyncValue(KEY_DEVICE_ID)?.takeIf { it.isNotBlank() } ?: "razr-60-ultra",
         pinOriginalsOnWifi = getSyncValue(KEY_PIN_ORIGINALS_WIFI)?.toBooleanStrictOrNull() ?: false,
         mirrorFavoritesToGallery = getSyncValue(KEY_MIRROR_GALLERY)?.toBooleanStrictOrNull() ?: true,
