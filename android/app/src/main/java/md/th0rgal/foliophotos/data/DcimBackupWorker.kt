@@ -20,7 +20,7 @@ class DcimBackupWorker(
 ) : CoroutineWorker(appContext, params) {
 
     override suspend fun doWork(): Result {
-        val repo = FolioRepository.get(applicationContext)
+        val repo = FolioRepository.getInstance(applicationContext)
         val settings = repo.db.loadSettings()
 
         // Verify dgx-spark hub reachability before reading full photo buffers

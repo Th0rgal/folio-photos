@@ -1,6 +1,8 @@
 package md.th0rgal.foliophotos.data
 
 import android.content.Context
+import android.graphics.BitmapFactory
+import android.media.ExifInterface
 import android.net.Uri
 import androidx.work.Constraints
 import androidx.work.ExistingPeriodicWorkPolicy
@@ -17,7 +19,14 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.security.MessageDigest
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
 import java.util.concurrent.TimeUnit
 
 class FolioRepository private constructor(private val appContext: Context) {
@@ -128,6 +137,264 @@ class FolioRepository private constructor(private val appContext: Context) {
         if (model !is File) return false
         val pinned = asset.pinnedLocalPath ?: return false
         return model.absolutePath == pinned
+    }
+
+    /**
+     * Ingest (if not yet present) and apply an instant offline favorite toggle coming from
+     * an external trusted companion app such as Fuji Bridge (`ACTION_FAVORITE_SYNCED`).
+     */
+    suspend fun handleExternalFavoriteSync(
+        sha256Extra: String?,
+        stemExtra: String?,
+        filenameExtra: String?,
+        localPathExtra: String?,
+        mediaUriExtra: String?,
+        favorite: Boolean,
+        sourceExtra: String?,
+        filmExtra: String?,
+    ) = withContext(Dispatchers.IO) {
+        val rawBytes = readExternalPhotoBytes(mediaUriExtra, localPathExtra)
+        val computedSha = rawBytes?.let { sha256Hex(it) }
+        val providedSha = sha256Extra?.trim()?.lowercase(Locale.US)?.takeIf { it.isNotEmpty() }
+
+        val sha = when {
+            providedSha != null && db.getAsset(providedSha) != null -> providedSha
+            computedSha != null && db.getAsset(computedSha) != null -> computedSha
+            computedSha != null -> computedSha
+            providedSha != null -> providedSha
+            else -> return@withContext
+        }
+
+        val film = filmExtra?.trim()?.takeIf { it.isNotEmpty() }
+        val (t0Ready, t1Ready) = if (rawBytes != null && rawBytes.isNotEmpty()) {
+            vaultManager.cacheLocalDerivatives(sha, rawBytes)
+        } else {
+            val t0 = vaultManager.tier0File(sha).let { it.exists() && it.length() > 0L }
+            val t1 = vaultManager.tier1File(sha).let { it.exists() && it.length() > 0L }
+            t0 to t1
+        }
+
+        val readableLocalPath = localPathExtra?.trim()?.takeIf { path ->
+            path.isNotEmpty() && runCatching {
+                val f = File(path)
+                f.exists() && f.canRead() && f.length() > 0L
+            }.getOrDefault(false)
+        }
+
+        val existing = db.getAsset(sha)
+        if (existing == null) {
+            val fallbackName = filenameExtra?.trim()?.takeIf { it.isNotEmpty() }
+                ?: readableLocalPath?.let { File(it).name }
+                ?: stemExtra?.trim()?.takeIf { it.isNotEmpty() }?.let { "$it.JPG" }
+                ?: "IMG_${sha.take(8)}.JPG"
+            val dotIdx = fallbackName.lastIndexOf('.')
+            val derivedStem = if (dotIdx > 0) fallbackName.substring(0, dotIdx) else fallbackName
+            val derivedExt = if (dotIdx > 0 && dotIdx < fallbackName.lastIndex) {
+                fallbackName.substring(dotIdx + 1).lowercase(Locale.US)
+            } else {
+                "jpg"
+            }
+            val resolvedStem = stemExtra?.trim()?.takeIf { it.isNotEmpty() } ?: derivedStem
+
+            var width = 0
+            var height = 0
+            var cameraMake: String? = null
+            var cameraModel: String? = null
+            var focalLengthMm: Float? = null
+            var aperture: Float? = null
+            var shutter: String? = null
+            var iso: Int? = null
+            var capturedAtSec = readableLocalPath?.let {
+                runCatching { File(it).lastModified() / 1000L }.getOrNull()?.takeIf { ts -> ts > 0L }
+            } ?: (System.currentTimeMillis() / 1000L)
+
+            if (rawBytes != null && rawBytes.isNotEmpty()) {
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                runCatching { BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, bounds) }
+                width = bounds.outWidth.coerceAtLeast(0)
+                height = bounds.outHeight.coerceAtLeast(0)
+
+                runCatching {
+                    val exif = ExifInterface(ByteArrayInputStream(rawBytes))
+                    val orientation = exif.getAttributeInt(
+                        ExifInterface.TAG_ORIENTATION,
+                        ExifInterface.ORIENTATION_NORMAL,
+                    )
+                    if (orientation == ExifInterface.ORIENTATION_ROTATE_90 ||
+                        orientation == ExifInterface.ORIENTATION_ROTATE_270
+                    ) {
+                        val tmp = width
+                        width = height
+                        height = tmp
+                    }
+                    cameraMake = exif.getAttribute(ExifInterface.TAG_MAKE)?.trim()?.takeIf { it.isNotEmpty() }
+                    cameraModel = exif.getAttribute(ExifInterface.TAG_MODEL)?.trim()?.takeIf { it.isNotEmpty() }
+                    focalLengthMm = parseRationalFloat(exif.getAttribute(ExifInterface.TAG_FOCAL_LENGTH))
+                    aperture = exif.getAttribute(ExifInterface.TAG_F_NUMBER)?.toFloatOrNull()
+                        ?: parseRationalFloat(exif.getAttribute(ExifInterface.TAG_APERTURE_VALUE))
+                    shutter = formatShutter(exif.getAttribute(ExifInterface.TAG_EXPOSURE_TIME))
+                    @Suppress("DEPRECATION")
+                    val isoRaw = exif.getAttribute(ExifInterface.TAG_ISO_SPEED_RATINGS)
+                        ?: exif.getAttribute("PhotographicSensitivity")
+                    iso = isoRaw?.split(" ", ",")?.firstOrNull()?.toIntOrNull()
+                    val dtStr = exif.getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL)
+                        ?: exif.getAttribute(ExifInterface.TAG_DATETIME)
+                    parseExifDateSeconds(dtStr)?.let { capturedAtSec = it }
+                }
+            }
+
+            val monthKey = formatMonthKey(capturedAtSec)
+            val resolvedSource = PhotoSource.fromWire(
+                sourceExtra?.trim()?.takeIf { it.isNotEmpty() } ?: "fuji",
+            )
+            val newAsset = PhotoAsset(
+                sha256 = sha,
+                stem = resolvedStem,
+                ext = derivedExt,
+                source = resolvedSource,
+                localPath = readableLocalPath,
+                sizeBytes = rawBytes?.size?.toLong() ?: 0L,
+                width = width,
+                height = height,
+                capturedAt = capturedAtSec,
+                monthKey = monthKey,
+                cameraMake = cameraMake,
+                cameraModel = cameraModel,
+                focalLengthMm = focalLengthMm,
+                aperture = aperture,
+                shutter = shutter,
+                iso = iso,
+                recipeFilm = film,
+                recipe = film?.let { FujiRecipe(film = it) },
+                tier0Ready = t0Ready,
+                tier1Ready = t1Ready,
+            )
+            db.upsertAsset(newAsset)
+        } else {
+            val needsEnrich = (film != null && existing.recipeFilm.isNullOrBlank()) ||
+                (t0Ready && !existing.tier0Ready) ||
+                (t1Ready && !existing.tier1Ready) ||
+                (readableLocalPath != null && existing.localPath.isNullOrBlank())
+            if (needsEnrich) {
+                db.upsertAsset(
+                    existing.copy(
+                        localPath = existing.localPath ?: readableLocalPath,
+                        recipeFilm = existing.recipeFilm ?: film,
+                        recipe = existing.recipe ?: film?.let { FujiRecipe(film = it) },
+                        tier0Ready = existing.tier0Ready || t0Ready,
+                        tier1Ready = existing.tier1Ready || t1Ready,
+                    ),
+                )
+            }
+        }
+
+        val currentSettings = db.loadSettings()
+        clock.setDeviceId(currentSettings.deviceId)
+        val op = SyncOp(
+            hlc = clock.tick(),
+            asset = sha,
+            kind = OpKind.SetFavorite(favorite),
+        )
+        db.applyOps(listOf(op), syncedHub = false)
+
+        if (!favorite) {
+            vaultManager.unpinFavorite(sha)
+        } else {
+            val updated = db.getAsset(sha)
+            if (updated != null) {
+                val tier = vaultManager.desiredTier(updated, currentSettings)
+                val pinBytes = rawBytes
+                    ?: updated.localPath?.let { File(it).takeIf(File::exists)?.readBytes() }
+                    ?: vaultManager.loadBestLocalBytes(updated)
+                if (pinBytes != null && pinBytes.isNotEmpty()) {
+                    vaultManager.pinFavorite(
+                        asset = updated,
+                        rawBytes = pinBytes,
+                        tier = if (tier == "t2" && pinBytes.size > 400_000) "t2" else "t1",
+                        mirrorToGallery = currentSettings.mirrorFavoritesToGallery,
+                    )
+                }
+            }
+        }
+
+        reloadLocalState()
+        syncNow()
+    }
+
+    private fun readExternalPhotoBytes(mediaUriExtra: String?, localPathExtra: String?): ByteArray? {
+        if (!mediaUriExtra.isNullOrBlank()) {
+            val fromUri = runCatching {
+                appContext.contentResolver.openInputStream(Uri.parse(mediaUriExtra))?.use { input ->
+                    val out = ByteArrayOutputStream()
+                    val buf = ByteArray(32 * 1024)
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n <= 0) break
+                        out.write(buf, 0, n)
+                    }
+                    out.toByteArray()
+                }
+            }.getOrNull()
+            if (fromUri != null && fromUri.isNotEmpty()) return fromUri
+        }
+        if (!localPathExtra.isNullOrBlank()) {
+            val fromFile = runCatching {
+                val f = File(localPathExtra)
+                if (f.exists() && f.canRead() && f.length() > 0L) f.readBytes() else null
+            }.getOrNull()
+            if (fromFile != null && fromFile.isNotEmpty()) return fromFile
+        }
+        return null
+    }
+
+    private fun sha256Hex(bytes: ByteArray): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
+        val hex = CharArray(digest.size * 2)
+        val chars = "0123456789abcdef"
+        for (i in digest.indices) {
+            val v = digest[i].toInt() and 0xFF
+            hex[i * 2] = chars[v ushr 4]
+            hex[i * 2 + 1] = chars[v and 0x0F]
+        }
+        return String(hex)
+    }
+
+    private fun parseRationalFloat(raw: String?): Float? {
+        val s = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        val slash = s.indexOf('/')
+        return if (slash > 0) {
+            val num = s.substring(0, slash).toFloatOrNull() ?: return null
+            val den = s.substring(slash + 1).toFloatOrNull() ?: return null
+            if (den == 0f) null else num / den
+        } else {
+            s.toFloatOrNull()
+        }
+    }
+
+    private fun formatShutter(raw: String?): String? {
+        val sec = raw?.trim()?.toDoubleOrNull() ?: return null
+        if (sec <= 0.0) return null
+        return if (sec >= 1.0) {
+            if (sec % 1.0 == 0.0) "${sec.toInt()}s" else String.format(Locale.US, "%.1fs", sec)
+        } else {
+            val denom = Math.round(1.0 / sec).coerceAtLeast(1L)
+            "1/${denom}s"
+        }
+    }
+
+    private fun parseExifDateSeconds(raw: String?): Long? {
+        val s = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        return runCatching {
+            val fmt = SimpleDateFormat("yyyy:MM:dd HH:mm:ss", Locale.US)
+            fmt.parse(s)?.time?.div(1000L)
+        }.getOrNull()
+    }
+
+    private fun formatMonthKey(epochSeconds: Long): String {
+        val fmt = SimpleDateFormat("yyyy-MM", Locale.US).apply {
+            timeZone = TimeZone.getDefault()
+        }
+        return fmt.format(Date(epochSeconds.coerceAtLeast(0L) * 1000L))
     }
 
     fun toggleFavorite(sha256: String) {
@@ -395,9 +662,11 @@ class FolioRepository private constructor(private val appContext: Context) {
         @Volatile
         private var instance: FolioRepository? = null
 
-        fun get(context: Context): FolioRepository =
+        fun getInstance(context: Context): FolioRepository =
             instance ?: synchronized(this) {
                 instance ?: FolioRepository(context.applicationContext).also { instance = it }
             }
+
+        fun get(context: Context): FolioRepository = getInstance(context)
     }
 }

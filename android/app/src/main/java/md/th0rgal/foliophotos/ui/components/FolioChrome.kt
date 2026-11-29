@@ -21,6 +21,7 @@ import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -30,10 +31,15 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
+import dev.chrisbanes.haze.HazeState
+import dev.chrisbanes.haze.HazeStyle
+import dev.chrisbanes.haze.HazeTint
+import dev.chrisbanes.haze.hazeEffect
 import md.th0rgal.foliophotos.data.FolioTab
 import md.th0rgal.foliophotos.data.PhotoAsset
 import md.th0rgal.foliophotos.ui.theme.FolioBodySans
@@ -45,19 +51,113 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
+val MonolithFrostedHairline = Color(0xFFEAE5DC).copy(alpha = 0.22f)
+
+/**
+ * Real-time Haze frosted-glass pill matching Fuji Bridge's Monolith chrome:
+ * `#131110` translucent glass (56% tint, 24dp blur, 0.04 noise) + 1dp warm stone `0xFFEAE5DC` (22%) hairline.
+ */
+@Composable
+fun FrostedGlassPill(
+    hazeState: HazeState,
+    modifier: Modifier = Modifier,
+    cornerRadius: Dp = 999.dp,
+    borderColor: Color = MonolithFrostedHairline,
+    content: @Composable () -> Unit,
+) {
+    val shape = RoundedCornerShape(cornerRadius)
+    val style = remember {
+        HazeStyle(
+            backgroundColor = Color(0xFF131110),
+            tint = HazeTint(Color(0xFF131110).copy(alpha = 0.56f)),
+            blurRadius = 24.dp,
+            noiseFactor = 0.04f,
+        )
+    }
+    Box(
+        modifier = modifier
+            .clip(shape)
+            .hazeEffect(state = hazeState, style = style)
+            .border(1.dp, borderColor, shape),
+    ) {
+        content()
+    }
+}
+
+@Composable
+fun FrostedCircleButton(
+    hazeState: HazeState,
+    icon: ImageVector,
+    contentDescription: String,
+    modifier: Modifier = Modifier,
+    size: Dp = 42.dp,
+    iconSize: Dp = 20.dp,
+    tint: Color = Color(0xFFF4F4F5),
+    borderColor: Color = MonolithFrostedHairline,
+    enabled: Boolean = true,
+    onClick: () -> Unit,
+) {
+    FrostedGlassPill(
+        hazeState = hazeState,
+        cornerRadius = 999.dp,
+        borderColor = borderColor,
+        modifier = modifier
+            .size(size)
+            .orbPressClickable(enabled = enabled, onClick = onClick),
+    ) {
+        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            Icon(
+                imageVector = icon,
+                contentDescription = contentDescription,
+                tint = tint,
+                modifier = Modifier.size(iconSize),
+            )
+        }
+    }
+}
+
 @Composable
 fun FolioBottomPillBar(
     activeTab: FolioTab,
     favoritesCount: Int,
     onSelect: (FolioTab) -> Unit,
     modifier: Modifier = Modifier,
+    hazeState: HazeState? = null,
 ) {
     val c = FolioThemeTokens.colors
+    val pillShape = RoundedCornerShape(999.dp)
+    val darkHazeStyle = remember {
+        HazeStyle(
+            backgroundColor = Color(0xFF131110),
+            tint = HazeTint(Color(0xFF131110).copy(alpha = 0.58f)),
+            blurRadius = 24.dp,
+            noiseFactor = 0.04f,
+        )
+    }
+    val lightHazeStyle = remember {
+        HazeStyle(
+            backgroundColor = Color(0xFFF3F1EB),
+            tint = HazeTint(Color(0xFFF3F1EB).copy(alpha = 0.72f)),
+            blurRadius = 24.dp,
+            noiseFactor = 0.03f,
+        )
+    }
+    val borderColor = if (c.isDark) MonolithFrostedHairline else c.pillBorder
+    val pillSurfaceModifier = if (hazeState != null) {
+        Modifier
+            .clip(pillShape)
+            .hazeEffect(state = hazeState, style = if (c.isDark) darkHazeStyle else lightHazeStyle)
+            .border(1.dp, borderColor, pillShape)
+    } else {
+        Modifier
+            .clip(pillShape)
+            .background(if (c.isDark) Color(0xD6131110) else c.pillBackground)
+            .border(1.dp, borderColor, pillShape)
+    }
+
     Row(
         modifier = modifier
-            .clip(RoundedCornerShape(999.dp))
-            .background(c.pillBackground)
-            .border(1.dp, c.pillBorder, RoundedCornerShape(999.dp))
+            .then(pillSurfaceModifier)
             .padding(horizontal = 6.dp, vertical = 5.dp),
         horizontalArrangement = Arrangement.spacedBy(4.dp),
         verticalAlignment = Alignment.CenterVertically,

@@ -73,7 +73,7 @@ fun LibraryScreen(
     isSyncing: Boolean,
     favoritesMode: Boolean,
     bottomPadding: Dp,
-    onOpenPhoto: (PhotoAsset) -> Unit,
+    onOpenPhoto: (List<PhotoAsset>, Int) -> Unit,
     onSyncNow: () -> Unit,
     onOpenVaultTab: () -> Unit,
 ) {
@@ -110,6 +110,9 @@ fun LibraryScreen(
         filtered.groupBy { it.monthKey.ifBlank { "1970-01" } }
             .entries
             .sortedByDescending { it.key }
+    }
+    val orderedVisibleAssets = remember(groupedByMonth) {
+        groupedByMonth.flatMap { it.value }
     }
 
     val counts = remember(assets) {
@@ -344,7 +347,10 @@ fun LibraryScreen(
                             asset = asset,
                             imageModel = model,
                             alreadyMaterialized = alreadyBaked,
-                            onClick = { onOpenPhoto(asset) },
+                            onClick = {
+                                val idx = orderedVisibleAssets.indexOfFirst { it.sha256 == asset.sha256 }.coerceAtLeast(0)
+                                onOpenPhoto(orderedVisibleAssets, idx)
+                            },
                         )
                     }
                 }

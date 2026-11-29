@@ -1,5 +1,11 @@
 package md.th0rgal.foliophotos.ui
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -14,6 +20,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -22,8 +29,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.max
+import dev.chrisbanes.haze.HazeState
+import dev.chrisbanes.haze.hazeSource
 import md.th0rgal.foliophotos.data.FolioRepository
 import md.th0rgal.foliophotos.data.FolioTab
+import md.th0rgal.foliophotos.data.PhotoAsset
 import md.th0rgal.foliophotos.ui.components.FolioBottomPillBar
 import md.th0rgal.foliophotos.ui.screens.LibraryScreen
 import md.th0rgal.foliophotos.ui.screens.VaultSyncScreen
@@ -41,14 +51,33 @@ fun FolioApp(repo: FolioRepository) {
     val syncMessage by repo.syncMessage.collectAsState()
 
     var activeTab by remember { mutableStateOf(FolioTab.LIBRARY) }
-    var selectedSha by remember { mutableStateOf<String?>(null) }
+    var viewerOpen by remember { mutableStateOf(false) }
+    var viewerShas by remember { mutableStateOf<List<String>>(emptyList()) }
+    var viewerInitialIndex by remember { mutableIntStateOf(0) }
+
+    val appHazeState = remember { HazeState() }
 
     LaunchedEffect(Unit) {
         repo.syncNow()
     }
 
-    val selectedAsset = remember(selectedSha, assets) {
-        selectedSha?.let { sha -> assets.firstOrNull { it.sha256 == sha } }
+    val openViewer: (List<PhotoAsset>, Int) -> Unit = { orderedList, index ->
+        if (orderedList.isNotEmpty()) {
+            viewerShas = orderedList.map { it.sha256 }
+            viewerInitialIndex = index.coerceIn(0, orderedList.lastIndex)
+            viewerOpen = true
+        }
+    }
+
+    // Resolve live PhotoAssets against current repo StateFlow so stars, rotations, crops, and tags
+    // update immediately while swiping inside the viewer without abruptly shifting pager indices.
+    val viewerAssets = remember(viewerShas, assets) {
+        if (viewerShas.isEmpty()) {
+            emptyList()
+        } else {
+            val bySha = assets.associateBy { it.sha256 }
+            viewerShas.mapNotNull { bySha[it] }
+        }
     }
 
     BoxWithConstraints(
@@ -66,70 +95,89 @@ fun FolioApp(repo: FolioRepository) {
 
         val contentBottomPadding = if (isCoverScreen) 168.dp else 104.dp
 
-        when (activeTab) {
-            FolioTab.LIBRARY -> LibraryScreen(
-                repo = repo,
-                assets = assets,
-                stats = stats,
-                hubHealth = hubHealth,
-                isSyncing = isSyncing,
-                favoritesMode = false,
-                bottomPadding = contentBottomPadding,
-                onOpenPhoto = { selectedSha = it.sha256 },
-                onSyncNow = { repo.syncNow() },
-                onOpenVaultTab = { activeTab = FolioTab.VAULT },
-            )
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .hazeSource(state = appHazeState),
+        ) {
+            when (activeTab) {
+                FolioTab.LIBRARY -> LibraryScreen(
+                    repo = repo,
+                    assets = assets,
+                    stats = stats,
+                    hubHealth = hubHealth,
+                    isSyncing = isSyncing,
+                    favoritesMode = false,
+                    bottomPadding = contentBottomPadding,
+                    onOpenPhoto = openViewer,
+                    onSyncNow = { repo.syncNow() },
+                    onOpenVaultTab = { activeTab = FolioTab.VAULT },
+                )
 
-            FolioTab.FAVORITES -> LibraryScreen(
-                repo = repo,
-                assets = assets,
-                stats = stats,
-                hubHealth = hubHealth,
-                isSyncing = isSyncing,
-                favoritesMode = true,
-                bottomPadding = contentBottomPadding,
-                onOpenPhoto = { selectedSha = it.sha256 },
-                onSyncNow = { repo.syncNow() },
-                onOpenVaultTab = { activeTab = FolioTab.VAULT },
-            )
+                FolioTab.FAVORITES -> LibraryScreen(
+                    repo = repo,
+                    assets = assets,
+                    stats = stats,
+                    hubHealth = hubHealth,
+                    isSyncing = isSyncing,
+                    favoritesMode = true,
+                    bottomPadding = contentBottomPadding,
+                    onOpenPhoto = openViewer,
+                    onSyncNow = { repo.syncNow() },
+                    onOpenVaultTab = { activeTab = FolioTab.VAULT },
+                )
 
-            FolioTab.VAULT -> VaultSyncScreen(
-                repo = repo,
-                settings = settings,
-                stats = stats,
-                hubHealth = hubHealth,
-                isSyncing = isSyncing,
-                syncMessage = syncMessage,
-                bottomPadding = contentBottomPadding,
-            )
+                FolioTab.VAULT -> VaultSyncScreen(
+                    repo = repo,
+                    settings = settings,
+                    stats = stats,
+                    hubHealth = hubHealth,
+                    isSyncing = isSyncing,
+                    syncMessage = syncMessage,
+                    bottomPadding = contentBottomPadding,
+                )
+            }
         }
 
-        // Floating Monolith bottom pill bar (adapts cleanly left of twin cameras on Razr cover display)
-        if (selectedAsset == null) {
+        // Floating Monolith frosted-glass bottom pill bar (adapts cleanly left of twin cameras on Razr cover display)
+        AnimatedVisibility(
+            visible = !viewerOpen,
+            enter = fadeIn(tween(160)),
+            exit = fadeOut(tween(120)),
+            modifier = if (isCoverScreen) {
+                Modifier
+                    .align(Alignment.BottomStart)
+                    .padding(start = 12.dp, end = cameraSafeEndPadding, bottom = 10.dp)
+            } else {
+                Modifier
+                    .align(Alignment.BottomCenter)
+                    .navigationBarsPadding()
+                    .padding(bottom = 14.dp)
+            },
+        ) {
             FolioBottomPillBar(
                 activeTab = activeTab,
                 favoritesCount = stats.favorites,
                 onSelect = { activeTab = it },
-                modifier = if (isCoverScreen) {
-                    Modifier
-                        .align(Alignment.BottomStart)
-                        .padding(start = 12.dp, end = cameraSafeEndPadding, bottom = 10.dp)
-                } else {
-                    Modifier
-                        .align(Alignment.BottomCenter)
-                        .navigationBarsPadding()
-                        .padding(bottom = 14.dp)
-                },
+                hazeState = appHazeState,
             )
         }
 
-        // Fullscreen Pure #0B0B0C Darkroom Lightbox Overlay
-        if (selectedAsset != null) {
-            ViewerScreen(
-                repo = repo,
-                asset = selectedAsset,
-                onClose = { selectedSha = null },
-            )
+        // Fullscreen Monolith Frosted-Glass Swipeable Photo Viewer Overlay (matching Fuji Bridge)
+        AnimatedVisibility(
+            visible = viewerOpen && viewerAssets.isNotEmpty(),
+            enter = fadeIn(tween(180)) + scaleIn(initialScale = 0.96f, animationSpec = tween(220)),
+            exit = fadeOut(tween(160)) + scaleOut(targetScale = 0.96f, animationSpec = tween(180)),
+            modifier = Modifier.fillMaxSize(),
+        ) {
+            if (viewerAssets.isNotEmpty()) {
+                ViewerScreen(
+                    repo = repo,
+                    assets = viewerAssets,
+                    initialIndex = viewerInitialIndex.coerceIn(0, viewerAssets.lastIndex),
+                    onClose = { viewerOpen = false },
+                )
+            }
         }
     }
 }

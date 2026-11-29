@@ -28,7 +28,7 @@ class MainActivity : ComponentActivity() {
             }
         }
 
-        repo = FolioRepository.get(this)
+        repo = FolioRepository.getInstance(this)
 
         setContent {
             val useDark = isSystemInDarkTheme()

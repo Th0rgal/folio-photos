@@ -5,12 +5,15 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Matrix
+import android.media.ExifInterface
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.Uri
+import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import androidx.core.content.FileProvider
+import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import kotlin.math.max
@@ -28,6 +31,51 @@ class FavoritesVaultManager(
     fun tier0File(sha256: String): File = File(tier0Dir, "$sha256.webp")
     fun tier1File(sha256: String): File = File(tier1Dir, "$sha256.jpg")
     fun vaultFile(sha256: String, tier: String): File = File(favoritesDir, "${sha256}_${tier}.jpg")
+
+    /**
+     * Generate and persist local Tier-0 (400px WebP) and Tier-1 (2048px JPEG) cache derivatives
+     * from raw photo bytes so newly ingested photos work offline immediately.
+     */
+    fun cacheLocalDerivatives(sha256: String, rawBytes: ByteArray): Pair<Boolean, Boolean> {
+        val t0 = tier0File(sha256)
+        val t1 = tier1File(sha256)
+        val t0Ready = if (t0.exists() && t0.length() > 0L) {
+            true
+        } else {
+            val encoded = encodeResized(
+                rawBytes = rawBytes,
+                maxEdge = 400,
+                format = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    Bitmap.CompressFormat.WEBP_LOSSY
+                } else {
+                    @Suppress("DEPRECATION")
+                    Bitmap.CompressFormat.WEBP
+                },
+                quality = 80,
+            )
+            if (encoded != null && encoded.isNotEmpty()) {
+                runCatching { t0.writeBytes(encoded) }.isSuccess
+            } else {
+                false
+            }
+        }
+        val t1Ready = if (t1.exists() && t1.length() > 0L) {
+            true
+        } else {
+            val encoded = encodeResized(
+                rawBytes = rawBytes,
+                maxEdge = 2048,
+                format = Bitmap.CompressFormat.JPEG,
+                quality = 88,
+            )
+            if (encoded != null && encoded.isNotEmpty()) {
+                runCatching { t1.writeBytes(encoded) }.isSuccess
+            } else {
+                false
+            }
+        }
+        return t0Ready to t1Ready
+    }
 
     fun isOnWifi(): Boolean {
         val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return false
@@ -279,6 +327,72 @@ class FavoritesVaultManager(
     }
 
     companion object {
+        private fun readExifRotationDegrees(rawBytes: ByteArray): Float = try {
+            when (
+                ExifInterface(ByteArrayInputStream(rawBytes)).getAttributeInt(
+                    ExifInterface.TAG_ORIENTATION,
+                    ExifInterface.ORIENTATION_NORMAL,
+                )
+            ) {
+                ExifInterface.ORIENTATION_ROTATE_90 -> 90f
+                ExifInterface.ORIENTATION_ROTATE_180 -> 180f
+                ExifInterface.ORIENTATION_ROTATE_270 -> 270f
+                else -> 0f
+            }
+        } catch (_: Throwable) {
+            0f
+        }
+
+        private fun encodeResized(
+            rawBytes: ByteArray,
+            maxEdge: Int,
+            format: Bitmap.CompressFormat,
+            quality: Int,
+        ): ByteArray? = try {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, bounds)
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+                null
+            } else {
+                var sampleSize = 1
+                val longest = max(bounds.outWidth, bounds.outHeight)
+                while (longest / (sampleSize * 2) >= maxEdge) {
+                    sampleSize *= 2
+                }
+                val opts = BitmapFactory.Options().apply {
+                    inSampleSize = sampleSize
+                    inPreferredConfig = Bitmap.Config.ARGB_8888
+                }
+                var bmp = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, opts) ?: return null
+                val exifDeg = readExifRotationDegrees(rawBytes)
+                if (exifDeg != 0f) {
+                    val m = Matrix().apply { postRotate(exifDeg) }
+                    val rotated = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
+                    if (rotated !== bmp) {
+                        bmp.recycle()
+                        bmp = rotated
+                    }
+                }
+                val curLongest = max(bmp.width, bmp.height)
+                if (curLongest > maxEdge) {
+                    val scale = maxEdge.toFloat() / curLongest.toFloat()
+                    val dstW = (bmp.width * scale).roundToInt().coerceAtLeast(1)
+                    val dstH = (bmp.height * scale).roundToInt().coerceAtLeast(1)
+                    val scaled = Bitmap.createScaledBitmap(bmp, dstW, dstH, true)
+                    if (scaled !== bmp) {
+                        bmp.recycle()
+                        bmp = scaled
+                    }
+                }
+                val out = ByteArrayOutputStream()
+                bmp.compress(format, quality.coerceIn(70, 100), out)
+                bmp.recycle()
+                out.toByteArray()
+            }
+        } catch (_: Throwable) {
+            null
+        }
+
         /**
          * Decode image bytes safely, apply non-destructive clockwise rotation + normalized crop
          * using BitmapFactory + Matrix, optionally downscale longest edge to `maxEdge`, and encode JPEG.
@@ -309,10 +423,10 @@ class FavoritesVaultManager(
                 }
                 var bmp = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, opts) ?: return null
 
-                // 1. Apply clockwise rotation
-                val normRot = PhotoAsset.normalizeRotate(rotateCw)
-                if (normRot != 0) {
-                    val m = Matrix().apply { postRotate(normRot.toFloat()) }
+                // 1. Apply EXIF orientation + user clockwise rotation
+                val totalRot = PhotoAsset.normalizeRotate(rotateCw + readExifRotationDegrees(rawBytes).toInt())
+                if (totalRot != 0) {
+                    val m = Matrix().apply { postRotate(totalRot.toFloat()) }
                     val rotated = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
                     if (rotated !== bmp) {
                         bmp.recycle()

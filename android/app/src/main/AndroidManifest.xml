@@ -69,6 +69,14 @@
                 android:value="true" />
         </activity>
 
+        <receiver
+            android:name=".FolioExternalLikeReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="md.th0rgal.foliophotos.ACTION_FAVORITE_SYNCED" />
+            </intent-filter>
+        </receiver>
+
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.fileprovider"

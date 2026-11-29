@@ -107,7 +107,7 @@ class CoverFavoritesActivity : ComponentActivity() {
             }
         }
 
-        repo = FolioRepository.get(this)
+        repo = FolioRepository.getInstance(this)
         refreshDarkMode()
 
         setContent {
