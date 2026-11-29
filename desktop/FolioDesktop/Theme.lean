@@ -1,0 +1,76 @@
+/-!
+# FolioDesktop.Theme — Orb Obsidian (Dark) + Warm Paper (Light) palette tokens (`0` FFI)
+
+Aligned pixel-for-pixel with the Orb Obsidian Dark, Warm Paper Light, and `#0B0B0C` pure darkroom
+photography aesthetic, paired with the 3-font triad (`IBM Plex Sans`, `Michelangelus`, `Lilex`).
+-/
+namespace FolioDesktop
+
+abbrev Color := UInt32 -- 0xRRGGBBAA
+
+inductive ThemeMode where
+  | dark
+  | light
+  deriving DecidableEq, Repr, Inhabited
+
+structure Palette where
+  bg : Color
+  bgSidebar : Color
+  surface : Color
+  surfaceElevated : Color
+  darkroom : Color
+  border : Color
+  fgStrong : Color
+  fg : Color
+  fgMuted : Color
+  fgSubtle : Color
+  good : Color
+  accent : Color
+  amber : Color
+  bad : Color
+  photoCornerPx : Nat
+  deriving DecidableEq, Repr, Inhabited
+
+def palette : ThemeMode → Palette
+  | .dark =>
+    { bg := 0x141414FF
+      bgSidebar := 0x121313C2
+      surface := 0x1A1918FF
+      surfaceElevated := 0x212121FF
+      darkroom := 0x0B0B0CFF
+      border := 0x2F2F2FFF
+      fgStrong := 0xE6E6E5FF
+      fg := 0xD8D8D7FF
+      fgMuted := 0x8E8E93FF
+      fgSubtle := 0x636366FF
+      good := 0x199E70FF
+      accent := 0x86AEE4FF
+      amber := 0xD9B23AFF
+      bad := 0xE05D5DFF
+      photoCornerPx := 4 }
+  | .light =>
+    { bg := 0xFBFAF6FF
+      bgSidebar := 0xF6F6F4B8
+      surface := 0xF3F1EBFF
+      surfaceElevated := 0xE9E5DBFF
+      darkroom := 0x0B0B0CFF
+      border := 0xE0DFD9FF
+      fgStrong := 0x171614FF
+      fg := 0x26231EFF
+      fgMuted := 0x5C574DFF
+      fgSubtle := 0x8A8478FF
+      good := 0x10855BFF
+      accent := 0x2D6FD1FF
+      amber := 0xC98500FF
+      bad := 0xC0283AFF
+      photoCornerPx := 4 }
+
+structure FontStack where
+  uiSans : String := "IBM Plex Sans"
+  editorialSerif : String := "Michelangelus"
+  metricsMono : String := "Lilex"
+  deriving DecidableEq, Repr, Inhabited
+
+def defaultFonts : FontStack := {}
+
+end FolioDesktop

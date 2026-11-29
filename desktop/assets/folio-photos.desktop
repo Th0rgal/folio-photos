@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Folio Photos
+GenericName=Photo Library & Darkroom
+Comment=Local-first multi-source photo library with Backblaze B2 archive, Fuji recipes, and pure LeanUI darkroom
+Exec=folio-photos-desktop
+Icon=folio-photos
+Terminal=false
+Categories=Graphics;Photography;Viewer;
+Keywords=photos;gallery;fujifilm;darkroom;raw;backblaze;b2;
+StartupNotify=true
+StartupWMClass=folio-photos

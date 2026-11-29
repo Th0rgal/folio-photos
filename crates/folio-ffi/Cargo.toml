@@ -1,0 +1,22 @@
+[package]
+name = "folio-ffi"
+description = "UniFFI surface over folio-core for the native Android (Kotlin/Compose) Folio Photos app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "folio_ffi"
+crate-type = ["lib", "cdylib", "staticlib"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/uniffi_bindgen.rs"
+
+[dependencies]
+chrono.workspace = true
+folio-core = { path = "../folio-core" }
+serde_json.workspace = true
+thiserror.workspace = true
+uniffi = { version = "0.28", features = ["cli"] }

@@ -1,0 +1,12 @@
+[Unit]
+Description=Folio Photos Periodic SQLite Catalog Snapshot to Backblaze B2
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=thomas
+Environment=FOLIO_DATA_DIR=/var/lib/folio-photos
+Environment=FOLIO_CACHE_DIR=/var/cache/folio-photos
+Environment=FOLIO_B2_REMOTE=b2:th0rgal-archives
+EnvironmentFile=-/run/secrets/folio-b2.env
+ExecStart=/usr/local/bin/folio-photosd snapshot-b2

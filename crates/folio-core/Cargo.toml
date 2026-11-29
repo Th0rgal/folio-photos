@@ -1,0 +1,21 @@
+[package]
+name = "folio-core"
+description = "Core catalog, CRDT op-log, EXIF/Fuji MakerNote parser, and libturbojpeg media engine for Folio Photos"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+chrono.workspace = true
+image.workspace = true
+libc.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+zstd.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

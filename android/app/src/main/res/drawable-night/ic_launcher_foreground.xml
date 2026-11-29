@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Outer Obsidian Monolith frame (52x44 centered) -->
+    <path
+        android:fillColor="#1A1A1C"
+        android:pathData="M36,32 L72,32 Q80,32 80,40 L80,68 Q80,76 72,76 L36,76 Q28,76 28,68 L28,40 Q28,32 36,32 Z"
+        android:strokeWidth="1.6"
+        android:strokeColor="#303034" />
+    <!-- Crisp white monolith viewfinder plate -->
+    <path
+        android:fillColor="#F4F4F5"
+        android:pathData="M39,38 L69,38 Q74,38 74,43 L74,65 Q74,70 69,70 L39,70 Q34,70 34,65 L34,43 Q34,38 39,38 Z" />
+    <!-- Carved obsidian aperture ring -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M54,45.5 A8.5,8.5 0 1,0 54,62.5 A8.5,8.5 0 1,0 54,45.5 Z"
+        android:strokeWidth="2.2"
+        android:strokeColor="#141414" />
+    <!-- Inner shutter dot -->
+    <path
+        android:fillColor="#141414"
+        android:pathData="M54,51.6 A2.4,2.4 0 1,0 54,56.4 A2.4,2.4 0 1,0 54,51.6 Z" />
+    <!-- Top-right B2 / Vault green status indicator dot -->
+    <path
+        android:fillColor="#199E70"
+        android:pathData="M67.5,42.3 A2.3,2.3 0 1,0 67.5,46.9 A2.3,2.3 0 1,0 67.5,42.3 Z" />
+</vector>

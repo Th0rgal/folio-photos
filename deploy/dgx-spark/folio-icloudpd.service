@@ -1,0 +1,17 @@
+[Unit]
+Description=Folio Photos iCloud Photos Incremental Ingest (icloudpd -> B2)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=thomas
+Environment=ICLOUD_STAGING_DIR=/var/cache/folio-photos/icloud-staging
+Environment=FOLIO_DATA_DIR=/var/lib/folio-photos
+Environment=FOLIO_CACHE_DIR=/var/cache/folio-photos
+Environment=FOLIO_DEVICE_ID=dgx-spark
+Environment=FOLIO_B2_REMOTE=b2:th0rgal-archives
+EnvironmentFile=-/run/secrets/folio-icloud.env
+EnvironmentFile=-/run/secrets/folio-b2.env
+ExecStartPre=/usr/bin/mkdir -p /var/cache/folio-photos/icloud-staging
+ExecStart=/usr/bin/env bash -c 'icloudpd --directory "$ICLOUD_STAGING_DIR" --username "$ICLOUD_USERNAME" --cookie-directory /var/lib/folio-photos/icloud-cookies --until-found 50 --no-progress-bar && folio-photosd import-dir "$ICLOUD_STAGING_DIR" --source icloud'

@@ -1,0 +1,20 @@
+[Unit]
+Description=Folio Photos Always-On Hub (dgx-spark over lean-mesh, canonical Backblaze B2)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=thomas
+Environment=FOLIO_DATA_DIR=/var/lib/folio-photos
+Environment=FOLIO_CACHE_DIR=/var/cache/folio-photos
+Environment=FOLIO_DEVICE_ID=dgx-spark
+Environment=FOLIO_B2_REMOTE=b2:th0rgal-archives
+EnvironmentFile=-/run/secrets/folio-b2.env
+ExecStart=/usr/local/bin/folio-photosd hub --listen 0.0.0.0:8742
+Restart=on-failure
+RestartSec=5
+MemoryMax=4G
+
+[Install]
+WantedBy=multi-user.target

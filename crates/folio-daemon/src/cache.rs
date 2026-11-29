@@ -1,0 +1,240 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+use folio_core::crdt::EditRecipe;
+use folio_core::identity::{b2_tier0_key, b2_tier1_key};
+use folio_core::media::decode_rgba_scaled;
+use folio_core::AssetRecord;
+use serde::{Deserialize, Serialize};
+
+use crate::b2::B2Client;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DecodedFrameRef {
+    pub width: u32,
+    pub height: u32,
+    pub rgba_path: String,
+    pub aspect_ratio: f32,
+}
+
+/// Manages local Tier-0/Tier-1 derivative storage and the bounded RAM-backed (`$XDG_RUNTIME_DIR`)
+/// RGBA frame ring cache consumed by the Lean 4 `LeanUI` desktop client.
+#[derive(Debug, Clone)]
+pub struct MediaStore {
+    pub tier0_dir: PathBuf,
+    pub tier1_dir: PathBuf,
+    pub orig_cache_dir: PathBuf,
+    pub rgba_dir: PathBuf,
+    pub max_rgba_cache_bytes: u64,
+}
+
+impl MediaStore {
+    pub fn new(cache_dir: &Path, runtime_rgba_dir: &Path) -> Self {
+        let tier0_dir = cache_dir.join("deriv/t0");
+        let tier1_dir = cache_dir.join("deriv/t1");
+        let orig_cache_dir = cache_dir.join("orig-cache");
+        let _ = fs::create_dir_all(&tier0_dir);
+        let _ = fs::create_dir_all(&tier1_dir);
+        let _ = fs::create_dir_all(&orig_cache_dir);
+        let _ = fs::create_dir_all(runtime_rgba_dir);
+        Self {
+            tier0_dir,
+            tier1_dir,
+            orig_cache_dir,
+            rgba_dir: runtime_rgba_dir.to_path_buf(),
+            max_rgba_cache_bytes: 512 * 1024 * 1024, // 512 MiB cap
+        }
+    }
+
+    pub fn tier0_path(&self, sha256: &str) -> PathBuf {
+        let p2 = &sha256[..sha256.len().min(2)];
+        self.tier0_dir.join(p2).join(format!("{sha256}.webp"))
+    }
+
+    pub fn tier1_path(&self, sha256: &str) -> PathBuf {
+        let p2 = &sha256[..sha256.len().min(2)];
+        self.tier1_dir.join(p2).join(format!("{sha256}.jpg"))
+    }
+
+    pub fn store_derivatives(
+        &self,
+        sha256: &str,
+        tier0_webp: &[u8],
+        tier1_jpeg: &[u8],
+    ) -> Result<(PathBuf, PathBuf), std::io::Error> {
+        let p0 = self.tier0_path(sha256);
+        let p1 = self.tier1_path(sha256);
+        if let Some(parent) = p0.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        if let Some(parent) = p1.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&p0, tier0_webp)?;
+        fs::write(&p1, tier1_jpeg)?;
+        Ok((p0, p1))
+    }
+
+    pub fn load_tier0_bytes(&self, sha256: &str, b2: Option<&B2Client>) -> Option<Vec<u8>> {
+        let p = self.tier0_path(sha256);
+        if p.exists() {
+            return fs::read(&p).ok();
+        }
+        if let Some(client) = b2
+            && client.download_file(&b2_tier0_key(sha256), &p).is_ok()
+        {
+            return fs::read(&p).ok();
+        }
+        None
+    }
+
+    pub fn load_tier1_bytes(&self, sha256: &str, b2: Option<&B2Client>) -> Option<Vec<u8>> {
+        let p = self.tier1_path(sha256);
+        if p.exists() {
+            return fs::read(&p).ok();
+        }
+        if let Some(client) = b2
+            && client.download_file(&b2_tier1_key(sha256), &p).is_ok()
+        {
+            return fs::read(&p).ok();
+        }
+        None
+    }
+
+    pub fn load_original_bytes(
+        &self,
+        asset: &AssetRecord,
+        b2: Option<&B2Client>,
+    ) -> Option<Vec<u8>> {
+        if let Some(lp) = &asset.local_path {
+            let p = Path::new(lp);
+            if p.exists() {
+                return fs::read(p).ok();
+            }
+        }
+        let cached = self
+            .orig_cache_dir
+            .join(format!("{}.{}", asset.sha256, asset.ext));
+        if cached.exists() {
+            return fs::read(&cached).ok();
+        }
+        if let Some(client) = b2
+            && !asset.b2_original_key.is_empty()
+            && client.download_file(&asset.b2_original_key, &cached).is_ok()
+        {
+            return fs::read(&cached).ok();
+        }
+        None
+    }
+
+    /// Decode an asset into an RGBA8 buffer inside tmpfs (`rgba_dir`) with active `EditRecipe` applied,
+    /// using Tier-0 for thumbnails (`<=360px`), Tier-1 for screen previews (`<=2048px`), and Original for deep zoom.
+    pub fn ensure_rgba_frame(
+        &self,
+        asset: &AssetRecord,
+        recipe: &EditRecipe,
+        max_edge: u32,
+        b2: Option<&B2Client>,
+    ) -> Result<DecodedFrameRef, String> {
+        let edit_sig = format!(
+            "r{}-c{}",
+            recipe.rotate_cw,
+            recipe
+                .crop
+                .map(|c| format!("{:.3}_{:.3}_{:.3}_{:.3}", c.x, c.y, c.w, c.h))
+                .unwrap_or_else(|| "none".into())
+        );
+        let base_name = format!("{}_{}_{}", asset.sha256, max_edge, edit_sig);
+        let rgba_path = self.rgba_dir.join(format!("{base_name}.rgba"));
+        let meta_path = self.rgba_dir.join(format!("{base_name}.meta"));
+
+        if let Some(hit) = read_rgba_meta(&rgba_path, &meta_path) {
+            return Ok(hit);
+        }
+
+        let bytes = if max_edge > 0 && max_edge <= 360 {
+            self.load_tier0_bytes(&asset.sha256, b2)
+                .or_else(|| self.load_tier1_bytes(&asset.sha256, b2))
+                .or_else(|| self.load_original_bytes(asset, b2))
+        } else if max_edge > 0 && max_edge <= 2048 {
+            self.load_tier1_bytes(&asset.sha256, b2)
+                .or_else(|| self.load_original_bytes(asset, b2))
+                .or_else(|| self.load_tier0_bytes(&asset.sha256, b2))
+        } else {
+            self.load_original_bytes(asset, b2)
+                .or_else(|| self.load_tier1_bytes(&asset.sha256, b2))
+        }
+        .ok_or_else(|| format!("no local or B2 media bytes available for {}", asset.sha256))?;
+
+        let frame = decode_rgba_scaled(&bytes, max_edge, Some(recipe)).map_err(|e| e.to_string())?;
+        fs::write(&rgba_path, &frame.rgba).map_err(|e| e.to_string())?;
+        let _ = fs::write(&meta_path, format!("{} {}\n", frame.width, frame.height));
+        self.evict_rgba_if_needed();
+
+        Ok(DecodedFrameRef {
+            width: frame.width,
+            height: frame.height,
+            rgba_path: rgba_path.to_string_lossy().to_string(),
+            aspect_ratio: if frame.height > 0 {
+                frame.width as f32 / frame.height as f32
+            } else {
+                1.5
+            },
+        })
+    }
+
+    /// Bounded LRU eviction on the tmpfs RGBA frame directory so memory stays strictly capped.
+    fn evict_rgba_if_needed(&self) {
+        let Ok(entries) = fs::read_dir(&self.rgba_dir) else {
+            return;
+        };
+        let mut files: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
+        let mut total = 0u64;
+        for ent in entries.flatten() {
+            let p = ent.path();
+            if p.extension().and_then(|e| e.to_str()) != Some("rgba") {
+                continue;
+            }
+            if let Ok(md) = ent.metadata() {
+                let sz = md.len();
+                let mt = md.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+                total += sz;
+                files.push((p, sz, mt));
+            }
+        }
+        if total <= self.max_rgba_cache_bytes {
+            return;
+        }
+        files.sort_by_key(|(_, _, mt)| *mt);
+        let target = (self.max_rgba_cache_bytes * 3) / 4;
+        for (p, sz, _) in files {
+            if total <= target {
+                break;
+            }
+            let _ = fs::remove_file(&p);
+            let _ = fs::remove_file(p.with_extension("meta"));
+            total = total.saturating_sub(sz);
+        }
+    }
+}
+
+fn read_rgba_meta(rgba_path: &Path, meta_path: &Path) -> Option<DecodedFrameRef> {
+    let meta = fs::read_to_string(meta_path).ok()?;
+    let mut parts = meta.split_whitespace();
+    let w: u32 = parts.next()?.parse().ok()?;
+    let h: u32 = parts.next()?.parse().ok()?;
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let len = fs::metadata(rgba_path).ok()?.len();
+    if len < (w as u64) * (h as u64) * 4 {
+        return None;
+    }
+    Some(DecodedFrameRef {
+        width: w,
+        height: h,
+        rgba_path: rgba_path.to_string_lossy().to_string(),
+        aspect_ratio: w as f32 / h as f32,
+    })
+}

@@ -1,0 +1,33 @@
+[package]
+name = "folio-daemon"
+description = "Local daemon, dgx-spark lean-mesh sync hub, Backblaze B2 indexer, and CLI for Folio Photos"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "folio-photosd"
+path = "src/main.rs"
+
+[[bin]]
+name = "folio-photos-cli"
+path = "src/cli_main.rs"
+
+[dependencies]
+axum = "0.7"
+chrono.workspace = true
+clap = { version = "4", features = ["derive", "env"] }
+folio-core = { path = "../folio-core" }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+image.workspace = true
+tempfile = "3"

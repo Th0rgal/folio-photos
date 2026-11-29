@@ -1,0 +1,665 @@
+import FolioDesktop.State
+/-!
+# FolioDesktop.Rpc — Unix-socket CLI RPC bridge (`folio-photos-cli`) & pure Lean JSON parser
+
+Speaks to `folio-photosd` via `folio-photos-cli <method> <params_json>` over
+`$XDG_RUNTIME_DIR/folio-photosd.sock` with `0` `import Lean` overhead and `0` custom C FFI.
+Falls back gracefully to `curatedDemoLibrary` when the daemon is offline or `--demo` is passed.
+-/
+namespace FolioDesktop
+
+-- =============================================================================
+-- Lightweight pure-Lean JSON parser & encoder (0 `import Lean`)
+-- =============================================================================
+
+inductive JsonVal where
+  | null
+  | bool (b : Bool)
+  | num (raw : String)
+  | str (s : String)
+  | arr (items : List JsonVal)
+  | obj (fields : List (String × JsonVal))
+  deriving Repr, Inhabited
+
+private def isWs (c : Char) : Bool :=
+  c == ' ' || c == '\t' || c == '\n' || c == '\r'
+
+private def hexVal (c : Char) : Option Nat :=
+  if '0' ≤ c && c ≤ '9' then some (c.toNat - '0'.toNat)
+  else if 'a' ≤ c && c ≤ 'f' then some (10 + c.toNat - 'a'.toNat)
+  else if 'A' ≤ c && c ≤ 'F' then some (10 + c.toNat - 'A'.toNat)
+  else none
+
+private def skipWs (cs : Array Char) (pos : Nat) : Nat := Id.run do
+  let mut i := pos
+  while h : i < cs.size do
+    if isWs cs[i] then i := i + 1
+    else break
+  return i
+
+private def parseJsonString (cs : Array Char) (pos : Nat) : Option (String × Nat) := Id.run do
+  if pos ≥ cs.size || cs[pos]! != '"' then return none
+  let mut i := pos + 1
+  let mut out : Array Char := #[]
+  while i < cs.size do
+    let c := cs[i]!
+    if c == '"' then
+      return some (String.ofList out.toList, i + 1)
+    else if c == '\\' then
+      if i + 1 ≥ cs.size then return none
+      let esc := cs[i + 1]!
+      match esc with
+      | '"' => out := out.push '"'; i := i + 2
+      | '\\' => out := out.push '\\'; i := i + 2
+      | '/' => out := out.push '/'; i := i + 2
+      | 'b' => out := out.push (Char.ofNat 8); i := i + 2
+      | 'f' => out := out.push (Char.ofNat 12); i := i + 2
+      | 'n' => out := out.push '\n'; i := i + 2
+      | 'r' => out := out.push '\r'; i := i + 2
+      | 't' => out := out.push '\t'; i := i + 2
+      | 'u' =>
+        if i + 5 ≥ cs.size then return none
+        match hexVal cs[i + 2]!, hexVal cs[i + 3]!, hexVal cs[i + 4]!, hexVal cs[i + 5]! with
+        | some d0, some d1, some d2, some d3 =>
+          let code := d0 * 4096 + d1 * 256 + d2 * 16 + d3
+          out := out.push (Char.ofNat code)
+          i := i + 6
+        | _, _, _, _ => return none
+      | _ => out := out.push esc; i := i + 2
+    else
+      out := out.push c
+      i := i + 1
+  return none
+
+private def parseJsonNumber (cs : Array Char) (pos : Nat) : Option (String × Nat) := Id.run do
+  let mut i := pos
+  if i < cs.size && cs[i]! == '-' then i := i + 1
+  let digitStart := i
+  while i < cs.size && cs[i]!.isDigit do i := i + 1
+  if i == digitStart then return none
+  if i < cs.size && cs[i]! == '.' then
+    i := i + 1
+    while i < cs.size && cs[i]!.isDigit do i := i + 1
+  if i < cs.size && (cs[i]! == 'e' || cs[i]! == 'E') then
+    i := i + 1
+    if i < cs.size && (cs[i]! == '+' || cs[i]! == '-') then i := i + 1
+    while i < cs.size && cs[i]!.isDigit do i := i + 1
+  let slice := cs.extract pos i
+  return some (String.ofList slice.toList, i)
+
+private def matchKeyword (cs : Array Char) (pos : Nat) (kw : String) : Bool := Id.run do
+  let kcs := kw.toList.toArray
+  if pos + kcs.size > cs.size then return false
+  for j in [0:kcs.size] do
+    if cs[pos + j]! != kcs[j]! then return false
+  return true
+
+private def parseJsonAux (fuel : Nat) (cs : Array Char) (pos : Nat) : Option (JsonVal × Nat) :=
+  match fuel with
+  | 0 => none
+  | fuel' + 1 =>
+    let i := skipWs cs pos
+    if i ≥ cs.size then none
+    else
+      let c := cs[i]!
+      if c == '"' then
+        (parseJsonString cs i).map fun (s, next) => (.str s, next)
+      else if c == 't' && matchKeyword cs i "true" then
+        some (.bool true, i + 4)
+      else if c == 'f' && matchKeyword cs i "false" then
+        some (.bool false, i + 5)
+      else if c == 'n' && matchKeyword cs i "null" then
+        some (.null, i + 4)
+      else if c == '-' || c.isDigit then
+        (parseJsonNumber cs i).map fun (s, next) => (.num s, next)
+      else if c == '[' then
+        let i1 := skipWs cs (i + 1)
+        if i1 < cs.size && cs[i1]! == ']' then some (.arr [], i1 + 1)
+        else
+          let rec parseArr (f : Nat) (cur : Nat) (acc : Array JsonVal) : Option (JsonVal × Nat) :=
+            match f with
+            | 0 => none
+            | f' + 1 =>
+              match parseJsonAux fuel' cs cur with
+              | none => none
+              | some (v, afterV) =>
+                let acc' := acc.push v
+                let j := skipWs cs afterV
+                if j ≥ cs.size then none
+                else if cs[j]! == ']' then some (.arr acc'.toList, j + 1)
+                else if cs[j]! == ',' then parseArr f' (j + 1) acc'
+                else none
+          parseArr (cs.size + 1) i1 #[]
+      else if c == '{' then
+        let i1 := skipWs cs (i + 1)
+        if i1 < cs.size && cs[i1]! == '}' then some (.obj [], i1 + 1)
+        else
+          let rec parseObj (f : Nat) (cur : Nat) (acc : Array (String × JsonVal)) : Option (JsonVal × Nat) :=
+            match f with
+            | 0 => none
+            | f' + 1 =>
+              let kPos := skipWs cs cur
+              match parseJsonString cs kPos with
+              | none => none
+              | some (key, afterK) =>
+                let colonPos := skipWs cs afterK
+                if colonPos ≥ cs.size || cs[colonPos]! != ':' then none
+                else
+                  match parseJsonAux fuel' cs (colonPos + 1) with
+                  | none => none
+                  | some (v, afterV) =>
+                    let acc' := acc.push (key, v)
+                    let j := skipWs cs afterV
+                    if j ≥ cs.size then none
+                    else if cs[j]! == '}' then some (.obj acc'.toList, j + 1)
+                    else if cs[j]! == ',' then parseObj f' (j + 1) acc'
+                    else none
+          parseObj (cs.size + 1) i1 #[]
+      else
+        none
+
+def parseJson (raw : String) : Option JsonVal :=
+  let cs := raw.toList.toArray
+  (parseJsonAux (cs.size + 32) cs 0).map (·.1)
+
+namespace JsonVal
+
+def getField (v : JsonVal) (key : String) : Option JsonVal :=
+  match v with
+  | .obj fields => (fields.find? (fun p => p.1 == key)).map (·.2)
+  | _ => none
+
+def asString (v : JsonVal) (default : String := "") : String :=
+  match v with
+  | .str s => s
+  | _ => default
+
+def asBool (v : JsonVal) (default : Bool := false) : Bool :=
+  match v with
+  | .bool b => b
+  | _ => default
+
+def asNat (v : JsonVal) (default : Nat := 0) : Nat :=
+  match v with
+  | .num raw =>
+    let intPart := match raw.splitOn "." with | p :: _ => p | [] => raw
+    intPart.toNat?.getD default
+  | _ => default
+
+def asInt (v : JsonVal) (default : Int := 0) : Int :=
+  match v with
+  | .num raw =>
+    let intPart := match raw.splitOn "." with | p :: _ => p | [] => raw
+    intPart.toInt?.getD default
+  | _ => default
+
+def asIntOpt (v : JsonVal) : Option Int :=
+  match v with
+  | .num raw =>
+    let intPart := match raw.splitOn "." with | p :: _ => p | [] => raw
+    intPart.toInt?
+  | _ => none
+
+/-- Parse a normalized float JSON number (like `0.1`, `0.8`, `1.0`) into milli-units (`0..1000`). -/
+def asMilli (v : JsonVal) (default : Nat := 0) : Nat :=
+  match v with
+  | .num raw =>
+    match raw.splitOn "." with
+    | [whole] => (whole.toNat?.getD 0) * 1000
+    | whole :: frac :: _ =>
+      let w := whole.toNat?.getD 0
+      let f3 := (frac ++ "000").take 3 |>.toString
+      let f := f3.toNat?.getD 0
+      w * 1000 + f
+    | [] => default
+  | _ => default
+
+def asNumStr (v : JsonVal) : String :=
+  match v with
+  | .num raw => raw
+  | .str s => s
+  | _ => ""
+
+def asList (v : JsonVal) : List JsonVal :=
+  match v with
+  | .arr xs => xs
+  | _ => []
+
+def getStr (v : JsonVal) (key : String) (default : String := "") : String :=
+  (v.getField key).map (·.asString default) |>.getD default
+
+def getBool (v : JsonVal) (key : String) (default : Bool := false) : Bool :=
+  (v.getField key).map (·.asBool default) |>.getD default
+
+def getNat (v : JsonVal) (key : String) (default : Nat := 0) : Nat :=
+  (v.getField key).map (·.asNat default) |>.getD default
+
+def getInt (v : JsonVal) (key : String) (default : Int := 0) : Int :=
+  (v.getField key).map (·.asInt default) |>.getD default
+
+end JsonVal
+
+def jsonQuote (s : String) : String := Id.run do
+  let mut out := "\""
+  for c in s.toList do
+    match c with
+    | '"' => out := out ++ "\\\""
+    | '\\' => out := out ++ "\\\\"
+    | '\n' => out := out ++ "\\n"
+    | '\r' => out := out ++ "\\r"
+    | '\t' => out := out ++ "\\t"
+    | _ => out := out.push c
+  return out ++ "\""
+
+def formatMilliJson (m : Nat) : String :=
+  let whole := m / 1000
+  let frac := m % 1000
+  let d0 := frac / 100
+  let d1 := (frac / 10) % 10
+  let d2 := frac % 10
+  s!"{whole}.{d0}{d1}{d2}"
+
+def cropToJson : Option CropBox → String
+  | none => "null"
+  | some c =>
+    if c.isFull then "null"
+    else
+      let cl := c.clamp
+      s!"\{\"x\":{formatMilliJson cl.xM},\"y\":{formatMilliJson cl.yM},\"w\":{formatMilliJson cl.wM},\"h\":{formatMilliJson cl.hM}}"
+
+def strListToJson (xs : List String) : String :=
+  "[" ++ String.intercalate "," (xs.map jsonQuote) ++ "]"
+
+-- =============================================================================
+-- Daemon CLI process transport
+-- =============================================================================
+
+def daemonSocketPath : IO String := do
+  match ← IO.getEnv "FOLIO_SOCKET" with
+  | some p => if !p.isEmpty then return p
+  | none => pure ()
+  match ← IO.getEnv "XDG_RUNTIME_DIR" with
+  | some dir => return s!"{dir}/folio-photosd.sock"
+  | none => return "/tmp/folio-photosd.sock"
+
+def resolveCliBin : IO String := do
+  match ← IO.getEnv "FOLIO_PHOTOS_CLI" with
+  | some p => if !p.isEmpty then return p
+  | none => pure ()
+  let devDebug := "/home/thomas/work/folio-photos/target/debug/folio-photos-cli"
+  if ← System.FilePath.pathExists devDebug then return devDebug
+  let devRelease := "/home/thomas/work/folio-photos/target/release/folio-photos-cli"
+  if ← System.FilePath.pathExists devRelease then return devRelease
+  return "folio-photos-cli"
+
+private def runRpcRaw (method : String) (paramsJson : String := "{}") : IO (Except String JsonVal) := do
+  let bin ← resolveCliBin
+  try
+    let out ← IO.Process.output { cmd := bin, args := #[method, paramsJson] }
+    if out.exitCode != 0 then
+      let err := out.stderr.trimAscii.toString
+      let msg := if err.isEmpty then out.stdout.trimAscii.toString else err
+      return .error (if msg.isEmpty then s!"{bin} exited {out.exitCode}" else msg)
+    match parseJson out.stdout with
+    | none => return .error "invalid JSON response from folio-photos-cli"
+    | some root =>
+      if root.getBool "ok" false then
+        match root.getField "result" with
+        | some res => return .ok res
+        | none => return .ok .null
+      else
+        return .error (root.getStr "error" "RPC error")
+  catch e =>
+    return .error (toString e)
+
+-- =============================================================================
+-- Typed RPC payloads & parsers
+-- =============================================================================
+
+structure StatusResponse where
+  online : Bool := false
+  deviceId : String := ""
+  hubUrl : String := ""
+  b2Remote : String := ""
+  turbojpeg : Bool := false
+  stats : CatalogStats := {}
+  deriving Repr, Inhabited
+
+structure LibraryResponse where
+  stats : CatalogStats := {}
+  tags : List TagCount := []
+  recipes : List RecipeCount := []
+  months : List MonthSummary := []
+  tiles : List PhotoTile := []
+  deriving Repr, Inhabited
+
+structure RenderPhotoResponse where
+  sha256 : String := ""
+  rgbaPath : String := ""
+  width : Nat := 0
+  height : Nat := 0
+  asset : Option PhotoTile := none
+  deriving Repr, Inhabited
+
+private def parseStats (v : JsonVal) : CatalogStats :=
+  { totalAssets := v.getNat "total_assets" 0
+    archivedB2 := v.getNat "archived_b2" 0
+    favorites := v.getNat "favorites" 0
+    pinnedFavorites := v.getNat "pinned_favorites" 0
+    pinnedBytes := v.getNat "pinned_bytes" 0
+    totalOps := v.getNat "total_ops" 0
+    lastHlc := v.getStr "last_hlc" "" }
+
+private def parseRecipeInfo (v : JsonVal) : Option FujiRecipeInfo :=
+  match v with
+  | .obj _ =>
+    let film := v.getStr "film" ""
+    if film.isEmpty then none
+    else
+      some
+        { film := film
+          dynamicRange := v.getStr "dynamic_range" ""
+          highlightTone := (v.getField "highlight_tone").bind (·.asIntOpt)
+          shadowTone := (v.getField "shadow_tone").bind (·.asIntOpt)
+          color := (v.getField "color").bind (·.asIntOpt)
+          sharpness := (v.getField "sharpness").bind (·.asIntOpt)
+          grainEffect := v.getStr "grain_effect" "" }
+  | _ => none
+
+private def parseCrop (v : JsonVal) : Option CropBox :=
+  match v with
+  | .obj _ =>
+    let xM := (v.getField "x").map (·.asMilli 0) |>.getD 0
+    let yM := (v.getField "y").map (·.asMilli 0) |>.getD 0
+    let wM := (v.getField "w").map (·.asMilli 1000) |>.getD 1000
+    let hM := (v.getField "h").map (·.asMilli 1000) |>.getD 1000
+    let box := CropBox.clamp { xM, yM, wM, hM }
+    if box.isFull then none else some box
+  | _ => none
+
+private def formatFocalStr (v : Option JsonVal) : String :=
+  match v with
+  | some j =>
+    let raw := j.asNumStr
+    if raw.isEmpty then ""
+    else
+      let clean := if raw.endsWith ".0" then (raw.dropEnd 2).toString else raw
+      s!"{clean}mm"
+  | none => ""
+
+private def formatApertureStr (v : Option JsonVal) : String :=
+  match v with
+  | some j =>
+    let raw := j.asNumStr
+    if raw.isEmpty then ""
+    else
+      let clean := if raw.endsWith ".0" then (raw.dropEnd 2).toString else raw
+      s!"f/{clean}"
+  | none => ""
+
+private def parseAsset (v : JsonVal) (thumbPath : String := "") (thumbW thumbH : Nat := 0) : PhotoTile :=
+  let tags := ((v.getField "tags").map (·.asList) |>.getD []).filterMap fun t =>
+    let s := t.asString ""
+    if s.isEmpty then none else some s
+  let pinnedPath := v.getStr "pinned_local_path" ""
+  let recipeOpt := (v.getField "recipe").bind parseRecipeInfo
+  let recipeFilm :=
+    let rf := v.getStr "recipe_film" ""
+    if !rf.isEmpty then rf else recipeOpt.map (·.film) |>.getD ""
+  { sha256 := v.getStr "sha256" ""
+    stem := v.getStr "stem" ""
+    ext := v.getStr "ext" "jpg"
+    source := v.getStr "source" "local"
+    b2OriginalKey := v.getStr "b2_original_key" ""
+    localPath := v.getStr "local_path" ""
+    sizeBytes := v.getNat "size_bytes" 0
+    widthPx := max 1 (v.getNat "width" 6000)
+    heightPx := max 1 (v.getNat "height" 4000)
+    capturedAt := v.getInt "captured_at" 0
+    monthKey := let mk := v.getStr "month_key" "2026-11"; if mk.isEmpty then "2026-11" else mk
+    cameraMake := v.getStr "camera_make" ""
+    cameraModel := v.getStr "camera_model" ""
+    focalLength := formatFocalStr (v.getField "focal_length_mm")
+    aperture := formatApertureStr (v.getField "aperture")
+    shutter := v.getStr "shutter" ""
+    iso := v.getNat "iso" 0
+    recipeFilm := recipeFilm
+    recipe := recipeOpt
+    hasRawPair := v.getBool "has_raw_pair" false
+    archivedB2 := v.getBool "archived_b2" false
+    favorite := v.getBool "favorite" false
+    pinnedOffline := !pinnedPath.isEmpty || v.getBool "pin_original" false
+    rotateCw := (v.getNat "rotate_cw" 0) % 360
+    crop := (v.getField "crop").bind parseCrop
+    tags := tags
+    thumbPath := thumbPath
+    thumbW := thumbW
+    thumbH := thumbH }
+
+def fetchStatus : IO (Except String StatusResponse) := do
+  match ← runRpcRaw "status" "{}" with
+  | .error e => return .error e
+  | .ok res =>
+    let stats := (res.getField "stats").map parseStats |>.getD {}
+    return .ok
+      { online := res.getBool "online" true
+        deviceId := res.getStr "device_id" "folio-desktop"
+        hubUrl := res.getStr "hub_url" ""
+        b2Remote := res.getStr "b2_remote" ""
+        turbojpeg := res.getBool "turbojpeg" false
+        stats := stats }
+
+def fetchLibrary (source : SourceFilter := .all) (favoritesOnly : Bool := false)
+    (tag recipe search : String := "") (limit : Nat := 200) (thumbEdge : Nat := 320) :
+    IO (Except String LibraryResponse) := do
+  let favStr := if favoritesOnly then "true" else "false"
+  let params :=
+    s!"\{\"source\":{jsonQuote source.toRpcString},\"favorites_only\":{favStr},\"tag\":{jsonQuote tag},\"recipe\":{jsonQuote recipe},\"search\":{jsonQuote search},\"limit\":{limit},\"thumb_edge\":{thumbEdge}}"
+  match ← runRpcRaw "library" params with
+  | .error e => return .error e
+  | .ok res =>
+    let stats := (res.getField "stats").map parseStats |>.getD {}
+    let tags := ((res.getField "tags").map (·.asList) |>.getD []).filterMap fun tv =>
+      let t := tv.getStr "tag" ""
+      if t.isEmpty then none else some { tag := t, count := tv.getNat "count" 0 }
+    let recipes := ((res.getField "recipes").map (·.asList) |>.getD []).filterMap fun rv =>
+      let f := rv.getStr "film" ""
+      if f.isEmpty then none else some { film := f, count := rv.getNat "count" 0 }
+    let months := ((res.getField "months").map (·.asList) |>.getD []).filterMap fun mv =>
+      let mk := mv.getStr "month_key" ""
+      if mk.isEmpty then none else some { monthKey := mk, count := mv.getNat "count" 0 }
+    let tiles := ((res.getField "tiles").map (·.asList) |>.getD []).filterMap fun entry =>
+      match entry.getField "asset" with
+      | none => none
+      | some av =>
+        let tp := entry.getStr "thumb_path" ""
+        let tw := entry.getNat "thumb_w" 0
+        let th := entry.getNat "thumb_h" 0
+        some (parseAsset av tp tw th)
+    return .ok { stats, tags, recipes, months, tiles }
+
+def renderPhoto (sha : String) (maxEdge : Nat := 2048) (prefetch : List String := []) :
+    IO (Except String RenderPhotoResponse) := do
+  let params :=
+    s!"\{\"sha\":{jsonQuote sha},\"max_edge\":{maxEdge},\"prefetch\":{strListToJson prefetch}}"
+  match ← runRpcRaw "render_photo" params with
+  | .error e => return .error e
+  | .ok res =>
+    let asset := (res.getField "asset").map (parseAsset ·)
+    return .ok
+      { sha256 := res.getStr "sha256" sha
+        rgbaPath := res.getStr "rgba_path" ""
+        width := res.getNat "width" 0
+        height := res.getNat "height" 0
+        asset := asset }
+
+def rpcToggleFavorite (sha : String) : IO (Except String Bool) := do
+  let params := s!"\{\"sha\":{jsonQuote sha}}"
+  match ← runRpcRaw "toggle_favorite" params with
+  | .error e => return .error e
+  | .ok res => return .ok (res.getBool "favorite" false)
+
+def rpcSetEdit (sha : String) (rotateCw : Nat) (crop : Option CropBox) : IO (Except String Unit) := do
+  let params :=
+    s!"\{\"sha\":{jsonQuote sha},\"rotate_cw\":{rotateCw % 360},\"crop\":{cropToJson crop}}"
+  match ← runRpcRaw "set_edit" params with
+  | .error e => return .error e
+  | .ok _ => return .ok ()
+
+def rpcAddTag (sha : String) (tag : String) : IO (Except String Unit) := do
+  let params := s!"\{\"sha\":{jsonQuote sha},\"tag\":{jsonQuote tag}}"
+  match ← runRpcRaw "add_tag" params with
+  | .error e => return .error e
+  | .ok _ => return .ok ()
+
+def rpcCopyToClipboard (sha : String) : IO (Except String Nat) := do
+  let params := s!"\{\"sha\":{jsonQuote sha}}"
+  match ← runRpcRaw "copy_to_clipboard" params with
+  | .error e => return .error e
+  | .ok res => return .ok (res.getNat "copied_bytes" 0)
+
+def rpcSyncNow : IO (Except String String) := do
+  match ← runRpcRaw "sync_now" "{}" with
+  | .error e => return .error e
+  | .ok res =>
+    let pushed := res.getNat "ops_pushed" 0
+    let pulled := res.getNat "ops_pulled" 0
+    return .ok s!"Synced · {pushed}↑ {pulled}↓ ops"
+
+-- =============================================================================
+-- Curated offline demo library (when daemon is offline or `--demo` is passed)
+-- =============================================================================
+
+def curatedDemoTiles : List PhotoTile :=
+  [ { sha256 := "a1f49c01e8b24d77a01234567890abcdef0123456789abcdef01234567890001"
+      stem := "DSCF4812", ext := "jpg", source := "fuji"
+      b2OriginalKey := "pictures/fuji/2026-11/DSCF4812.JPG"
+      sizeBytes := 14280440, widthPx := 6240, heightPx := 4160, monthKey := "2026-11"
+      cameraMake := "FUJIFILM", cameraModel := "X100VI"
+      focalLength := "23mm", aperture := "f/2", shutter := "1/500s", iso := 320
+      recipeFilm := "Classic Neg."
+      recipe := some { film := "Classic Neg.", dynamicRange := "DR400", highlightTone := some (-1),
+                       shadowTone := some 2, color := some 2, sharpness := some 0, grainEffect := "Weak / Small" }
+      hasRawPair := true, archivedB2 := true, favorite := true, pinnedOffline := true
+      tags := ["kyoto", "street", "dusk"] }
+  , { sha256 := "a1f49c01e8b24d77a01234567890abcdef0123456789abcdef01234567890002"
+      stem := "DSCF4819", ext := "jpg", source := "fuji"
+      b2OriginalKey := "pictures/fuji/2026-11/DSCF4819.JPG"
+      sizeBytes := 12910120, widthPx := 4160, heightPx := 6240, monthKey := "2026-11"
+      cameraMake := "FUJIFILM", cameraModel := "X100VI"
+      focalLength := "23mm", aperture := "f/2.8", shutter := "1/250s", iso := 400
+      recipeFilm := "Classic Chrome"
+      recipe := some { film := "Classic Chrome", dynamicRange := "DR200", highlightTone := some (-2),
+                       shadowTone := some 1, color := some 1, sharpness := some (-1), grainEffect := "Strong / Small" }
+      hasRawPair := true, archivedB2 := true, favorite := true, pinnedOffline := true
+      tags := ["kyoto", "architecture"] }
+  , { sha256 := "a1f49c01e8b24d77a01234567890abcdef0123456789abcdef01234567890003"
+      stem := "PXL_20261118_1742", ext := "jpg", source := "phone"
+      b2OriginalKey := "photos/originals/2026/2026-11/20261118_174209_a1f49c03.jpg"
+      sizeBytes := 5420310, widthPx := 4080, heightPx := 3072, monthKey := "2026-11"
+      cameraMake := "Motorola", cameraModel := "Razr 60 Ultra"
+      focalLength := "24mm", aperture := "f/1.7", shutter := "1/120s", iso := 200
+      archivedB2 := true, favorite := false, pinnedOffline := false
+      tags := ["street", "coffee"] }
+  , { sha256 := "a1f49c01e8b24d77a01234567890abcdef0123456789abcdef01234567890004"
+      stem := "DSCF4833", ext := "jpg", source := "fuji"
+      b2OriginalKey := "pictures/fuji/2026-11/DSCF4833.JPG"
+      sizeBytes := 15110920, widthPx := 6240, heightPx := 3510, monthKey := "2026-11"
+      cameraMake := "FUJIFILM", cameraModel := "X100VI"
+      focalLength := "23mm", aperture := "f/4", shutter := "1/1000s", iso := 160
+      recipeFilm := "Reala Ace"
+      recipe := some { film := "Reala Ace", dynamicRange := "DR400", highlightTone := some 0,
+                       shadowTone := some 1, color := some 2, sharpness := some 1, grainEffect := "Off" }
+      hasRawPair := true, archivedB2 := true, favorite := false, pinnedOffline := false
+      tags := ["coast", "landscape"] }
+  , { sha256 := "a1f49c01e8b24d77a01234567890abcdef0123456789abcdef01234567890005"
+      stem := "IMG_7824", ext := "heic", source := "icloud"
+      b2OriginalKey := "photos/originals/2026/2026-11/20261109_091422_a1f49c05.heic"
+      sizeBytes := 4180200, widthPx := 4032, heightPx := 3024, monthKey := "2026-11"
+      cameraMake := "Apple", cameraModel := "iPhone 16 Pro"
+      focalLength := "24mm", aperture := "f/1.8", shutter := "1/640s", iso := 80
+      archivedB2 := true, favorite := true, pinnedOffline := true
+      tags := ["coast", "portraits"] }
+  , { sha256 := "a1f49c01e8b24d77a01234567890abcdef0123456789abcdef01234567890006"
+      stem := "DSCF4690", ext := "jpg", source := "fuji"
+      b2OriginalKey := "pictures/fuji/2026-10/DSCF4690.JPG"
+      sizeBytes := 13480100, widthPx := 6240, heightPx := 4160, monthKey := "2026-10"
+      cameraMake := "FUJIFILM", cameraModel := "X100VI"
+      focalLength := "23mm", aperture := "f/2", shutter := "1/60s", iso := 1600
+      recipeFilm := "Acros + Ye"
+      recipe := some { film := "Acros + Ye", dynamicRange := "DR200", highlightTone := some 1,
+                       shadowTone := some 3, color := some 0, sharpness := some 1, grainEffect := "Strong / Large" }
+      hasRawPair := true, archivedB2 := true, favorite := true, pinnedOffline := true
+      tags := ["street", "monochrome"] }
+  , { sha256 := "a1f49c01e8b24d77a01234567890abcdef0123456789abcdef01234567890007"
+      stem := "CR3_0914", ext := "jpg", source := "canon"
+      b2OriginalKey := "pictures/canon/2026-10/CR3_0914.JPG"
+      sizeBytes := 18920400, widthPx := 6720, heightPx := 4480, monthKey := "2026-10"
+      cameraMake := "Canon", cameraModel := "EOS R5"
+      focalLength := "50mm", aperture := "f/1.4", shutter := "1/2000s", iso := 100
+      hasRawPair := true, archivedB2 := true, favorite := false, pinnedOffline := false
+      tags := ["portraits", "architecture"] }
+  , { sha256 := "a1f49c01e8b24d77a01234567890abcdef0123456789abcdef01234567890008"
+      stem := "GP_20261012_AUTUMN", ext := "jpg", source := "google"
+      b2OriginalKey := "photos/originals/2026/2026-10/20261012_163011_a1f49c08.jpg"
+      sizeBytes := 3890120, widthPx := 4000, heightPx := 3000, monthKey := "2026-10"
+      cameraMake := "Google", cameraModel := "Pixel Archive"
+      focalLength := "26mm", aperture := "f/1.9", shutter := "1/320s", iso := 125
+      archivedB2 := true, favorite := false, pinnedOffline := false
+      tags := ["landscape", "kyoto"] }
+  , { sha256 := "a1f49c01e8b24d77a01234567890abcdef0123456789abcdef01234567890009"
+      stem := "DSCF4512", ext := "jpg", source := "fuji"
+      b2OriginalKey := "pictures/fuji/2026-09/DSCF4512.JPG"
+      sizeBytes := 14820010, widthPx := 6240, heightPx := 4160, monthKey := "2026-09"
+      cameraMake := "FUJIFILM", cameraModel := "X100VI"
+      focalLength := "23mm", aperture := "f/2.8", shutter := "1/800s", iso := 200
+      recipeFilm := "Nostalgic Neg."
+      recipe := some { film := "Nostalgic Neg.", dynamicRange := "DR400", highlightTone := some (-1),
+                       shadowTone := some 1, color := some 3, sharpness := some (-1), grainEffect := "Weak / Small" }
+      hasRawPair := true, archivedB2 := true, favorite := true, pinnedOffline := true
+      tags := ["coast", "dusk"] }
+  , { sha256 := "a1f49c01e8b24d77a01234567890abcdef0123456789abcdef01234567890010"
+      stem := "DSCF4504", ext := "jpg", source := "fuji"
+      b2OriginalKey := "pictures/fuji/2026-09/DSCF4504.JPG"
+      sizeBytes := 13120840, widthPx := 4160, heightPx := 6240, monthKey := "2026-09"
+      cameraMake := "FUJIFILM", cameraModel := "X100VI"
+      focalLength := "23mm", aperture := "f/2", shutter := "1/400s", iso := 500
+      recipeFilm := "Classic Chrome"
+      recipe := some { film := "Classic Chrome", dynamicRange := "DR200", highlightTone := some (-2),
+                       shadowTone := some 1, color := some 1, sharpness := some 0, grainEffect := "Weak / Small" }
+      hasRawPair := false, archivedB2 := true, favorite := false, pinnedOffline := false
+      tags := ["architecture", "street"] }
+  ]
+
+def curatedDemoLibrary : LibraryResponse :=
+  { stats :=
+      { totalAssets := curatedDemoTiles.length
+        archivedB2 := curatedDemoTiles.length
+        favorites := (curatedDemoTiles.filter (·.favorite)).length
+        pinnedFavorites := (curatedDemoTiles.filter (·.pinnedOffline)).length
+        pinnedBytes := 59_610_870
+        totalOps := 42
+        lastHlc := "2026-11-29T07:45:00Z-0001-folio-desktop" }
+    tags :=
+      [ { tag := "street", count := 4 }
+      , { tag := "kyoto", count := 3 }
+      , { tag := "coast", count := 3 }
+      , { tag := "architecture", count := 3 }
+      , { tag := "dusk", count := 2 }
+      , { tag := "portraits", count := 2 }
+      ]
+    recipes :=
+      [ { film := "Classic Chrome", count := 2 }
+      , { film := "Classic Neg.", count := 1 }
+      , { film := "Reala Ace", count := 1 }
+      , { film := "Acros + Ye", count := 1 }
+      , { film := "Nostalgic Neg.", count := 1 }
+      ]
+    months :=
+      [ { monthKey := "2026-11", count := 5 }
+      , { monthKey := "2026-10", count := 3 }
+      , { monthKey := "2026-09", count := 2 }
+      ]
+    tiles := curatedDemoTiles }
+
+end FolioDesktop

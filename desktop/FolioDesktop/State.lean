@@ -1,0 +1,507 @@
+import FolioDesktop.Theme
+/-!
+# FolioDesktop.State — Pure Lean 4 application state, LRU spec & event reducer (`0` FFI)
+-/
+namespace FolioDesktop
+
+inductive SourceFilter where
+  | all
+  | fuji
+  | phone
+  | icloud
+  | google
+  | canon
+  deriving DecidableEq, Repr, Inhabited
+
+def SourceFilter.toRpcString : SourceFilter → String
+  | .all => "all"
+  | .fuji => "fuji"
+  | .phone => "phone"
+  | .icloud => "icloud"
+  | .google => "google"
+  | .canon => "canon"
+
+def SourceFilter.label : SourceFilter → String
+  | .all => "All"
+  | .fuji => "Fuji"
+  | .phone => "Phone"
+  | .icloud => "iCloud"
+  | .google => "Google"
+  | .canon => "Canon"
+
+def SourceFilter.matchesSource (f : SourceFilter) (src : String) : Bool :=
+  match f with
+  | .all => true
+  | other => src.toLower == other.toRpcString
+
+inductive NavSection where
+  | allPhotos
+  | favorites
+  | recentEdits
+  | tags
+  | recipes
+  | sync
+  deriving DecidableEq, Repr, Inhabited
+
+inductive CropPreset where
+  | free
+  | ratio3x2
+  | ratio4x5
+  | ratio1x1
+  deriving DecidableEq, Repr, Inhabited
+
+def CropPreset.label : CropPreset → String
+  | .free => "Free"
+  | .ratio3x2 => "3:2"
+  | .ratio4x5 => "4:5"
+  | .ratio1x1 => "1:1"
+
+/-- Normalized crop rectangle in milli-units (`0..1000`, where `1000 = 1.0`). -/
+structure CropBox where
+  xM : Nat := 0
+  yM : Nat := 0
+  wM : Nat := 1000
+  hM : Nat := 1000
+  deriving DecidableEq, Repr, Inhabited
+
+def CropBox.isFull (c : CropBox) : Bool :=
+  c.xM == 0 && c.yM == 0 && c.wM == 1000 && c.hM == 1000
+
+def CropBox.clamp (c : CropBox) : CropBox :=
+  let w := max 50 (min 1000 c.wM)
+  let h := max 50 (min 1000 c.hM)
+  let x := min (1000 - w) c.xM
+  let y := min (1000 - h) c.yM
+  { xM := x, yM := y, wM := w, hM := h }
+
+/-- Compute centered crop box in normalized milli-units for a preset aspect ratio on an `imgW × imgH` photo. -/
+def cropBoxForPreset (preset : CropPreset) (imgW imgH : Nat) : CropBox :=
+  let sw := max 1 imgW
+  let sh := max 1 imgH
+  match preset with
+  | .free => { xM := 80, yM := 80, wM := 840, hM := 840 }
+  | .ratio3x2 =>
+    -- Target aspect 3/2: compare sw*2 vs sh*3
+    if sw * 2 >= sh * 3 then
+      let wM := min 1000 ((sh * 3 * 1000) / (sw * 2))
+      CropBox.clamp { xM := (1000 - wM) / 2, yM := 0, wM := wM, hM := 1000 }
+    else
+      let hM := min 1000 ((sw * 2 * 1000) / (sh * 3))
+      CropBox.clamp { xM := 0, yM := (1000 - hM) / 2, wM := 1000, hM := hM }
+  | .ratio4x5 =>
+    -- Target aspect 4/5: compare sw*5 vs sh*4
+    if sw * 5 >= sh * 4 then
+      let wM := min 1000 ((sh * 4 * 1000) / (sw * 5))
+      CropBox.clamp { xM := (1000 - wM) / 2, yM := 0, wM := wM, hM := 1000 }
+    else
+      let hM := min 1000 ((sw * 5 * 1000) / (sh * 4))
+      CropBox.clamp { xM := 0, yM := (1000 - hM) / 2, wM := 1000, hM := hM }
+  | .ratio1x1 =>
+    if sw >= sh then
+      let wM := min 1000 ((sh * 1000) / sw)
+      CropBox.clamp { xM := (1000 - wM) / 2, yM := 0, wM := wM, hM := 1000 }
+    else
+      let hM := min 1000 ((sw * 1000) / sh)
+      CropBox.clamp { xM := 0, yM := (1000 - hM) / 2, wM := 1000, hM := hM }
+
+structure FujiRecipeInfo where
+  film : String := ""
+  dynamicRange : String := ""
+  highlightTone : Option Int := none
+  shadowTone : Option Int := none
+  color : Option Int := none
+  sharpness : Option Int := none
+  grainEffect : String := ""
+  deriving DecidableEq, Repr, Inhabited
+
+structure PhotoTile where
+  sha256 : String
+  stem : String
+  ext : String := "jpg"
+  source : String := "fuji"
+  b2OriginalKey : String := ""
+  localPath : String := ""
+  sizeBytes : Nat := 0
+  widthPx : Nat := 6000
+  heightPx : Nat := 4000
+  capturedAt : Int := 0
+  monthKey : String := "2026-11"
+  cameraMake : String := ""
+  cameraModel : String := ""
+  focalLength : String := ""
+  aperture : String := ""
+  shutter : String := ""
+  iso : Nat := 0
+  recipeFilm : String := ""
+  recipe : Option FujiRecipeInfo := none
+  hasRawPair : Bool := false
+  archivedB2 : Bool := false
+  favorite : Bool := false
+  pinnedOffline : Bool := false
+  rotateCw : Nat := 0
+  crop : Option CropBox := none
+  tags : List String := []
+  thumbPath : String := ""
+  thumbW : Nat := 0
+  thumbH : Nat := 0
+  texId : Option Nat := none
+  deriving DecidableEq, Repr, Inhabited
+
+def PhotoTile.hasEdits (t : PhotoTile) : Bool :=
+  (t.rotateCw % 360) != 0 || t.crop.isSome
+
+def PhotoTile.effectiveDims (t : PhotoTile) : Nat × Nat :=
+  let rot := t.rotateCw % 360
+  if rot == 90 || rot == 270 then (max 1 t.heightPx, max 1 t.widthPx)
+  else (max 1 t.widthPx, max 1 t.heightPx)
+
+structure CatalogStats where
+  totalAssets : Nat := 0
+  archivedB2 : Nat := 0
+  favorites : Nat := 0
+  pinnedFavorites : Nat := 0
+  pinnedBytes : Nat := 0
+  totalOps : Nat := 0
+  lastHlc : String := ""
+  deriving DecidableEq, Repr, Inhabited
+
+structure TagCount where
+  tag : String
+  count : Nat
+  deriving DecidableEq, Repr, Inhabited
+
+structure RecipeCount where
+  film : String
+  count : Nat
+  deriving DecidableEq, Repr, Inhabited
+
+structure MonthSummary where
+  monthKey : String
+  count : Nat
+  deriving DecidableEq, Repr, Inhabited
+
+/-- Pure specification of a bounded LRU image texture slot cache.
+`entries` is ordered most-recently-used first: `(cacheKey, slotIdx)`. -/
+structure ImageLruSpec where
+  maxSlots : Nat := 256
+  entries : List (String × Nat) := []
+  nextFreshSlot : Nat := 0
+  deriving DecidableEq, Repr, Inhabited
+
+/-- Look up `key` in the LRU; if present, promote to front. Otherwise allocate a fresh slot
+(if `nextFreshSlot < maxSlots`) or evict and recycle the least-recently-used slot.
+Returns `(updatedLru, slotIdx, evictedKey?)`. -/
+def ImageLruSpec.touchOrInsert (lru : ImageLruSpec) (key : String) :
+    ImageLruSpec × Nat × Option String :=
+  let cap := max 1 lru.maxSlots
+  match lru.entries.find? (fun p => p.1 == key) with
+  | some (_, slot) =>
+    let rest := lru.entries.filter (fun p => p.1 != key)
+    ({ lru with entries := (key, slot) :: rest }, slot, none)
+  | none =>
+    if lru.entries.length < cap then
+      let slot := lru.nextFreshSlot
+      ({ lru with entries := (key, slot) :: lru.entries, nextFreshSlot := slot + 1 }, slot, none)
+    else
+      match lru.entries.reverse with
+      | [] =>
+        ({ lru with entries := [(key, 0)], nextFreshSlot := max 1 lru.nextFreshSlot }, 0, none)
+      | (evictedKey, recycledSlot) :: revPrefix =>
+        let kept := revPrefix.reverse
+        ({ lru with entries := (key, recycledSlot) :: kept }, recycledSlot, some evictedKey)
+
+def ImageLruSpec.lookup (lru : ImageLruSpec) (key : String) : Option Nat :=
+  (lru.entries.find? (fun p => p.1 == key)).map (·.2)
+
+/-- Pure rotation math: always normalized modulo 360. -/
+@[inline] def rotateCwAngle (deg : Nat) : Nat := (deg + 90) % 360
+
+@[inline] def rotateCcwAngle (deg : Nat) : Nat := (deg + 270) % 360
+
+def minZoomPct : Nat := 100
+def maxZoomPct : Nat := 500
+
+@[inline] def clampZoomPct (z : Nat) : Nat :=
+  if z < minZoomPct then minZoomPct
+  else if z > maxZoomPct then maxZoomPct
+  else z
+
+def minRowHeightPx : Nat := 120
+def maxRowHeightPx : Nat := 360
+
+@[inline] def clampRowHeight (h : Nat) : Nat :=
+  if h < minRowHeightPx then minRowHeightPx
+  else if h > maxRowHeightPx then maxRowHeightPx
+  else h
+
+structure FolioState where
+  theme : ThemeMode := .dark
+  sidebarHidden : Bool := false
+  sourceFilter : SourceFilter := .all
+  navSection : NavSection := .allPhotos
+  activeTag : String := ""
+  activeRecipe : String := ""
+  searchQuery : String := ""
+  viewerSha : Option String := none
+  viewerZoomPct : Nat := 100
+  viewerTexId : Option Nat := none
+  cropActive : Bool := false
+  cropBox : CropBox := {}
+  cropPreset : CropPreset := .free
+  inspectorOpen : Bool := false
+  paletteOpen : Bool := false
+  paletteQuery : String := ""
+  tagPromptOpen : Bool := false
+  tagDraft : String := ""
+  rowHeightPx : Nat := 204
+  scrollYSub : Nat := 0
+  daemonOnline : Bool := false
+  demoMode : Bool := false
+  deviceId : String := "folio-desktop"
+  hubUrl : String := ""
+  b2Remote : String := ""
+  turbojpeg : Bool := false
+  syncBusy : Bool := false
+  stats : CatalogStats := {}
+  tags : List TagCount := []
+  recipes : List RecipeCount := []
+  months : List MonthSummary := []
+  tiles : List PhotoTile := []
+  statusMessage : String := "Starting Folio Photos..."
+  deriving DecidableEq, Repr, Inhabited
+
+def findTileBySha (tiles : List PhotoTile) (sha : String) : Option PhotoTile :=
+  tiles.find? (fun t => t.sha256 == sha)
+
+def mapTileBySha (tiles : List PhotoTile) (sha : String) (f : PhotoTile → PhotoTile) : List PhotoTile :=
+  tiles.map fun t => if t.sha256 == sha then f t else t
+
+def tileMatchesQuery (q : String) (t : PhotoTile) : Bool :=
+  let ql := q.trimAscii.toString.toLower
+  if ql.isEmpty then true
+  else
+    let hay := s!"{t.stem} {t.cameraModel} {t.recipeFilm} {t.monthKey} {String.intercalate " " t.tags}".toLower
+    (hay.splitOn ql).length > 1
+
+def visibleTiles (s : FolioState) : List PhotoTile :=
+  s.tiles.filter fun t =>
+    let srcOk := s.sourceFilter.matchesSource t.source
+    let navOk := match s.navSection with
+      | .allPhotos => true
+      | .favorites => t.favorite
+      | .recentEdits => t.hasEdits
+      | .tags => s.activeTag.isEmpty || t.tags.any (fun tg => tg.toLower == s.activeTag.toLower)
+      | .recipes => s.activeRecipe.isEmpty || t.recipeFilm == s.activeRecipe
+      | .sync => true
+    let tagOk := s.activeTag.isEmpty || t.tags.any (fun tg => tg.toLower == s.activeTag.toLower)
+    let recOk := s.activeRecipe.isEmpty || t.recipeFilm == s.activeRecipe
+    let qOk := tileMatchesQuery s.searchQuery t
+    srcOk && navOk && tagOk && recOk && qOk
+
+/-- Compute directional neighbor SHAs (`idx-2..idx+2`, excluding current) for lightbox prefetch. -/
+def viewerNeighborShas (s : FolioState) : List String :=
+  match s.viewerSha with
+  | none => []
+  | some cur =>
+    let vis := visibleTiles s
+    let rec findIdx (xs : List PhotoTile) (i : Nat) : Option Nat :=
+      match xs with
+      | [] => none
+      | x :: rest => if x.sha256 == cur then some i else findIdx rest (i + 1)
+    match findIdx vis 0 with
+    | none => []
+    | some idx =>
+      let offsets : List Int := [1, 2, -1, -2]
+      let n : Int := vis.length
+      offsets.filterMap fun off =>
+        let target : Int := (idx : Int) + off
+        if target >= 0 && target < n then
+          (vis[target.toNat]?).map (·.sha256)
+        else
+          none
+
+inductive FolioAction where
+  | toggleFavorite (sha : String)
+  | rotateCw (sha : String)
+  | rotateCcw (sha : String)
+  | toggleCrop
+  | applyCropPreset (preset : CropPreset)
+  | saveCrop (sha : String)
+  | resetEdits (sha : String)
+  | zoomBy (delta : Int)
+  | resetZoom
+  | toggleSidebar
+  | toggleTheme
+  | setSourceFilter (src : SourceFilter)
+  | setNavSection (nav : NavSection)
+  | setTagFilter (tag : String)
+  | setRecipeFilter (film : String)
+  | setSearchQuery (q : String)
+  | openViewer (sha : String)
+  | stepViewer (delta : Int)
+  | toggleInspector
+  | togglePalette
+  | setPaletteQuery (q : String)
+  | toggleTagPrompt
+  | setTagDraft (draft : String)
+  | addTagLocal (sha : String) (tag : String)
+  | gridZoomBy (delta : Int)
+  | escape
+  deriving DecidableEq, Repr
+
+def reduce (s : FolioState) (act : FolioAction) : FolioState :=
+  match act with
+  | .toggleFavorite sha =>
+    let nextTiles := mapTileBySha s.tiles sha (fun t => { t with favorite := !t.favorite, pinnedOffline := !t.favorite })
+    let favCount := (nextTiles.filter (·.favorite)).length
+    let pinCount := (nextTiles.filter (·.pinnedOffline)).length
+    { s with
+      tiles := nextTiles
+      stats := { s.stats with favorites := favCount, pinnedFavorites := pinCount } }
+  | .rotateCw sha =>
+    let nextTiles := mapTileBySha s.tiles sha (fun t => { t with rotateCw := rotateCwAngle t.rotateCw })
+    { s with tiles := nextTiles }
+  | .rotateCcw sha =>
+    let nextTiles := mapTileBySha s.tiles sha (fun t => { t with rotateCw := rotateCcwAngle t.rotateCw })
+    { s with tiles := nextTiles }
+  | .toggleCrop =>
+    let nextActive := !s.cropActive
+    let curTile := s.viewerSha.bind (findTileBySha s.tiles)
+    let initBox := match curTile.bind (·.crop) with
+      | some c => c
+      | none =>
+        if s.cropBox.isFull then { xM := 80, yM := 80, wM := 840, hM := 840 }
+        else s.cropBox
+    { s with cropActive := nextActive, cropBox := if nextActive then initBox else s.cropBox }
+  | .applyCropPreset preset =>
+    let curTile := s.viewerSha.bind (findTileBySha s.tiles)
+    let (w, h) := match curTile with
+      | some t => t.effectiveDims
+      | none => (3, 2)
+    { s with
+      cropActive := true
+      cropPreset := preset
+      cropBox := cropBoxForPreset preset w h }
+  | .saveCrop sha =>
+    let savedCrop := if s.cropBox.isFull then none else some (CropBox.clamp s.cropBox)
+    let nextTiles := mapTileBySha s.tiles sha (fun t => { t with crop := savedCrop })
+    { s with tiles := nextTiles, cropActive := false }
+  | .resetEdits sha =>
+    let nextTiles := mapTileBySha s.tiles sha (fun t => { t with rotateCw := 0, crop := none })
+    { s with
+      tiles := nextTiles
+      cropActive := false
+      cropPreset := .free
+      cropBox := {} }
+  | .zoomBy delta =>
+    let next : Int := Int.ofNat s.viewerZoomPct + delta
+    let clampedNat : Nat := if next < 0 then 0 else next.toNat
+    { s with viewerZoomPct := clampZoomPct clampedNat }
+  | .resetZoom =>
+    { s with viewerZoomPct := minZoomPct }
+  | .toggleSidebar =>
+    { s with sidebarHidden := !s.sidebarHidden }
+  | .toggleTheme =>
+    { s with theme := match s.theme with | .dark => .light | .light => .dark }
+  | .setSourceFilter src =>
+    { s with sourceFilter := src, scrollYSub := 0 }
+  | .setNavSection nav =>
+    let clearTag := match nav with | .tags => s.activeTag | _ => ""
+    let clearRec := match nav with | .recipes => s.activeRecipe | _ => ""
+    { s with
+      navSection := nav
+      activeTag := clearTag
+      activeRecipe := clearRec
+      paletteOpen := false
+      scrollYSub := 0 }
+  | .setTagFilter tag =>
+    if s.activeTag == tag then
+      { s with activeTag := "", navSection := .allPhotos, scrollYSub := 0 }
+    else
+      { s with activeTag := tag, activeRecipe := "", navSection := .tags, scrollYSub := 0 }
+  | .setRecipeFilter film =>
+    if s.activeRecipe == film then
+      { s with activeRecipe := "", navSection := .allPhotos, scrollYSub := 0 }
+    else
+      { s with activeRecipe := film, activeTag := "", navSection := .recipes, scrollYSub := 0 }
+  | .setSearchQuery q =>
+    { s with searchQuery := q, scrollYSub := 0 }
+  | .openViewer sha =>
+    let initCrop := (findTileBySha s.tiles sha).bind (·.crop) |>.getD {}
+    { s with
+      viewerSha := some sha
+      viewerZoomPct := minZoomPct
+      viewerTexId := none
+      cropActive := false
+      cropBox := initCrop
+      paletteOpen := false
+      tagPromptOpen := false }
+  | .stepViewer delta =>
+    match s.viewerSha with
+    | none => s
+    | some cur =>
+      let vis := visibleTiles s
+      let rec idxOf (xs : List PhotoTile) (i : Nat) : Option Nat :=
+        match xs with
+        | [] => none
+        | x :: rest => if x.sha256 == cur then some i else idxOf rest (i + 1)
+      match idxOf vis 0 with
+      | none => s
+      | some idx =>
+        if vis.isEmpty then s
+        else
+          let n := vis.length
+          let nextIdx :=
+            if delta < 0 then
+              if idx == 0 then n - 1 else idx - 1
+            else
+              (idx + 1) % n
+          match vis[nextIdx]? with
+          | some next =>
+            { s with
+              viewerSha := some next.sha256
+              viewerZoomPct := minZoomPct
+              viewerTexId := none
+              cropActive := false
+              cropBox := next.crop.getD {} }
+          | none => s
+  | .toggleInspector =>
+    { s with inspectorOpen := !s.inspectorOpen }
+  | .togglePalette =>
+    { s with paletteOpen := !s.paletteOpen, paletteQuery := "" }
+  | .setPaletteQuery q =>
+    { s with paletteQuery := q }
+  | .toggleTagPrompt =>
+    { s with tagPromptOpen := !s.tagPromptOpen, tagDraft := "" }
+  | .setTagDraft d =>
+    { s with tagDraft := d }
+  | .addTagLocal sha tag =>
+    let clean := tag.trimAscii.toString.toLower
+    if clean.isEmpty then { s with tagPromptOpen := false, tagDraft := "" }
+    else
+      let nextTiles := mapTileBySha s.tiles sha fun t =>
+        if t.tags.contains clean then t else { t with tags := t.tags ++ [clean] }
+      let hasTag := s.tags.any (fun tc => tc.tag == clean)
+      let nextTags :=
+        if hasTag then
+          s.tags.map fun tc => if tc.tag == clean then { tc with count := tc.count + 1 } else tc
+        else
+          s.tags ++ [{ tag := clean, count := 1 }]
+      { s with tiles := nextTiles, tags := nextTags, tagPromptOpen := false, tagDraft := "" }
+  | .gridZoomBy delta =>
+    let next : Int := Int.ofNat s.rowHeightPx + delta
+    let clampedNat : Nat := if next < 0 then 0 else next.toNat
+    { s with rowHeightPx := clampRowHeight clampedNat }
+  | .escape =>
+    if s.tagPromptOpen then
+      { s with tagPromptOpen := false, tagDraft := "" }
+    else if s.paletteOpen then
+      { s with paletteOpen := false, paletteQuery := "" }
+    else if s.cropActive then
+      { s with cropActive := false }
+    else if s.viewerSha.isSome then
+      { s with viewerSha := none, viewerTexId := none, viewerZoomPct := minZoomPct }
+    else
+      { s with searchQuery := "", activeTag := "", activeRecipe := "" }
+
+end FolioDesktop

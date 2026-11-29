@@ -1,0 +1,15 @@
+/target
+/result
+/result-*
+.direnv/
+.lake/
+desktop/.lake/
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/.kotlin/
+*.log
+*.sqlite-wal
+*.sqlite-shm
+.DS_Store
