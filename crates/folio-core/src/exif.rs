@@ -50,10 +50,21 @@ pub struct AppleAaeInfo {
     pub format_identifier: Option<String>,
 }
 
-/// Extract embedded JPEG slice from a Fujifilm `.RAF` or return raw JPEG slice if already JPEG.
+/// Extract embedded JPEG slice from a Fujifilm `.RAF` or camera RAW container, or return raw JPEG slice if already JPEG.
+/// Never misclassifies standard non-JPEG raster formats (WebP, PNG, GIF) that may contain coincidental `FF D8 FF` bytes.
 pub fn jpeg_slice(bytes: &[u8]) -> Option<&[u8]> {
     if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
         return Some(bytes);
+    }
+    // Standard raster formats should be decoded directly, never scanned for embedded JPEGs
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return None;
+    }
+    if bytes.len() >= 8 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n" {
+        return None;
+    }
+    if bytes.len() >= 6 && (&bytes[0..6] == b"GIF87a" || &bytes[0..6] == b"GIF89a") {
+        return None;
     }
     // Fujifilm RAF header: magic "FUJIFILMCCD-RAW ", JPEG offset at 0x54 (BE u32), length at 0x58 (BE u32)
     if bytes.len() >= 0x5C && &bytes[0..16] == b"FUJIFILMCCD-RAW " {
@@ -63,11 +74,15 @@ pub fn jpeg_slice(bytes: &[u8]) -> Option<&[u8]> {
             return Some(&bytes[off..off + len]);
         }
     }
-    // Generic fallback: scan first 512 KiB for embedded SOI marker (e.g. CR3/DNG preview)
-    let limit = bytes.len().min(512 * 1024);
-    for i in 2..limit.saturating_sub(4) {
-        if bytes[i] == 0xFF && bytes[i + 1] == 0xD8 && bytes[i + 2] == 0xFF {
-            return Some(&bytes[i..]);
+    // Camera RAW containers only (Canon CR3 ISO-BMFF `ftyp`, TIFF-based CR2/DNG/ARW `II`/`MM`)
+    let is_raw_container = (bytes.len() >= 12 && &bytes[4..8] == b"ftyp")
+        || (bytes.len() >= 4 && (&bytes[0..2] == b"II" || &bytes[0..2] == b"MM"));
+    if is_raw_container {
+        let limit = bytes.len().min(512 * 1024);
+        for i in 2..limit.saturating_sub(4) {
+            if bytes[i] == 0xFF && bytes[i + 1] == 0xD8 && bytes[i + 2] == 0xFF {
+                return Some(&bytes[i..]);
+            }
         }
     }
     None
@@ -511,6 +526,13 @@ fn format_shutter(num: u32, den: u32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn jpeg_slice_ignores_webp_with_coincidental_soi() {
+        let mut fake_webp = b"RIFF\x20\x00\x00\x00WEBPVP8L".to_vec();
+        fake_webp.extend_from_slice(&[0x00, 0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10]);
+        assert!(jpeg_slice(&fake_webp).is_none());
+    }
 
     #[test]
     fn parse_takeout_json_sidecar() {
