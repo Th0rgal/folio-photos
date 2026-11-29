@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use axum::body::Bytes;
-use axum::extract::{Path as AxumPath, Query, State};
+use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
@@ -69,6 +69,7 @@ pub fn build_router(state: HubState) -> Router {
         .route("/v1/deriv/t1/:sha", get(get_tier1))
         .route("/v1/original/:sha", get(get_original))
         .route("/v1/upload", post(upload_photo))
+        .layer(DefaultBodyLimit::max(128 * 1024 * 1024))
         .with_state(state)
 }
 
