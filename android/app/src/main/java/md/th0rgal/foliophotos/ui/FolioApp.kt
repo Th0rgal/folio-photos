@@ -50,7 +50,7 @@ fun FolioApp(repo: FolioRepository) {
     val isSyncing by repo.isSyncing.collectAsState()
     val syncMessage by repo.syncMessage.collectAsState()
 
-    var activeTab by remember { mutableStateOf(FolioTab.LIBRARY) }
+    var activeTab by remember { mutableStateOf(FolioTab.FAVORITES) }
     var viewerOpen by remember { mutableStateOf(false) }
     var viewerShas by remember { mutableStateOf<List<String>>(emptyList()) }
     var viewerInitialIndex by remember { mutableIntStateOf(0) }

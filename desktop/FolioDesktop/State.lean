@@ -219,7 +219,7 @@ def ImageLruSpec.lookup (lru : ImageLruSpec) (key : String) : Option Nat :=
 @[inline] def rotateCcwAngle (deg : Nat) : Nat := (deg + 270) % 360
 
 def minZoomPct : Nat := 100
-def maxZoomPct : Nat := 500
+def maxZoomPct : Nat := 800
 
 @[inline] def clampZoomPct (z : Nat) : Nat :=
   if z < minZoomPct then minZoomPct
@@ -605,6 +605,8 @@ def reduce (s : FolioState) (act : FolioAction) : FolioState :=
       { s with paletteOpen := false, paletteQuery := "" }
     else if s.cropActive then
       { s with cropActive := false }
+    else if s.viewerSha.isSome && s.viewerZoomPct > minZoomPct then
+      { s with viewerZoomPct := minZoomPct, viewerPanX := 0, viewerPanY := 0, hudVisible := true }
     else if s.viewerSha.isSome then
       { s with viewerSha := none, viewerTexId := none, viewerZoomPct := minZoomPct, viewerPanX := 0, viewerPanY := 0, hudVisible := true }
     else

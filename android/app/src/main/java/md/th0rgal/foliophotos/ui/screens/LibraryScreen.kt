@@ -32,10 +32,14 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Cloud
 import androidx.compose.material.icons.rounded.CloudOff
 import androidx.compose.material.icons.rounded.FavoriteBorder
+import androidx.compose.material.icons.rounded.PhotoCamera
 import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Smartphone
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -95,10 +99,21 @@ fun LibraryScreen(
 ) {
     val c = FolioThemeTokens.colors
     var activeFilter by remember(favoritesMode) { mutableStateOf(LibraryFilter.ALL) }
+    var activeRecipe by remember(favoritesMode) { mutableStateOf<String?>(null) }
     var searchExpanded by remember(favoritesMode) { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
 
-    val filtered = remember(assets, activeFilter, searchQuery, favoritesMode) {
+    val fujiRecipes = remember(assets) {
+        assets.asSequence()
+            .filter { it.source == PhotoSource.FUJI && !it.recipeFilm.isNullOrBlank() }
+            .groupingBy { it.recipeFilm!!.trim() }
+            .eachCount()
+            .entries
+            .sortedByDescending { it.value }
+            .map { it.key to it.value }
+    }
+
+    val filtered = remember(assets, activeFilter, activeRecipe, searchQuery, favoritesMode) {
         val q = searchQuery.trim().lowercase()
         assets.filter { a ->
             val favMatch = if (favoritesMode) a.favorite else true
@@ -112,6 +127,11 @@ fun LibraryScreen(
                     LibraryFilter.CLOUD -> a.source == PhotoSource.ICLOUD || a.source == PhotoSource.GOOGLE
                 }
             }
+            val recMatch = if (activeFilter == LibraryFilter.FUJI && activeRecipe != null) {
+                a.recipeFilm?.trim().equals(activeRecipe, ignoreCase = true)
+            } else {
+                true
+            }
             val queryMatch = if (q.isEmpty()) true else {
                 a.stem.lowercase().contains(q) ||
                     (a.cameraModel?.lowercase()?.contains(q) == true) ||
@@ -120,7 +140,7 @@ fun LibraryScreen(
                     a.tags.any { it.lowercase().contains(q) } ||
                     (a.caption?.lowercase()?.contains(q) == true)
             }
-            favMatch && srcMatch && queryMatch
+            favMatch && srcMatch && recMatch && queryMatch
         }
     }
 
@@ -336,7 +356,7 @@ fun LibraryScreen(
             }
         }
 
-        // 4 calm source filter pills: All · Fuji · Phone · Cloud
+        // 4 calm source filter pills with icons: All · Fuji · Phone · Cloud (+ Fuji-only recipe strip)
         if (!favoritesMode) {
             Row(
                 modifier = Modifier
@@ -346,12 +366,46 @@ fun LibraryScreen(
                 horizontalArrangement = Arrangement.spacedBy(7.dp),
             ) {
                 LibraryFilter.entries.forEach { filter ->
+                    val filterIcon = when (filter) {
+                        LibraryFilter.ALL -> Icons.Rounded.PhotoLibrary
+                        LibraryFilter.FUJI -> Icons.Rounded.PhotoCamera
+                        LibraryFilter.PHONE -> Icons.Rounded.Smartphone
+                        LibraryFilter.CLOUD -> Icons.Rounded.Cloud
+                    }
                     SourceFilterPill(
                         label = filter.label,
                         selected = activeFilter == filter,
                         count = counts[filter],
-                        onClick = { activeFilter = filter },
+                        icon = filterIcon,
+                        onClick = {
+                            activeFilter = filter
+                            if (filter != LibraryFilter.FUJI) activeRecipe = null
+                        },
                     )
+                }
+            }
+            AnimatedVisibility(
+                visible = activeFilter == LibraryFilter.FUJI && fujiRecipes.isNotEmpty(),
+                enter = expandVertically(tween(180)) + fadeIn(tween(150)),
+                exit = shrinkVertically(tween(150)) + fadeOut(tween(120)),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
+                        .padding(start = 18.dp, end = 18.dp, top = 7.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    fujiRecipes.forEach { (film, count) ->
+                        val sel = activeRecipe == film
+                        SourceFilterPill(
+                            label = film,
+                            selected = sel,
+                            count = count,
+                            icon = Icons.Rounded.Tune,
+                            onClick = { activeRecipe = if (sel) null else film },
+                        )
+                    }
                 }
             }
             Spacer(modifier = Modifier.height(8.dp))

@@ -140,7 +140,7 @@ theorem rotateCw_four_times_mod (deg : Nat) :
   omega
 
 theorem clampZoomPct_bounds (z : Nat) :
-    100 ≤ clampZoomPct z ∧ clampZoomPct z ≤ 500 := by
+    100 ≤ clampZoomPct z ∧ clampZoomPct z ≤ 800 := by
   unfold clampZoomPct minZoomPct maxZoomPct
   split
   · omega
@@ -148,14 +148,14 @@ theorem clampZoomPct_bounds (z : Nat) :
 
 theorem zoomBy_within_bounds (s : FolioState) (delta : Int) :
     100 ≤ (reduce s (.zoomBy delta)).viewerZoomPct ∧
-    (reduce s (.zoomBy delta)).viewerZoomPct ≤ 500 := by
+    (reduce s (.zoomBy delta)).viewerZoomPct ≤ 800 := by
   simp only [reduce]
   exact clampZoomPct_bounds _
 
 theorem setZoomAt_within_bounds (s : FolioState) (targetPct : Nat)
     (ax ay mx my : Int) :
     100 ≤ (reduce s (.setZoomAt targetPct ax ay mx my)).viewerZoomPct ∧
-    (reduce s (.setZoomAt targetPct ax ay mx my)).viewerZoomPct ≤ 500 := by
+    (reduce s (.setZoomAt targetPct ax ay mx my)).viewerZoomPct ≤ 800 := by
   unfold reduce
   dsimp only
   split

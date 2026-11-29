@@ -279,6 +279,7 @@ fun SourceFilterPill(
     label: String,
     selected: Boolean,
     count: Int? = null,
+    icon: ImageVector? = null,
     onClick: () -> Unit,
 ) {
     val c = FolioThemeTokens.colors
@@ -305,6 +306,14 @@ fun SourceFilterPill(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(5.dp),
     ) {
+        if (icon != null) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = if (selected) c.blue else c.muted,
+                modifier = Modifier.size(14.dp),
+            )
+        }
         Text(
             text = label,
             fontFamily = FolioBodySans,

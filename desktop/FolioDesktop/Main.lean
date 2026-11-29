@@ -169,7 +169,7 @@ private def demoStateWithCache (mode : ThemeMode) (cacheRef : IO.Ref ImageLruCac
 
 inductive BgCommand where
   | refreshAll (demoForced : Bool)
-  | renderLightbox (sha : String) (prefetch : List String)
+  | renderLightbox (sha : String) (maxEdge : Nat) (prefetch : List String)
   | toggleFavorite (sha : String)
   | setEdit (sha : String) (rotateCw : Nat) (crop : Option CropBox)
   | addTag (sha : String) (tag : String)
@@ -213,8 +213,8 @@ private def spawnCommand (cmd : BgCommand) (qRef : IO.Ref (Array BgUpdate))
           let demo := curatedDemoLibrary
           let tiles ← populateDemoCache cacheRef demo.tiles
           pushUpdate qRef notify (.library { demo with tiles := tiles } true)
-    | .renderLightbox sha prefetch =>
-      match ← renderPhoto sha 2048 prefetch with
+    | .renderLightbox sha maxEdge prefetch =>
+      match ← renderPhoto sha maxEdge prefetch with
       | .ok resp =>
         let slot ← loadRgbaIntoLru cacheRef resp.rgbaPath resp.width resp.height
         pushUpdate qRef notify (.photoRendered resp.sha256 slot resp.asset)
@@ -333,6 +333,7 @@ private structure LiveModel where
   cropDragStartX : Int := 0
   cropDragStartY : Int := 0
   cropDragOrigBox : CropBox := {}
+  viewerHiResSha : Option String := none
   activitySeq : Nat := 0
   deriving Inhabited
 
@@ -399,15 +400,24 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
   let withCmd (nextUi : FolioState) (c : BgCommand) : LiveModel × Damage :=
     withCmds nextUi [c]
 
+  let maybeSharpen (mm : LiveModel) : LiveModel :=
+    match mm.ui.viewerSha with
+    | some sha =>
+      if mm.ui.viewerZoomPct >= 150 && mm.viewerHiResSha != some sha && !mm.ui.demoMode then
+        { mm with viewerHiResSha := some sha, pendingCmds := mm.pendingCmds ++ [.renderLightbox sha 3864 []] }
+      else mm
+    | none => mm
+
   let openSha (s : FolioState) (sha : String) : LiveModel × Damage :=
     let s1 := reduce s (.openViewer sha)
     let prefetch := viewerNeighborShas s1
-    withCmd s1 (.renderLightbox sha prefetch)
+    (bump { m with ui := s1, viewerHiResSha := none, pendingCmds := m.pendingCmds ++ [.renderLightbox sha 2048 prefetch] }, some vp)
 
   let stepLightbox (s : FolioState) (delta : Int) : LiveModel × Damage :=
     let s1 := reduce s (.stepViewer delta)
     match s1.viewerSha with
-    | some nextSha => withCmd s1 (.renderLightbox nextSha (viewerNeighborShas s1))
+    | some nextSha =>
+      (bump { m with ui := s1, viewerHiResSha := none, pendingCmds := m.pendingCmds ++ [.renderLightbox nextSha 2048 (viewerNeighborShas s1)] }, some vp)
     | none => onlyUi s1
 
   let doToggleFav (s : FolioState) (sha : String) : LiveModel × Damage :=
@@ -619,13 +629,13 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
       (m, none)
 
   | .pinchEnd _ =>
-    ({ m with pinchActive := false }, none)
+    (maybeSharpen { m with pinchActive := false }, none)
 
   | .scroll x y dx dy =>
     if st.paletteOpen || st.tagPromptOpen then (m, none)
     else if st.viewerSha.isSome then
       let (_, vh) := currentViewportLogical rt
-      -- Ctrl+Scroll zooms Lightbox anchored to cursor (`100%..500%`)
+      -- Ctrl+Scroll zooms Lightbox anchored to cursor (`100%..800%`)
       if m.ctrlHeld && !st.cropActive then
         let delta : Int := if dy < 0 then 28 else -28
         let targetRaw : Int := Int.ofNat st.viewerZoomPct + delta
@@ -635,7 +645,7 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
         let ly : Int := y / (subPerPx : Int)
         let s1 := reduce { st with hudVisible := true }
           (.setZoomAt targetPct (lx - gNew.stageW / 2) (ly - vh / 2) gNew.maxPanX gNew.maxPanY)
-        (bump { m with ui := s1, swipeAccumX := 0 }, some vp)
+        (maybeSharpen (bump { m with ui := s1, swipeAccumX := 0 }), some vp)
       else if st.viewerZoomPct > minZoomPct && !st.cropActive then
         -- Two-finger trackpad pan when zoomed in
         let g := currentLightboxGeom rt st
@@ -717,15 +727,15 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
           let isDbl := m.lastClickMs != 0 && elapsed <= 340 &&
             Int.natAbs (lx - m.lastClickX) <= 14 && Int.natAbs (ly - m.lastClickY) <= 14
           if isDbl then
-            let targetPct := if st.viewerZoomPct > minZoomPct then minZoomPct else 220
+            let targetPct := if st.viewerZoomPct > minZoomPct then minZoomPct else 250
             let gNew := currentLightboxGeom rt st (some targetPct)
             let s1 := reduce { st with hudVisible := true }
               (.setZoomAt targetPct (lx - gNew.stageW / 2) (ly - vh / 2) gNew.maxPanX gNew.maxPanY)
-            (bump { m with
+            (maybeSharpen (bump { m with
               ui := s1
               pressDownOnStage := false
               panDragging := false
-              lastClickMs := 0 }, some vp)
+              lastClickMs := 0 }), some vp)
           else
             let s1 := reduce st .toggleHud
             (bump { m with
@@ -758,6 +768,15 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
       (m0, none)
     else if sym == 0xFF1B then -- Escape
       onlyUi0 (reduce st .escape)
+    else if (sym == 0xFF0D || sym == 0xFF8D) && st.cropActive then -- Enter saves crop (matching Flea)
+      match st.viewerSha with
+      | some sha =>
+        let s1 := reduce st (.saveCrop sha)
+        let tile := findTileBySha s1.tiles sha
+        let rot := tile.map (·.rotateCw) |>.getD 0
+        let crop := tile.bind (·.crop)
+        ({ m0 with ui := s1, pendingCmds := m0.pendingCmds ++ [.setEdit sha rot crop] }, some vp)
+      | none => (m0, none)
     else if hasCtrlOrSuper && (sym == 0x6B || sym == 0x4B) then -- Cmd/Ctrl+K
       onlyUi0 (reduce st .togglePalette)
     else if hasCtrlOrSuper && (sym == 0x62 || sym == 0x42) then -- Ctrl+Shift+B or Ctrl+B (Focus Mode)
@@ -806,7 +825,7 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
       let (m1, d) := stepLightbox st 1
       ({ m1 with ctrlHeld := ctrlHeld }, d)
     else if sym == 0x2B || sym == 0x3D then -- '+' / '=' Zoom in
-      if st.viewerSha.isSome then onlyUi0 (reduce st (.zoomBy 50))
+      if st.viewerSha.isSome then (maybeSharpen (bump { m0 with ui := reduce st (.zoomBy 50) }), some vp)
       else onlyUi0 (reduce st (.gridZoomBy 24))
     else if sym == 0x2D then -- '-' Zoom out
       if st.viewerSha.isSome then onlyUi0 (reduce st (.zoomBy (-50)))
@@ -921,15 +940,22 @@ def runSelfTest : IO UInt32 := do
 
   let sZoomHi := reduce s0 (.zoomBy 9999)
   let sZoomLo := reduce sZoomHi (.zoomBy (-9999))
-  if sZoomHi.viewerZoomPct != 500 || sZoomLo.viewerZoomPct != 100 then
-    IO.eprintln s!"FAIL: zoom clamp expected [100, 500], got hi={sZoomHi.viewerZoomPct} lo={sZoomLo.viewerZoomPct}"
+  if sZoomHi.viewerZoomPct != 800 || sZoomLo.viewerZoomPct != 100 then
+    IO.eprintln s!"FAIL: zoom clamp expected [100, 800], got hi={sZoomHi.viewerZoomPct} lo={sZoomLo.viewerZoomPct}"
     return 1
 
-  let sPinch := reduce s0 (.setZoomAt 220 120 (-60) 400 300)
+  let sPinch := reduce s0 (.setZoomAt 250 120 (-60) 400 300)
   let sPinchBack := reduce sPinch (.setZoomAt 100 0 0 0 0)
-  if sPinch.viewerZoomPct != 220 || sPinch.viewerPanX == 0 || sPinchBack.viewerZoomPct != 100 ||
+  if sPinch.viewerZoomPct != 250 || sPinch.viewerPanX == 0 || sPinchBack.viewerZoomPct != 100 ||
      sPinchBack.viewerPanX != 0 || sPinchBack.viewerPanY != 0 then
     IO.eprintln "FAIL: cursor-anchored setZoomAt / reset pan invariant failed"
+    return 1
+
+  let sOpenZoom := reduce (reduce s0 (.openViewer firstSha)) (.setZoomAt 250 50 50 300 300)
+  let sEscZoom := reduce sOpenZoom .escape
+  let sEscClose := reduce sEscZoom .escape
+  if sEscZoom.viewerZoomPct != 100 || !sEscZoom.viewerSha.isSome || sEscClose.viewerSha.isSome then
+    IO.eprintln "FAIL: Esc must reset zoom to 100% before closing lightbox"
     return 1
 
   let draggedCrop := dragCropBox .br { xM := 100, yM := 100, wM := 400, hM := 400 } 150 100
