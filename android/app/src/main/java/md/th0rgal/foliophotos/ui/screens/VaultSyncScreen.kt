@@ -32,6 +32,7 @@ import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.PhoneAndroid
 import androidx.compose.material.icons.rounded.PhotoCamera
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Switch
@@ -197,7 +198,7 @@ fun VaultSyncScreen(
                         fontFamily = FolioBodySans,
                         fontSize = 12.5.sp,
                         color = c.secondary,
-                        maxLines = 1,
+                        maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f),
                     )
@@ -214,7 +215,7 @@ fun VaultSyncScreen(
                         .fillMaxWidth()
                         .height(46.dp)
                         .clip(RoundedCornerShape(12.dp))
-                        .background(c.ink)
+                        .background(if (isSyncing) c.ink.copy(alpha = 0.72f) else c.ink)
                         .orbPressClickable(enabled = !isSyncing) {
                             val cleanHub = hubUrlDraft.trim().trimEnd('/')
                             val cleanDev = deviceIdDraft.trim().ifBlank { "razr-60-ultra" }
@@ -228,12 +229,20 @@ fun VaultSyncScreen(
                     horizontalArrangement = Arrangement.Center,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.CloudSync,
-                        contentDescription = null,
-                        tint = c.canvas,
-                        modifier = Modifier.size(17.dp),
-                    )
+                    if (isSyncing) {
+                        CircularProgressIndicator(
+                            color = c.canvas,
+                            strokeWidth = 2.dp,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    } else {
+                        Icon(
+                            imageVector = Icons.Rounded.CloudSync,
+                            contentDescription = null,
+                            tint = c.canvas,
+                            modifier = Modifier.size(17.dp),
+                        )
+                    }
                     Spacer(modifier = Modifier.width(8.dp))
                     Text(
                         text = if (isSyncing) "Syncing…" else "Sync Now",

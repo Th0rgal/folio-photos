@@ -879,7 +879,7 @@ class FolioRepository private constructor(private val appContext: Context) {
         scope.launch {
             if (_isSyncing.value) return@launch
             _isSyncing.value = true
-            val settings = _settings.value
+            var settings = _settings.value
             try {
                 // 0. Always index local camera roll first so phone photos show up even offline
                 if (hasMediaPermission()) {
@@ -887,33 +887,64 @@ class FolioRepository private constructor(private val appContext: Context) {
                     scanDeviceCameraRoll(maxItems = 500)
                 }
 
-                _syncMessage.value = "Connecting to hub…"
-                val health = syncClient.checkHealth(settings.hubUrl)
+                val primaryUrl = settings.hubUrl.trim().trimEnd('/')
+                val candidateUrls = buildList {
+                    if (primaryUrl.isNotEmpty()) add(primaryUrl)
+                    // Automatic failover between dgx-spark's two mesh addresses
+                    // (`wg-homemesh0` 10.88.50.30 and `wg-leanmesh0` 10.88.0.2).
+                    val alternates = listOf("http://10.88.50.30:8742", "http://10.88.0.2:8742")
+                    for (alt in alternates) {
+                        if (alt != primaryUrl && (primaryUrl.contains("10.88.50.30") || primaryUrl.contains("10.88.0.2") || primaryUrl.isEmpty())) {
+                            add(alt)
+                        }
+                    }
+                }
+
+                var health = HubHealth(ok = false, error = "No hub URL configured")
+                var activeHubUrl = primaryUrl
+                for (candidate in candidateUrls) {
+                    val hostLabel = candidate.removePrefix("http://").removePrefix("https://")
+                    _syncMessage.value = "Connecting to $hostLabel…"
+                    val res = syncClient.checkHealth(candidate)
+                    health = res
+                    if (res.ok) {
+                        activeHubUrl = candidate
+                        break
+                    }
+                }
                 _hubHealth.value = health
                 if (!health.ok) {
                     vaultManager.reconcile(syncClient, settings, allowNetwork = false)
                     reloadLocalState()
                     val localCount = _stats.value.totalAssets
+                    val err = health.error ?: "Hub unreachable"
                     _syncMessage.value = if (localCount > 0) {
-                        "Offline · $localCount local photos · ${health.error ?: "Hub unreachable"}"
+                        "Offline ($localCount local) · $err"
                     } else {
-                        health.error ?: "Hub unreachable"
+                        "Offline · $err"
                     }
                     return@launch
+                }
+
+                // Persist the working mesh address so thumbnails/viewer use the reachable hub immediately.
+                if (activeHubUrl != settings.hubUrl) {
+                    settings = settings.copy(hubUrl = activeHubUrl)
+                    db.saveSettings(settings)
+                    _settings.value = settings
                 }
 
                 // 1. Push pending local CRDT ops
                 val pending = db.unsyncedOps()
                 if (pending.isNotEmpty()) {
                     _syncMessage.value = "Pushing ${pending.size} changes…"
-                    if (syncClient.pushOps(settings.hubUrl, pending.map { it.second })) {
+                    if (syncClient.pushOps(activeHubUrl, pending.map { it.second })) {
                         db.markOpsSynced(pending.map { it.first })
                     }
                 }
 
                 // 2. Pull remote CRDT ops since last cursor
                 val cursor = db.getSyncValue(FolioDatabase.KEY_REMOTE_HLC_CURSOR).orEmpty()
-                val remoteOps = syncClient.pullOps(settings.hubUrl, cursor)
+                val remoteOps = syncClient.pullOps(activeHubUrl, cursor)
                 if (remoteOps != null && remoteOps.isNotEmpty()) {
                     remoteOps.forEach { clock.observe(it.hlc) }
                     db.applyOps(remoteOps, syncedHub = true)
@@ -923,30 +954,46 @@ class FolioRepository private constructor(private val appContext: Context) {
                     }
                 }
 
-                // 3. Best-effort B2 index refresh on hub (discovers archived Fuji & Canon photos)
-                _syncMessage.value = "Checking Backblaze B2…"
-                syncClient.triggerB2Index(settings.hubUrl)
-
-                // 4. Paginate ALL remote catalog metadata from dgx-spark (no 1500 truncation!)
-                _syncMessage.value = "Syncing catalog…"
-                val remoteAssets = syncClient.fetchAllAssets(settings.hubUrl, pageSize = 1000)
+                // 3. Paginate ALL remote catalog metadata IMMEDIATELY (do not stall on B2 re-index!)
+                val expectedTotal = health.hubTotalAssets
+                _syncMessage.value = if (expectedTotal > 0) {
+                    "Syncing $expectedTotal photos…"
+                } else {
+                    "Syncing catalog…"
+                }
+                val remoteAssets = syncClient.fetchAllAssets(activeHubUrl, pageSize = 1000) { loaded ->
+                    _syncMessage.value = if (expectedTotal > 0) {
+                        "Syncing catalog ($loaded / $expectedTotal)…"
+                    } else {
+                        "Syncing catalog ($loaded)…"
+                    }
+                }
                 if (remoteAssets != null) {
+                    _syncMessage.value = "Saving ${remoteAssets.size} photos…"
                     db.upsertAssets(remoteAssets)
                 }
 
                 db.setSyncValue(FolioDatabase.KEY_LAST_SYNC_AT, System.currentTimeMillis().toString())
                 reloadLocalState()
-                _syncMessage.value = "Synced · ${_stats.value.totalAssets} photos"
+                _syncMessage.value = "Synced · ${_stats.value.totalAssets} photos (${_stats.value.archivedB2} in B2)"
 
-                // 5. Non-blocking background pass: warm recent micro-thumbs, reconcile Favorites Vault,
-                //    and upload unbacked-up camera roll shots when auto-backup is enabled.
+                // 4. Non-blocking background pass: trigger B2 index if hub had 0 B2 items, warm recent
+                //    micro-thumbs, reconcile Favorites Vault, and upload unbacked-up local shots.
                 val snapshotAssets = _assets.value
                 scope.launch {
+                    if (health.hubArchivedB2 == 0) {
+                        if (syncClient.triggerB2Index(activeHubUrl)) {
+                            syncClient.fetchAllAssets(activeHubUrl, pageSize = 1000)?.let { refreshed ->
+                                db.upsertAssets(refreshed)
+                                reloadLocalState()
+                            }
+                        }
+                    }
                     val missingT0 = snapshotAssets
                         .filter { it.localPath.isNullOrBlank() && !vaultManager.tier0File(it.sha256).exists() }
                         .take(40)
                     for (a in missingT0) {
-                        val bytes = syncClient.downloadTier0(settings.hubUrl, a.sha256)
+                        val bytes = syncClient.downloadTier0(activeHubUrl, a.sha256)
                         if (bytes != null && bytes.isNotEmpty()) {
                             runCatching { vaultManager.tier0File(a.sha256).writeBytes(bytes) }
                         }

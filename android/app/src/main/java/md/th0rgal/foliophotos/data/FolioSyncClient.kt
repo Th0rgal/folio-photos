@@ -81,12 +81,17 @@ class FolioSyncClient {
      * Pull the complete remote asset catalog across all pages so large Backblaze B2 archives
      * (4,000+ Fuji/Canon photos) are never truncated.
      */
-    fun fetchAllAssets(hubUrl: String, pageSize: Int = 1000): List<PhotoAsset>? {
+    fun fetchAllAssets(
+        hubUrl: String,
+        pageSize: Int = 1000,
+        onPage: ((loaded: Int) -> Unit)? = null,
+    ): List<PhotoAsset>? {
         val all = mutableListOf<PhotoAsset>()
         var offset = 0
         while (true) {
             val page = fetchAssets(hubUrl, limit = pageSize, offset = offset) ?: return if (all.isEmpty()) null else all
             all.addAll(page)
+            onPage?.invoke(all.size)
             if (page.size < pageSize) break
             offset += page.size
             if (offset >= 100_000) break
