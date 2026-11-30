@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::b2::B2Client;
 use crate::cache::MediaStore;
-use crate::ingest::index_all_b2_prefixes;
+use crate::ingest::index_all_b2_prefixes_locked;
 use crate::vault::{VaultReconcileSummary, reconcile_favorites_vault};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -158,25 +158,27 @@ pub async fn sync_all(
     }
 
     // Direct Backblaze B2 sync (always flush on hub, or fallback when off lean-mesh)
-    {
-        let cat = catalog.lock().map_err(|_| "catalog lock poisoned")?;
-        if let Some(b2_client) = b2 {
-            let tmp_dir = store.orig_cache_dir.join("sync-tmp");
-            if !synced_via_hub {
-                report.via = format!("b2-direct ({})", b2_client.remote);
-                if let Ok(sum) = index_all_b2_prefixes(&cat, store, b2_client, false, false) {
-                    report.synced_assets += sum.ingested;
-                }
-                if let Ok(n) = b2_client.pull_ops(&cat, &tmp_dir) {
-                    report.pulled_ops += n;
-                }
+    if let Some(b2_client) = b2 {
+        let tmp_dir = store.orig_cache_dir.join("sync-tmp");
+        if !synced_via_hub {
+            report.via = format!("b2-direct ({})", b2_client.remote);
+            if let Ok(sum) = index_all_b2_prefixes_locked(&catalog, store, b2_client, false, false) {
+                report.synced_assets += sum.ingested;
             }
-            if let Ok(flushed) = b2_client.flush_ops(&cat, device_id, &tmp_dir) {
-                report.flushed_b2_ops = flushed;
+            let cat = catalog.lock().map_err(|_| "catalog lock poisoned")?;
+            if let Ok(n) = b2_client.pull_ops(&cat, &tmp_dir) {
+                report.pulled_ops += n;
             }
         }
+        let cat = catalog.lock().map_err(|_| "catalog lock poisoned")?;
+        if let Ok(flushed) = b2_client.flush_ops(&cat, device_id, &tmp_dir) {
+            report.flushed_b2_ops = flushed;
+        }
+    }
 
-        // Reconcile local Offline Favorites Vault (Tier-1 2048px + optional originals)
+    // Reconcile local Offline Favorites Vault (Tier-1 2048px + optional originals)
+    {
+        let cat = catalog.lock().map_err(|_| "catalog lock poisoned")?;
         report.vault =
             reconcile_favorites_vault(&cat, store, vault_dir, b2, pin_originals_default)?;
     }

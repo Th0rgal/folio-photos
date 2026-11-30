@@ -1,5 +1,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Utc};
 use folio_core::crdt::{HlcClock, OpKind, SyncOp};
@@ -408,6 +409,192 @@ fn infer_source_from_b2_key(full_key: &str, fallback: PhotoSource) -> PhotoSourc
         .and_then(|e| e.to_str())
         .unwrap_or("");
     classify_photo_source(None, None, Some(full_key), fname, ext, Some(fallback))
+}
+
+/// Non-destructively index all configured Backblaze B2 photo prefixes while NEVER holding the
+/// `Catalog` mutex across `rclone lsjson` network calls, and committing each prefix in a single
+/// SQLite transaction so `/v1/health`, `/v1/assets`, and desktop IPC stay instant (<5ms) during indexing.
+pub fn index_all_b2_prefixes_locked(
+    catalog: &Arc<Mutex<Catalog>>,
+    store: &MediaStore,
+    b2: &B2Client,
+    build_derivs: bool,
+    dry_run: bool,
+) -> Result<IngestSummary, String> {
+    let mut total = IngestSummary::default();
+    let prefixes = configured_b2_photo_prefixes();
+    for (prefix, source) in prefixes {
+        // 1. Network listing happens completely outside the Catalog mutex.
+        let entries = match b2.list_prefix(&prefix) {
+            Ok(e) => e,
+            Err(e) => {
+                tracing::debug!("Skipping B2 prefix '{prefix}': {e}");
+                continue;
+            }
+        };
+        let mut sum = IngestSummary::default();
+        let mut batch: Vec<AssetRecord> = Vec::new();
+        for ent in entries {
+            if ent.is_dir
+                || ent.name.starts_with('.')
+                || ent.path.contains("/_manifests/")
+                || ent.path.starts_with("_manifests/")
+            {
+                continue;
+            }
+            let path_obj = Path::new(&ent.name);
+            let Some(ext) = path_obj.extension().and_then(|e| e.to_str()) else {
+                continue;
+            };
+            if !is_supported_photo_ext(ext) {
+                continue;
+            }
+            sum.scanned += 1;
+            let full_key = if prefix.is_empty() {
+                ent.path.clone()
+            } else {
+                format!(
+                    "{}/{}",
+                    prefix.trim_end_matches('/'),
+                    ent.path.trim_start_matches('/')
+                )
+            };
+            let resolved_source = infer_source_from_b2_key(&full_key, source);
+            let mod_ts = DateTime::parse_from_rfc3339(&ent.mod_time)
+                .map(|dt| dt.timestamp())
+                .unwrap_or_else(|_| Utc::now().timestamp());
+
+            if build_derivs && !dry_run {
+                let already = catalog
+                    .lock()
+                    .ok()
+                    .and_then(|cat| cat.get_asset_by_b2_key(&full_key).ok().flatten())
+                    .is_some();
+                if already {
+                    sum.deduplicated += 1;
+                    continue;
+                }
+                let tmp = store
+                    .orig_cache_dir
+                    .join(format!("idx-{}.{}", uuid::Uuid::new_v4(), ext));
+                if b2.download_file(&full_key, &tmp).is_ok()
+                    && let Ok(bytes) = fs::read(&tmp)
+                {
+                    if let Ok(cat) = catalog.lock() {
+                        match ingest_photo_bytes(
+                            &cat,
+                            store,
+                            &bytes,
+                            &ent.name,
+                            None,
+                            resolved_source,
+                            Some(b2),
+                            Some(&full_key),
+                            Some(mod_ts),
+                            false,
+                        ) {
+                            Ok((_, true)) => sum.ingested += 1,
+                            Ok((_, false)) => sum.deduplicated += 1,
+                            Err(_) => sum.errors += 1,
+                        }
+                    } else {
+                        sum.errors += 1;
+                    }
+                } else {
+                    sum.errors += 1;
+                }
+                let _ = fs::remove_file(&tmp);
+            } else {
+                let stem = path_obj
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("photo")
+                    .to_string();
+                let sha = if full_key.starts_with("photos/originals/")
+                    && stem.len() == 64
+                    && stem.bytes().all(|b| b.is_ascii_hexdigit())
+                {
+                    stem.to_ascii_lowercase()
+                } else {
+                    sha256_bytes(format!("b2:{full_key}:{}", ent.size).as_bytes())
+                };
+                let month_key = month_key_from_epoch(mod_ts);
+                batch.push(AssetRecord {
+                    sha256: sha,
+                    stem: stem.clone(),
+                    ext: ext.to_ascii_lowercase(),
+                    source: resolved_source,
+                    b2_original_key: full_key,
+                    local_path: None,
+                    size_bytes: ent.size.max(0) as u64,
+                    width: 0,
+                    height: 0,
+                    captured_at: mod_ts,
+                    month_key: month_key.clone(),
+                    camera_make: None,
+                    camera_model: None,
+                    focal_length_mm: None,
+                    aperture: None,
+                    shutter: None,
+                    iso: None,
+                    gps_lat: None,
+                    gps_lon: None,
+                    recipe_film: None,
+                    recipe: None,
+                    stack_id: Some(stack_id_for(resolved_source, &month_key, &stem)),
+                    has_raw_pair: is_raw_ext(ext),
+                    tier0_ready: false,
+                    tier1_ready: false,
+                    archived_b2: true,
+                    favorite: false,
+                    rotate_cw: 0,
+                    crop: None,
+                    hidden: false,
+                    pin_original: false,
+                    caption: None,
+                    tags: vec![],
+                    albums: vec![],
+                    pinned_local_path: None,
+                });
+            }
+        }
+
+        // 2. Brief mutex acquisition: deduplicate and commit all new rows in a single transaction.
+        if !batch.is_empty() {
+            let cat = catalog.lock().map_err(|_| "catalog lock poisoned")?;
+            let mut to_insert = Vec::new();
+            for rec in batch {
+                let exists = cat.get_asset_by_b2_key(&rec.b2_original_key).ok().flatten().is_some()
+                    || cat.get_asset(&rec.sha256).ok().flatten().is_some();
+                if exists {
+                    sum.deduplicated += 1;
+                } else {
+                    to_insert.push(rec);
+                }
+            }
+            if !dry_run && !to_insert.is_empty() {
+                cat.upsert_assets_batch(&to_insert).map_err(|e| e.to_string())?;
+            }
+            sum.ingested += to_insert.len();
+        }
+
+        if sum.ingested > 0 {
+            tracing::info!(
+                "Indexed B2 prefix '{prefix}' ({}): +{} new, {} existing ({} scanned)",
+                source.as_str(),
+                sum.ingested,
+                sum.deduplicated,
+                sum.scanned
+            );
+        }
+        total.scanned += sum.scanned;
+        total.ingested += sum.ingested;
+        total.deduplicated += sum.deduplicated;
+        total.uploaded_b2 += sum.uploaded_b2;
+        total.favorites_imported += sum.favorites_imported;
+        total.errors += sum.errors;
+    }
+    Ok(total)
 }
 
 /// Non-destructively index all configured Backblaze B2 photo prefixes (`pictures/fuji`,

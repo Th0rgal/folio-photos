@@ -316,6 +316,23 @@ impl Catalog {
         Ok(())
     }
 
+    pub fn upsert_assets_batch(&self, assets: &[AssetRecord]) -> Result<usize, CatalogError> {
+        if assets.is_empty() {
+            return Ok(0);
+        }
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        let mut count = 0usize;
+        for a in assets {
+            if let Err(e) = self.upsert_asset(a) {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                return Err(e);
+            }
+            count += 1;
+        }
+        self.conn.execute_batch("COMMIT")?;
+        Ok(count)
+    }
+
     pub fn upsert_asset(&self, a: &AssetRecord) -> Result<(), CatalogError> {
         let recipe_json = a
             .recipe

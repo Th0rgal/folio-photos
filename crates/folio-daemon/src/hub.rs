@@ -20,7 +20,7 @@ use tokio::sync::Semaphore;
 
 use crate::b2::B2Client;
 use crate::cache::MediaStore;
-use crate::ingest::{index_all_b2_prefixes, ingest_photo_bytes};
+use crate::ingest::{index_all_b2_prefixes_locked, ingest_photo_bytes};
 
 #[derive(Clone)]
 pub struct HubState {
@@ -178,10 +178,7 @@ async fn run_b2_index_once(st: &HubState) -> Option<crate::ingest::IngestSummary
     let store = st.store.clone();
     let flag = st.b2_indexing.clone();
     let res = tokio::task::spawn_blocking(move || {
-        let out = match catalog.lock() {
-            Ok(cat) => index_all_b2_prefixes(&cat, &store, &b2, false, false).ok(),
-            Err(_) => None,
-        };
+        let out = index_all_b2_prefixes_locked(&catalog, &store, &b2, false, false).ok();
         flag.store(false, Ordering::SeqCst);
         out
     })
