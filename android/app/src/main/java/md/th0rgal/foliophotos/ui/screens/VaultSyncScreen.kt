@@ -215,7 +215,16 @@ fun VaultSyncScreen(
                         .height(46.dp)
                         .clip(RoundedCornerShape(12.dp))
                         .background(c.ink)
-                        .orbPressClickable(enabled = !isSyncing) { repo.syncNow() },
+                        .orbPressClickable(enabled = !isSyncing) {
+                            val cleanHub = hubUrlDraft.trim().trimEnd('/')
+                            val cleanDev = deviceIdDraft.trim().ifBlank { "razr-60-ultra" }
+                            if (cleanHub.isNotBlank() && (cleanHub != settings.hubUrl || cleanDev != settings.deviceId)) {
+                                repo.updateSettings {
+                                    it.copy(hubUrl = cleanHub, deviceId = cleanDev)
+                                }
+                            }
+                            repo.syncNow()
+                        },
                     horizontalArrangement = Arrangement.Center,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {

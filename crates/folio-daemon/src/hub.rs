@@ -48,7 +48,7 @@ impl HubState {
             device_id,
             tmp_dir,
             b2_indexing: Arc::new(AtomicBool::new(false)),
-            hydrate_sem: Arc::new(Semaphore::new(4)),
+            hydrate_sem: Arc::new(Semaphore::new(8)),
         }
     }
 }
@@ -109,6 +109,7 @@ pub async fn serve_hub(addr: SocketAddr, state: HubState) -> Result<(), String> 
         tokio::spawn(async move {
             loop {
                 run_b2_index_once(&bg_state).await;
+                warm_unhydrated_b2_derivatives(&bg_state, 64).await;
                 tokio::time::sleep(Duration::from_secs(15 * 60)).await;
             }
         });
@@ -121,6 +122,47 @@ pub async fn serve_hub(addr: SocketAddr, state: HubState) -> Result<(), String> 
     axum::serve(listener, app)
         .await
         .map_err(|e| format!("serve error: {e}"))
+}
+
+/// Low-priority background warmer that steadily generates Tier-0 (320px WebP) and Tier-1 (2048px JPEG)
+/// derivatives for B2-indexed Fuji/Canon archives so mobile & desktop browsing stays instant.
+async fn warm_unhydrated_b2_derivatives(st: &HubState, batch_limit: usize) {
+    let pending = {
+        let Ok(cat) = st.catalog.lock() else {
+            return;
+        };
+        cat.list_unhydrated_b2_assets(batch_limit).unwrap_or_default()
+    };
+    if pending.is_empty() {
+        return;
+    }
+    tracing::info!(
+        "Background B2 derivative warmer starting on {} unhydrated assets",
+        pending.len()
+    );
+    let mut warmed = 0usize;
+    let mut handles = Vec::new();
+    let warm_sem = Arc::new(Semaphore::new(2));
+    for asset in pending {
+        let permit = match warm_sem.clone().acquire_owned().await {
+            Ok(p) => p,
+            Err(_) => break,
+        };
+        let st_c = st.clone();
+        let sha = asset.sha256.clone();
+        handles.push(tokio::spawn(async move {
+            let _p = permit;
+            hydrate_derivative(&st_c, &sha, false).await.is_some()
+        }));
+    }
+    for h in handles {
+        if matches!(h.await, Ok(true)) {
+            warmed += 1;
+        }
+    }
+    if warmed > 0 {
+        tracing::info!("Background B2 derivative warmer finished: warmed={warmed}");
+    }
 }
 
 async fn run_b2_index_once(st: &HubState) -> Option<crate::ingest::IngestSummary> {
@@ -310,6 +352,11 @@ async fn hydrate_derivative(st: &HubState, sha: &str, want_tier1: bool) -> Optio
             .load_original_bytes(&asset, st_hyd.b2.as_ref())?;
         let meta = parse_exif(&orig);
         let deriv = build_derivatives(&orig).ok()?;
+        // Release the cached full original if it came from B2 so hydrating thousands of
+        // archived Fuji/Canon photos keeps disk usage bounded to tiny WebP/JPEG derivatives.
+        if asset.local_path.is_none() && !asset.b2_original_key.is_empty() {
+            st_hyd.store.drop_cached_original(&asset);
+        }
         if let Ok((p0, p1)) =
             st_hyd
                 .store
@@ -537,6 +584,15 @@ mod tests {
             sample_jpeg_bytes(200, 200, 50),
         )
         .unwrap();
+        // Canonical Folio original under `photos/originals/YYYY-MM/<real-sha256>.jpg` must keep its real SHA-256
+        let phone_jpg = sample_jpeg_bytes(320, 400, 180);
+        let phone_sha = folio_core::identity::sha256_bytes(&phone_jpg);
+        std::fs::create_dir_all(mock_b2.join("photos/originals/2026-11")).unwrap();
+        std::fs::write(
+            mock_b2.join(format!("photos/originals/2026-11/{phone_sha}.jpg")),
+            &phone_jpg,
+        )
+        .unwrap();
 
         let cat = Catalog::open(&dir.path().join("hub.db")).unwrap();
         let store = MediaStore::new(&dir.path().join("cache"), &dir.path().join("rgba"));
@@ -566,7 +622,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(idx["ok"], true);
-        assert_eq!(idx["ingested"], 3);
+        assert_eq!(idx["ingested"], 4);
 
         // Re-running index-b2 must deduplicate cleanly (0 new)
         let idx2: serde_json::Value = client
@@ -578,7 +634,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(idx2["ingested"], 0);
-        assert_eq!(idx2["deduplicated"], 3);
+        assert_eq!(idx2["deduplicated"], 4);
 
         let list: serde_json::Value = client
             .get(format!("http://{addr}/v1/assets?limit=100"))
@@ -589,8 +645,12 @@ mod tests {
             .await
             .unwrap();
         let assets = list["assets"].as_array().unwrap();
-        assert_eq!(assets.len(), 3);
-        assert_eq!(list["total"], 3);
+        assert_eq!(assets.len(), 4);
+        assert_eq!(list["total"], 4);
+        assert!(
+            assets.iter().any(|a| a["sha256"].as_str() == Some(phone_sha.as_str())),
+            "photos/originals/<sha256>.jpg must preserve its canonical content SHA-256"
+        );
 
         // On-demand hydration of t0 & t1 for a B2-only photo must succeed (not 404!)
         let sha = assets[0]["sha256"].as_str().unwrap();
@@ -632,13 +692,13 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(rep.synced_assets, 3);
+        assert_eq!(rep.synced_assets, 4);
         let desk_assets = desk_cat
             .lock()
             .unwrap()
             .list_assets(&CatalogFilter::default())
             .unwrap();
-        assert_eq!(desk_assets.len(), 3);
+        assert_eq!(desk_assets.len(), 4);
         let frame = tokio::task::spawn_blocking(move || {
             desk_store.ensure_rgba_frame(&desk_assets[0], &Default::default(), 320, None)
         })

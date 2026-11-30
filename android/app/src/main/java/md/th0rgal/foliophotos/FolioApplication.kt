@@ -5,17 +5,34 @@ import coil.ImageLoader
 import coil.ImageLoaderFactory
 import coil.disk.DiskCache
 import coil.memory.MemoryCache
+import okhttp3.Dispatcher
+import okhttp3.OkHttpClient
+import java.util.concurrent.TimeUnit
 
 /**
- * Configures a high-throughput Coil ImageLoader tuned for 120 Hz photo grid scrolling:
+ * Configures a high-throughput Coil ImageLoader tuned for 120 Hz photo grid scrolling
+ * and cold on-demand Backblaze B2 derivative hydration on `dgx-spark`:
  * - 30% heap memory cache so bidirectional scrolling stays 100% RAM-resident
  * - 192 MiB disk cache for decoded/fetched thumbnails
+ * - 45s read timeout + bounded 6 concurrent per-host requests so cold B2 hydrations never time out
  * - Hardware bitmaps + RGB_565 for opaque thumbnails (50% GPU texture bandwidth)
- * - No crossfade animation overhead during fast grid flings
  */
 class FolioApplication : Application(), ImageLoaderFactory {
     override fun newImageLoader(): ImageLoader {
+        val dispatcher = Dispatcher().apply {
+            maxRequests = 16
+            maxRequestsPerHost = 6
+        }
+        val httpClient = OkHttpClient.Builder()
+            .dispatcher(dispatcher)
+            .connectTimeout(8, TimeUnit.SECONDS)
+            .readTimeout(45, TimeUnit.SECONDS)
+            .callTimeout(60, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(true)
+            .build()
+
         return ImageLoader.Builder(this)
+            .okHttpClient(httpClient)
             .memoryCache {
                 MemoryCache.Builder(this)
                     .maxSizePercent(0.30)

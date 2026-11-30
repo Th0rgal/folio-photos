@@ -64,6 +64,7 @@ pub struct MediaStore {
     pub orig_cache_dir: PathBuf,
     pub rgba_dir: PathBuf,
     pub max_rgba_cache_bytes: u64,
+    pub max_orig_cache_bytes: u64,
     pub hub_url: Option<String>,
 }
 
@@ -76,12 +77,18 @@ impl MediaStore {
         let _ = fs::create_dir_all(&tier1_dir);
         let _ = fs::create_dir_all(&orig_cache_dir);
         let _ = fs::create_dir_all(runtime_rgba_dir);
+        let max_orig_mb: u64 = std::env::var("FOLIO_ORIG_CACHE_MB")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|&mb| mb >= 128)
+            .unwrap_or(2048);
         Self {
             tier0_dir,
             tier1_dir,
             orig_cache_dir,
             rgba_dir: runtime_rgba_dir.to_path_buf(),
             max_rgba_cache_bytes: 512 * 1024 * 1024, // 512 MiB cap
+            max_orig_cache_bytes: max_orig_mb * 1024 * 1024,
             hub_url: None,
         }
     }
@@ -189,15 +196,60 @@ impl MediaStore {
         {
             let _ = fs::create_dir_all(&self.orig_cache_dir);
             let _ = fs::write(&cached, &bytes);
+            self.evict_orig_cache_if_needed();
             return Some(bytes);
         }
         if let Some(client) = b2
             && !asset.b2_original_key.is_empty()
             && client.download_file(&asset.b2_original_key, &cached).is_ok()
         {
-            return fs::read(&cached).ok();
+            let res = fs::read(&cached).ok();
+            self.evict_orig_cache_if_needed();
+            return res;
         }
         None
+    }
+
+    /// Remove a cached original file after derivative hydration so large multi-thousand-photo
+    /// B2 archives never bloat local cache disks.
+    pub fn drop_cached_original(&self, asset: &AssetRecord) {
+        let cached = self
+            .orig_cache_dir
+            .join(format!("{}.{}", asset.sha256, asset.ext));
+        let _ = fs::remove_file(cached);
+    }
+
+    /// Bounded LRU eviction on `orig_cache_dir` so on-demand B2 downloads never fill disk.
+    pub fn evict_orig_cache_if_needed(&self) {
+        let Ok(entries) = fs::read_dir(&self.orig_cache_dir) else {
+            return;
+        };
+        let mut files: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
+        let mut total = 0u64;
+        for ent in entries.flatten() {
+            let p = ent.path();
+            if !p.is_file() {
+                continue;
+            }
+            if let Ok(md) = ent.metadata() {
+                let sz = md.len();
+                let mt = md.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+                total += sz;
+                files.push((p, sz, mt));
+            }
+        }
+        if total <= self.max_orig_cache_bytes {
+            return;
+        }
+        files.sort_by_key(|(_, _, mt)| *mt);
+        let target = (self.max_orig_cache_bytes * 3) / 4;
+        for (p, sz, _) in files {
+            if total <= target {
+                break;
+            }
+            let _ = fs::remove_file(&p);
+            total = total.saturating_sub(sz);
+        }
     }
 
     /// Instant local-only RGBA frame decode (zero network I/O; returns Err if media not yet cached).

@@ -166,38 +166,65 @@ class FolioDatabase(context: Context) : SQLiteOpenHelper(
     }
 
     private fun upsertAssetInternal(db: SQLiteDatabase, a: PhotoAsset) {
-        val existingLocalPath = querySingleString(
-            db,
-            "SELECT local_path FROM assets WHERE sha256 = ?",
-            arrayOf(a.sha256),
+        db.execSQL(
+            """
+            INSERT INTO assets (
+                sha256, stem, ext, source, b2_original_key, local_path, size_bytes,
+                width, height, captured_at, month_key, camera_make, camera_model,
+                focal_length_mm, aperture, shutter, iso, recipe_film, recipe_json,
+                stack_id, has_raw_pair, tier0_ready, tier1_ready, archived_b2
+            ) VALUES (
+                ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+            )
+            ON CONFLICT(sha256) DO UPDATE SET
+                local_path = COALESCE(excluded.local_path, assets.local_path),
+                b2_original_key = CASE WHEN excluded.b2_original_key != '' THEN excluded.b2_original_key ELSE assets.b2_original_key END,
+                size_bytes = CASE WHEN excluded.size_bytes > 0 THEN excluded.size_bytes ELSE assets.size_bytes END,
+                width = CASE WHEN excluded.width > 0 THEN excluded.width ELSE assets.width END,
+                height = CASE WHEN excluded.height > 0 THEN excluded.height ELSE assets.height END,
+                captured_at = CASE WHEN excluded.captured_at > 0 THEN excluded.captured_at ELSE assets.captured_at END,
+                month_key = CASE WHEN excluded.month_key != '1970-01' THEN excluded.month_key ELSE assets.month_key END,
+                camera_make = COALESCE(excluded.camera_make, assets.camera_make),
+                camera_model = COALESCE(excluded.camera_model, assets.camera_model),
+                focal_length_mm = COALESCE(excluded.focal_length_mm, assets.focal_length_mm),
+                aperture = COALESCE(excluded.aperture, assets.aperture),
+                shutter = COALESCE(excluded.shutter, assets.shutter),
+                iso = COALESCE(excluded.iso, assets.iso),
+                recipe_film = COALESCE(excluded.recipe_film, assets.recipe_film),
+                recipe_json = COALESCE(excluded.recipe_json, assets.recipe_json),
+                stack_id = COALESCE(excluded.stack_id, assets.stack_id),
+                has_raw_pair = MAX(assets.has_raw_pair, excluded.has_raw_pair),
+                tier0_ready = MAX(assets.tier0_ready, excluded.tier0_ready),
+                tier1_ready = MAX(assets.tier1_ready, excluded.tier1_ready),
+                archived_b2 = MAX(assets.archived_b2, excluded.archived_b2)
+            """.trimIndent(),
+            arrayOf<Any?>(
+                a.sha256,
+                a.stem,
+                a.ext,
+                a.source.wireName,
+                a.b2OriginalKey,
+                a.localPath,
+                a.sizeBytes,
+                a.width,
+                a.height,
+                a.capturedAt,
+                a.monthKey,
+                a.cameraMake,
+                a.cameraModel,
+                a.focalLengthMm,
+                a.aperture,
+                a.shutter,
+                a.iso,
+                a.recipeFilm,
+                a.recipe?.toJson()?.toString(),
+                a.stackId,
+                if (a.hasRawPair) 1 else 0,
+                if (a.tier0Ready) 1 else 0,
+                if (a.tier1Ready) 1 else 0,
+                if (a.archivedB2) 1 else 0,
+            ),
         )
-        val cv = ContentValues().apply {
-            put("sha256", a.sha256)
-            put("stem", a.stem)
-            put("ext", a.ext)
-            put("source", a.source.wireName)
-            put("b2_original_key", a.b2OriginalKey)
-            put("local_path", a.localPath ?: existingLocalPath)
-            put("size_bytes", a.sizeBytes)
-            put("width", a.width)
-            put("height", a.height)
-            put("captured_at", a.capturedAt)
-            put("month_key", a.monthKey)
-            put("camera_make", a.cameraMake)
-            put("camera_model", a.cameraModel)
-            if (a.focalLengthMm != null) put("focal_length_mm", a.focalLengthMm) else putNull("focal_length_mm")
-            if (a.aperture != null) put("aperture", a.aperture) else putNull("aperture")
-            put("shutter", a.shutter)
-            if (a.iso != null) put("iso", a.iso) else putNull("iso")
-            put("recipe_film", a.recipeFilm)
-            put("recipe_json", a.recipe?.toJson()?.toString())
-            put("stack_id", a.stackId)
-            put("has_raw_pair", if (a.hasRawPair) 1 else 0)
-            put("tier0_ready", if (a.tier0Ready) 1 else 0)
-            put("tier1_ready", if (a.tier1Ready) 1 else 0)
-            put("archived_b2", if (a.archivedB2) 1 else 0)
-        }
-        db.insertWithOnConflict("assets", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
 
         // Seed materialized edit state from hub snapshot only if no local CRDT edit state exists yet
         val hasEditRow = querySingleInt(

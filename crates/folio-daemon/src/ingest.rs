@@ -526,20 +526,30 @@ pub fn index_b2_prefix(
             }
             let _ = fs::remove_file(&tmp);
         } else {
-            // Fast metadata-only indexing (zero original download; derivatives hydrate on-demand)
+            // Fast metadata-only indexing (zero original download; derivatives hydrate on-demand).
+            // For Folio's own canonical `photos/originals/YYYY-MM/<64-hex-sha256>.<ext>` objects,
+            // the filename stem *is* the real content SHA-256 — reusing it guarantees 100%
+            // deduplication with local phone/desktop assets and instant B2 derivative cache hits.
             let stem = path_obj
                 .file_stem()
                 .and_then(|s| s.to_str())
                 .unwrap_or("photo")
                 .to_string();
-            let synthetic_sha = sha256_bytes(format!("b2:{full_key}:{}", ent.size).as_bytes());
-            if catalog.get_asset(&synthetic_sha).ok().flatten().is_some() {
+            let sha = if full_key.starts_with("photos/originals/")
+                && stem.len() == 64
+                && stem.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                stem.to_ascii_lowercase()
+            } else {
+                sha256_bytes(format!("b2:{full_key}:{}", ent.size).as_bytes())
+            };
+            if catalog.get_asset(&sha).ok().flatten().is_some() {
                 summary.deduplicated += 1;
                 continue;
             }
             let month_key = month_key_from_epoch(mod_ts);
             let rec = AssetRecord {
-                sha256: synthetic_sha,
+                sha256: sha,
                 stem: stem.clone(),
                 ext: ext.to_ascii_lowercase(),
                 source: resolved_source,

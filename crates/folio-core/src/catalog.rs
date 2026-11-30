@@ -469,6 +469,22 @@ impl Catalog {
             .map_err(Into::into)
     }
 
+    /// List B2-archived assets that do not yet have Tier-0 / Tier-1 derivatives built,
+    /// newest first, for background hub warming.
+    pub fn list_unhydrated_b2_assets(&self, limit: usize) -> Result<Vec<AssetRecord>, CatalogError> {
+        let lim = if limit == 0 { 100 } else { limit } as i64;
+        let mut stmt = self.conn.prepare(&format!(
+            "{} WHERE a.archived_b2 = 1 AND a.b2_original_key != '' AND (a.tier0_ready = 0 OR a.tier1_ready = 0) ORDER BY a.captured_at DESC LIMIT ?1",
+            ASSET_SELECT_SQL
+        ))?;
+        let rows = stmt.query_map(params![lim], map_asset_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
     /// Persist real dimensions, EXIF/recipe/GPS metadata, and derivative readiness discovered
     /// during on-demand hydration of a metadata-only B2-indexed photo.
     pub fn update_asset_hydrated(
