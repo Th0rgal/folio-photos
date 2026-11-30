@@ -132,6 +132,9 @@ structure PhotoTile where
   aperture : String := ""
   shutter : String := ""
   iso : Nat := 0
+  gpsLatMicro : Option Int := none
+  gpsLonMicro : Option Int := none
+  locationLabel : String := ""
   recipeFilm : String := ""
   recipe : Option FujiRecipeInfo := none
   hasRawPair : Bool := false
@@ -144,16 +147,122 @@ structure PhotoTile where
   thumbPath : String := ""
   thumbW : Nat := 0
   thumbH : Nat := 0
+  thumbRotateCw : Nat := 0
   texId : Option Nat := none
   deriving DecidableEq, Repr, Inhabited
 
 def PhotoTile.hasEdits (t : PhotoTile) : Bool :=
   (t.rotateCw % 360) != 0 || t.crop.isSome
 
+/-- Effective display aspect dimensions for the justified grid.
+Prefers actual decoded thumbnail dimensions `(thumbW, thumbH)` (which already reflect EXIF orientation,
+rotation, and crop from `folio-photosd`), adjusted by any pending local rotation delta.
+Falls back to catalog `(widthPx, heightPx)` with `rotateCw` and `crop`, or `3:2` if unhydrated. -/
 def PhotoTile.effectiveDims (t : PhotoTile) : Nat × Nat :=
-  let rot := t.rotateCw % 360
-  if rot == 90 || rot == 270 then (max 1 t.heightPx, max 1 t.widthPx)
-  else (max 1 t.widthPx, max 1 t.heightPx)
+  if t.thumbW > 0 && t.thumbH > 0 then
+    let deltaRot := (t.rotateCw + 360 - (t.thumbRotateCw % 360)) % 360
+    if deltaRot == 90 || deltaRot == 270 then (max 1 t.thumbH, max 1 t.thumbW)
+    else (max 1 t.thumbW, max 1 t.thumbH)
+  else
+    let baseW := if t.widthPx > 1 then t.widthPx else 3
+    let baseH := if t.heightPx > 1 then t.heightPx else 2
+    let rot := t.rotateCw % 360
+    let (rw, rh) := if rot == 90 || rot == 270 then (baseH, baseW) else (baseW, baseH)
+    match t.crop with
+    | some c =>
+      let cw := max 1 ((rw * max 50 c.wM) / 1000)
+      let ch := max 1 ((rh * max 50 c.hM) / 1000)
+      (cw, ch)
+    | none => (max 1 rw, max 1 rh)
+
+private def pad2 (n : Nat) : String :=
+  if n < 10 then s!"0{n}" else toString n
+
+/-- Pure Gregorian civil date + UTC time formatter for Unix epoch seconds (Howard Hinnant algorithm). -/
+def formatEpochDateTime (epochSec : Int) : String :=
+  if epochSec <= 0 then ""
+  else
+    let secPerDay : Int := 86400
+    let days := epochSec / secPerDay
+    let remSec := (epochSec % secPerDay).toNat
+    let hour := remSec / 3600
+    let minute := (remSec % 3600) / 60
+    let z := days + 719468
+    let era := (if z >= 0 then z else z - 146096) / 146097
+    let doe := (z - era * 146097).toNat
+    let yoe := (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y : Int := (yoe : Int) + era * 400
+    let doy := doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp := (5 * doy + 2) / 153
+    let d := doy - (153 * mp + 2) / 5 + 1
+    let m := if mp < 10 then mp + 3 else mp - 9
+    let year := if m <= 2 then y + 1 else y
+    let monStr := match m with
+      | 1 => "Jan" | 2 => "Feb" | 3 => "Mar" | 4 => "Apr"
+      | 5 => "May" | 6 => "Jun" | 7 => "Jul" | 8 => "Aug"
+      | 9 => "Sep" | 10 => "Oct" | 11 => "Nov" | 12 => "Dec"
+      | _ => "Jan"
+    s!"{monStr} {d}, {year} · {pad2 hour}:{pad2 minute}"
+
+/-- Format microdegree latitude/longitude into a crisp human-readable GPS string. -/
+def formatGpsCoords (latMicro lonMicro : Int) : String :=
+  let fmt (v : Int) (pos neg : String) : String :=
+    let dir := if v >= 0 then pos else neg
+    let a := Int.natAbs v
+    let deg := a / 1000000
+    let frac := (a % 1000000 + 500) / 1000 -- 3 decimal places
+    let fracStr :=
+      if frac < 10 then s!"00{frac}"
+      else if frac < 100 then s!"0{frac}"
+      else toString frac
+    s!"{deg}.{fracStr}° {dir}"
+  s!"{fmt latMicro "N" "S"}, {fmt lonMicro "E" "W"}"
+
+/-- Offline nearest major city / region lookup for microdegree GPS coordinates (~120 km radius). -/
+def lookupPlaceName (latMicro lonMicro : Int) : String :=
+  let places : List (String × Int × Int) :=
+    [ ("Kyoto, Japan", 35011600, 135768100)
+    , ("Tokyo, Japan", 35676200, 139650300)
+    , ("Osaka, Japan", 34693700, 135502300)
+    , ("Paris, France", 48856600, 2352200)
+    , ("Lyon, France", 45764000, 4835700)
+    , ("Nice, France", 43710200, 7262000)
+    , ("Marseille, France", 43296500, 5369800)
+    , ("Bordeaux, France", 44837800, -579200)
+    , ("Lisbon, Portugal", 38722300, -9139300)
+    , ("Porto, Portugal", 41157900, -8629100)
+    , ("London, UK", 51507200, -127600)
+    , ("Edinburgh, UK", 55953300, -3188300)
+    , ("Zurich, Switzerland", 47376900, 8541700)
+    , ("Geneva, Switzerland", 46204400, 6143200)
+    , ("Amalfi Coast, Italy", 40634000, 14602700)
+    , ("Rome, Italy", 41902800, 12496400)
+    , ("Milan, Italy", 45464200, 9190000)
+    , ("Venice, Italy", 45440800, 12315500)
+    , ("Florence, Italy", 43769600, 11255800)
+    , ("Barcelona, Spain", 41387400, 2168600)
+    , ("Madrid, Spain", 40416800, -3703800)
+    , ("Amsterdam, Netherlands", 52367600, 4904100)
+    , ("Berlin, Germany", 52520000, 13405000)
+    , ("Munich, Germany", 48135100, 11582000)
+    , ("Prague, Czechia", 50075500, 14437800)
+    , ("Vienna, Austria", 48208200, 16373800)
+    , ("Reykjavik, Iceland", 64146600, -21942600)
+    , ("New York, USA", 40712800, -74006000)
+    , ("San Francisco, USA", 37774900, -122419400)
+    , ("Los Angeles, USA", 34052200, -118243700)
+    , ("Montreal, Canada", 45501700, -73567300)
+    , ("Sydney, Australia", -33868800, 151209300)
+    , ("Seoul, South Korea", 37566500, 126978000)
+    ]
+  let best := places.foldl (init := ("", (200000000000000 : Nat))) fun (bestName, bestD2) (name, plat, plon) =>
+    let dlat := Int.natAbs (latMicro - plat) / 1000
+    let dlon := Int.natAbs (lonMicro - plon) / 1000
+    let d2 := dlat * dlat + dlon * dlon
+    if d2 < bestD2 then (name, d2) else (bestName, bestD2)
+  -- Threshold ~1.2 degrees (~130 km)
+  if best.2 <= 1440000 && !best.1.isEmpty then best.1
+  else formatGpsCoords latMicro lonMicro
 
 structure CatalogStats where
   totalAssets : Nat := 0
@@ -253,10 +362,10 @@ structure LightboxGeom where
   imgY : Int
   deriving DecidableEq, Repr, Inhabited
 
-def computeLightboxGeom (vw vh : Int) (inspectorOpen cropActive : Bool)
+def computeLightboxGeom (vw vh : Int) (_inspectorOpen cropActive : Bool)
     (natW natH zoomPct : Nat) (rawPanX rawPanY : Int) : LightboxGeom :=
-  let inspW : Int := if inspectorOpen then min 320 (vw / 3) else 0
-  let stageW : Int := max 240 (vw - inspW)
+  let inspW : Int := 0
+  let stageW : Int := max 240 vw
   let padV : Int := if cropActive then 66 else 12
   let availW : Int := max 120 (stageW - 24)
   let availH : Int := max 120 (vh - 2 * padV)
@@ -605,10 +714,12 @@ def reduce (s : FolioState) (act : FolioAction) : FolioState :=
       { s with paletteOpen := false, paletteQuery := "" }
     else if s.cropActive then
       { s with cropActive := false }
+    else if s.viewerSha.isSome && s.inspectorOpen then
+      { s with inspectorOpen := false }
     else if s.viewerSha.isSome && s.viewerZoomPct > minZoomPct then
       { s with viewerZoomPct := minZoomPct, viewerPanX := 0, viewerPanY := 0, hudVisible := true }
     else if s.viewerSha.isSome then
-      { s with viewerSha := none, viewerTexId := none, viewerZoomPct := minZoomPct, viewerPanX := 0, viewerPanY := 0, hudVisible := true }
+      { s with viewerSha := none, viewerTexId := none, viewerZoomPct := minZoomPct, viewerPanX := 0, viewerPanY := 0, hudVisible := true, inspectorOpen := false }
     else
       { s with searchQuery := "", activeTag := "", activeRecipe := "" }
 

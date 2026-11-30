@@ -696,8 +696,9 @@ def rasterizeSceneInto (vw vh : Nat) (clearColor : Color) (atlas : Text.GlyphAtl
         let cyF : Float := r.y.toFloat + halfH
         let halfLen : Float := max (Float.abs dirX * halfW + Float.abs dirY * halfH) 1e-4
         let saved := if activeRClips.isEmpty then ByteArray.empty else fb
-        if rad == 0 && (angleDeg % 360 == 0 || angleDeg % 360 == 180) then
-          let spanW := (x1 - x0).toNat.toUSize
+        if angleDeg % 360 == 0 || angleDeg % 360 == 180 then
+          let effR : Nat := min rad (min (r.w.toNat / 2) (r.h.toNat / 2))
+          let rf : Float := effR.toFloat
           for py in [y0.toNat : y1.toNat] do
             let pyF : Float := py.toFloat + 0.5 - cyF
             let tRaw : Float := (pyF * dirY) / (2.0 * halfLen) + 0.5
@@ -710,7 +711,48 @@ def rasterizeSceneInto (vw vh : Nat) (clearColor : Color) (atlas : Text.GlyphAtl
             let ma := ((a0.toNat * inv + a1.toNat * tN + 512) / 1024).toUInt32
             if ma > 0 then
               let rowCol : Color := (mr <<< 24) ||| (mg <<< 16) ||| (mb <<< 8) ||| ma
-              fb := FFI.blendRect fb (py * vw + x0.toNat).toUSize vw.toUSize spanW 1 rowCol
+              let dyInt : Int := (py : Int) - r.y
+              let inCornerY := effR > 0 && (dyInt < (effR : Int) || dyInt ≥ r.h - (effR : Int))
+              if !inCornerY then
+                let spanW := (x1 - x0).toNat.toUSize
+                fb := FFI.blendRect fb (py * vw + x0.toNat).toUSize vw.toUSize spanW 1 rowCol
+              else
+                let cdy : Float :=
+                  if dyInt < (effR : Int) then rf - (dyInt.toNat.toFloat + 0.5)
+                  else (dyInt.toNat.toFloat + 0.5) - (r.h.toNat - effR).toFloat
+                let disc : Float := rf * rf - cdy * cdy
+                let dxEdge : Float := if disc > 0.0 then rf - Float.sqrt disc else rf
+                let innerInset : Int := (Float.ceil dxEdge).toUInt32.toNat + 1
+                let outerInset : Int := if dxEdge > 1.0 then (Float.floor (dxEdge - 1.0)).toUInt32.toNat else 0
+                let solidX0 := max x0 (r.x + innerInset)
+                let solidX1 := min x1 (r.x + r.w - innerInset)
+                if solidX1 > solidX0 then
+                  fb := FFI.blendRect fb (py * vw + solidX0.toNat).toUSize vw.toUSize (solidX1 - solidX0).toNat.toUSize 1 rowCol
+                -- Anti-alias only the tiny left & right corner edge strips (~2 px each).
+                let leftA := max x0 (r.x + outerInset)
+                let leftB := min x1 solidX0
+                for px in [leftA.toNat : leftB.toNat] do
+                  let d16 := sdfRoundedRect16 r radii (px : Int) (py : Int)
+                  if d16 < 8 then
+                    let cov : Nat := if d16 ≤ -8 then 255 else ((8 - d16).toNat * 255) / 16
+                    let effA := ((ma.toNat * cov + 127) / 255).toUInt8
+                    let idx := (py * vw + px) * 4
+                    let (nr, ng, nb, na) :=
+                      blendOver (fb.get! idx) (fb.get! (idx + 1)) (fb.get! (idx + 2)) (fb.get! (idx + 3))
+                        mr.toUInt8 mg.toUInt8 mb.toUInt8 effA
+                    fb := fb.set! idx nr |>.set! (idx + 1) ng |>.set! (idx + 2) nb |>.set! (idx + 3) na
+                let rightA := max x0 (max leftB solidX1)
+                let rightB := min x1 (r.x + r.w - outerInset)
+                for px in [rightA.toNat : rightB.toNat] do
+                  let d16 := sdfRoundedRect16 r radii (px : Int) (py : Int)
+                  if d16 < 8 then
+                    let cov : Nat := if d16 ≤ -8 then 255 else ((8 - d16).toNat * 255) / 16
+                    let effA := ((ma.toNat * cov + 127) / 255).toUInt8
+                    let idx := (py * vw + px) * 4
+                    let (nr, ng, nb, na) :=
+                      blendOver (fb.get! idx) (fb.get! (idx + 1)) (fb.get! (idx + 2)) (fb.get! (idx + 3))
+                        mr.toUInt8 mg.toUInt8 mb.toUInt8 effA
+                    fb := fb.set! idx nr |>.set! (idx + 1) ng |>.set! (idx + 2) nb |>.set! (idx + 3) na
         else
           for py in [y0.toNat : y1.toNat] do
             let pyF : Float := py.toFloat + 0.5 - cyF
@@ -911,7 +953,7 @@ def rasterizeSceneInto (vw vh : Nat) (clearColor : Color) (atlas : Text.GlyphAtl
       match atlas.images[tex]? with
       | some img =>
         if img.width > 0 && img.height > 0 && img.rgba.size ≥ img.width * img.height * 4 then
-          let mut p := ByteArray.emptyWithCapacity 52
+          let mut p := ByteArray.emptyWithCapacity 72
           p := pushU32LE p vw.toUInt32
           p := pushU32LE p vh.toUInt32
           p := pushU32LE p dst.x.toInt32.toUInt32
@@ -925,6 +967,11 @@ def rasterizeSceneInto (vw vh : Nat) (clearColor : Color) (atlas : Text.GlyphAtl
           p := pushU32LE p img.width.toUInt32
           p := pushU32LE p img.height.toUInt32
           p := pushU32LE p rad.toUInt32
+          p := pushU32LE p src.x.toInt32.toUInt32
+          p := pushU32LE p src.y.toInt32.toUInt32
+          p := pushU32LE p src.w.toInt32.toUInt32
+          p := pushU32LE p src.h.toInt32.toUInt32
+          p := pushU32LE p (if img.hasAlpha then 1 else 0)
           fb := FFI.blitImage fb img.rgba p
         else
           fb := drawRoundedBox vw vh fb curClip dst radii 0x212121FF (0, 0, 0, 0) 0

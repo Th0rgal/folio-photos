@@ -180,12 +180,34 @@ async fn dispatch(req: RpcRequest, ctx: &DaemonCtx) -> RpcResponse {
             let stats = cat.stats().unwrap_or_default();
 
             let mut tiles = Vec::with_capacity(assets.len());
-            for a in assets {
+            for mut a in assets {
                 let edit = cat.load_edit_state(&a.sha256).unwrap_or_default();
                 let thumb = ctx
                     .store
                     .ensure_rgba_frame(&a, &edit, thumb_edge, ctx.b2.as_ref())
                     .ok();
+                // Self-heal missing or orientation-inverted stored dimensions when the
+                // unedited decoded thumbnail reveals the true oriented aspect ratio.
+                if let Some(ref t) = thumb
+                    && t.width > 0
+                    && t.height > 0
+                    && edit.rotate_cw % 360 == 0
+                    && edit.crop.is_none()
+                {
+                    let missing = a.width == 0 || a.height == 0;
+                    let inverted = !missing
+                        && a.width != a.height
+                        && t.width != t.height
+                        && (a.width > a.height) != (t.width > t.height);
+                    if missing {
+                        a.width = t.width;
+                        a.height = t.height;
+                        let _ = cat.update_asset_dimensions(&a.sha256, a.width, a.height);
+                    } else if inverted {
+                        std::mem::swap(&mut a.width, &mut a.height);
+                        let _ = cat.update_asset_dimensions(&a.sha256, a.width, a.height);
+                    }
+                }
                 tiles.push(serde_json::json!({
                     "asset": a,
                     "thumb_path": thumb.as_ref().map(|t| t.rgba_path.as_str()).unwrap_or(""),
@@ -223,7 +245,7 @@ async fn dispatch(req: RpcRequest, ctx: &DaemonCtx) -> RpcResponse {
                 })
                 .unwrap_or_default();
 
-            let (asset, edit) = {
+            let (mut asset, edit) = {
                 let Ok(cat) = ctx.catalog.lock() else {
                     return RpcResponse::err("catalog lock poisoned");
                 };
@@ -233,6 +255,30 @@ async fn dispatch(req: RpcRequest, ctx: &DaemonCtx) -> RpcResponse {
                 let e = cat.load_edit_state(sha).unwrap_or_default();
                 (a, e)
             };
+
+            // Opportunistically backfill GPS coordinates from local EXIF for assets ingested
+            // before GPS persistence was added.
+            if asset.gps_lat.is_none()
+                && let Some(local_p) = asset
+                    .local_path
+                    .as_deref()
+                    .or(asset.pinned_local_path.as_deref())
+                && let Ok(mut f) = fs::File::open(local_p)
+            {
+                use std::io::Read;
+                let mut hdr = vec![0u8; 131_072];
+                if let Ok(n) = f.read(&mut hdr) {
+                    hdr.truncate(n);
+                    let ex = folio_core::exif::parse_exif(&hdr);
+                    if let (Some(lat), Some(lon)) = (ex.gps_lat, ex.gps_lon) {
+                        asset.gps_lat = Some(lat);
+                        asset.gps_lon = Some(lon);
+                        if let Ok(cat) = ctx.catalog.lock() {
+                            let _ = cat.update_asset_gps(&asset.sha256, lat, lon);
+                        }
+                    }
+                }
+            }
 
             // Spawn directional prefetch for neighbors (idx-2..idx+2)
             if !prefetch_shas.is_empty() {

@@ -344,6 +344,7 @@ structure ImageBuffer where
   width : Nat := 0
   height : Nat := 0
   rgba : ByteArray := ByteArray.empty
+  hasAlpha : Bool := false
   deriving Inhabited
 
 /-- Multi-page shelf-packed glyph atlas and bounded font/label caches. -/

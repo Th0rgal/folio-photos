@@ -480,6 +480,18 @@ def coalesceScrollEvents (evs : Array Event) : Array Event :=
             else acc.push ev
           | _ => acc.push ev
         | _ => acc.push ev
+    | .pinchUpdate x2 y2 dx2 dy2 s2 =>
+      match acc.back? with
+      | some (.pinchUpdate _ _ dx1 dy1 _) =>
+        acc.pop.push (.pinchUpdate x2 y2 (dx1 + dx2) (dy1 + dy2) s2)
+      | some (.time t) =>
+        match acc[acc.size - 2]? with
+        | some (.pinchUpdate _ _ dx1 dy1 _) =>
+          let base := acc.pop.pop
+          let base := match base.back? with | some (.time _) => base.pop | _ => base
+          base.push (.time t) |>.push (.pinchUpdate x2 y2 (dx1 + dx2) (dy1 + dy2) s2)
+        | _ => acc.push ev
+      | _ => acc.push ev
     | _ => acc.push ev
 
 /-- Whether an event originates from Wayland `zwp_text_input_v3` IME delivery. -/

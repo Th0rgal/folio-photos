@@ -184,6 +184,26 @@ theorem escape_closes_palette_first (s : FolioState)
     (reduce s .escape).viewerSha = s.viewerSha := by
   simp [reduce, ht, hp]
 
+theorem effectiveDims_positive (t : PhotoTile) :
+    (t.effectiveDims).1 > 0 ∧ (t.effectiveDims).2 > 0 := by
+  unfold PhotoTile.effectiveDims
+  by_cases h1 : (decide (t.thumbW > 0) && decide (t.thumbH > 0)) = true
+  · simp only [h1, ↓reduceIte]
+    split <;> simp <;> omega
+  · simp only [h1, Bool.false_eq_true, ↓reduceIte]
+    cases t.crop with
+    | none =>
+      split <;> simp <;> omega
+    | some c =>
+      simp <;> omega
+
+theorem escape_closes_info_before_viewer (s : FolioState)
+    (ht : s.tagPromptOpen = false) (hp : s.paletteOpen = false)
+    (hc : s.cropActive = false) (hv : s.viewerSha.isSome = true) (hi : s.inspectorOpen = true) :
+    (reduce s .escape).inspectorOpen = false ∧
+    (reduce s .escape).viewerSha = s.viewerSha := by
+  simp [reduce, ht, hp, hc, hv, hi]
+
 theorem lru_touchOrInsert_bounded (lru : ImageLruSpec) (key : String)
     (hcap : lru.entries.length ≤ max 1 lru.maxSlots) :
     (lru.touchOrInsert key).1.entries.length ≤ max 1 lru.maxSlots := by

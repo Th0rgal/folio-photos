@@ -6,24 +6,35 @@ import FolioDesktop.Theme
 import FolioDesktop.State
 import FolioDesktop.GridLayout
 /-!
-# FolioDesktop.Ui — Orb Obsidian Dark & Warm Paper Light 3-pane scene builder (`LeanUI`)
+# FolioDesktop.Ui — Orb-grade Translucent Sidebar, Justified Grid & Darkroom Lightbox (`LeanUI`)
 
 Layout:
-- Collapsible frosted left sidebar (`224px`, hidden in Focus Mode `Ctrl+Shift+B`) with:
-  Library (`All Photos`, `Favorites` + pinned offline count, `Recent Edits`),
-  Sources (`Fuji`, `Phone`, `iCloud`, `Google`, `Canon`),
-  Fuji Recipes, Tags, and bottom B2 Sync pill (`#199E70` dot).
-- Main canvas with top toolbar (Source pills, `Cmd+K` palette, Focus Mode, Theme, Sync) and
-  justified masonry photo grid with `Michelangelus` editorial month headers (`November 2026`),
-  subtle amber favorite star badges, and green B2/offline pin dots.
-- `#0B0B0C` pure darkroom Fullscreen Lightbox with `[`/`]` rotate, `Shift+C` rule-of-thirds crop
-  overlay & presets (`Free`, `3:2`, `4:5`, `1:1`, `Reset`, `Save`), `f` favorite star,
-  `i` EXIF + Fuji Recipe + B2 provenance inspector drawer (`Lilex`), `Ctrl+C` Copy, zoom readout.
-- Command Palette (`Cmd/Ctrl+K`) and Quick Tag prompt overlays.
+- Translucent blurred left sidebar (`224px`, exact Orb Linux opacity `78%` dark / `72%` light over
+  Hyprland Kawase blur via `clearColor = 0x00000000` on live Wayland windows), clean sentence-case
+  sections, supersampled vector icons, and minimal hairline-separated B2 footer.
+- Seamless borderless main header bar with quiet pill source filters & ghost icon actions, above
+  the justified month-grouped masonry grid (`Michelangelus` editorial headers, aspect-preserving
+  thumbnail framing, exact `gridHitShas` click mapping).
+- `#0B0B0C` pure darkroom Fullscreen Lightbox (completely isolated from grid hitRegions/rendering):
+  - Compact top-left circular `(i)` button expanding into a sleek floating glass popover card with
+    Date & Time, Location + mini dark map preview, and cleanly formatted Camera/Exposure/Fuji Recipe.
+  - Pixel-centered top-right circular `×` close button using supersampled symmetric vector strokes.
+  - Symmetric floating bottom dock with a dead-center Favorite Heart (subtle outline when unselected,
+    supersampled 3D ruby-red glass heart texture when selected).
 -/
 namespace FolioDesktop.Ui
 
 open LeanUI
+
+-- =============================================================================
+-- Reserved static texture slots in `GlyphAtlasCache.images`
+-- =============================================================================
+
+/-- Reserved texture slot for the procedural 3D ruby-red glass heart (`hasAlpha = true`). -/
+def slotGlassHeart : Nat := 0
+
+/-- Reserved texture slot for the procedural subtle translucent outline heart (`hasAlpha = true`). -/
+def slotOutlineHeart : Nat := 1
 
 -- =============================================================================
 -- Stable EntityIds for interactive controls
@@ -35,7 +46,7 @@ def idNavFavorites : EntityId := 11
 def idNavRecentEdits : EntityId := 12
 def idNavSync : EntityId := 13
 
--- Source filters (both sidebar & top toolbar map to these or distinct ids)
+-- Source filters (both sidebar & top toolbar)
 def idSrcAll : EntityId := 20
 def idSrcFuji : EntityId := 21
 def idSrcPhone : EntityId := 22
@@ -73,6 +84,7 @@ def idViewerClose : EntityId := 69
 def idViewerZoomOut : EntityId := 70
 def idViewerZoomReset : EntityId := 71
 def idViewerZoomIn : EntityId := 72
+def idViewerInfoCard : EntityId := 73
 
 -- Crop overlay preset bar
 def idCropFree : EntityId := 80
@@ -88,12 +100,12 @@ def idPaletteBackdrop : EntityId := 91
 def idTagBackdrop : EntityId := 92
 
 -- Indexed dynamic ranges
-def idRecipeBase : EntityId := 200      -- up to 249
-def idTagBase : EntityId := 300         -- up to 349
+def idRecipeBase : EntityId := 200        -- up to 249
+def idTagBase : EntityId := 300           -- up to 349
 def idPaletteActionBase : EntityId := 400 -- up to 449
-def idQuickTagBase : EntityId := 500    -- up to 549
-def idFilmstripBase : EntityId := 600   -- up to 649 (filmstrip neighbors around current photo)
-def idTileBase : EntityId := 10000      -- 10000 + tile index in visibleTiles
+def idQuickTagBase : EntityId := 500      -- up to 549
+def idFilmstripBase : EntityId := 600     -- up to 649
+def idTileBase : EntityId := 10000        -- 10000 + gridHitShas index
 
 def formatBytes (n : Nat) : String :=
   if n >= 1073741824 then
@@ -131,12 +143,118 @@ def paletteActions : List (String × String) :=
   , ("Sync Now with Hub & B2", "R")
   ]
 
+-- =============================================================================
+-- Supersampled Symmetric Vector Icons (`[0..160]` viewbox, matching Orb Chrome)
+-- =============================================================================
+
+/-- Crisp symmetric vector stroke paths in tenths of a 16px viewbox (`0..160`, center `80,80`). -/
+def folioIconPaths (name : String) : List (List (Int × Int)) :=
+  match name with
+  | "close" =>
+    [[(46, 46), (114, 114)], [(114, 46), (46, 114)]]
+  | "info" =>
+    -- Clean centered 'i' (dot + stem)
+    [[(80, 44), (80, 48)], [(80, 70), (80, 118)], [(68, 70), (80, 70)], [(68, 118), (92, 118)]]
+  | "chevron-left" =>
+    [[(98, 36), (54, 80), (98, 124)]]
+  | "chevron-right" =>
+    [[(62, 36), (106, 80), (62, 124)]]
+  | "sidebar" =>
+    [[(36, 30), (124, 30), (138, 44), (138, 116), (124, 130), (36, 130), (22, 116), (22, 44), (36, 30)],
+     [(62, 30), (62, 130)]]
+  | "search" =>
+    [[(114, 72), (108, 93), (93, 108), (72, 114), (51, 108), (36, 93), (30, 72), (36, 51), (51, 36), (72, 30), (93, 36), (108, 51), (114, 72)],
+     [(104, 104), (136, 136)]]
+  | "refresh" =>
+    [[(130, 80), (124, 106), (106, 124), (80, 130), (54, 124), (36, 106), (30, 80), (36, 54), (54, 36), (80, 30), (106, 36), (122, 52)],
+     [(126, 28), (126, 56), (98, 56)]]
+  | "sun" =>
+    [[(106, 80), (98, 98), (80, 106), (62, 98), (54, 80), (62, 62), (80, 54), (98, 62), (106, 80)],
+     [(80, 22), (80, 36)], [(80, 124), (80, 138)],
+     [(22, 80), (36, 80)], [(124, 80), (138, 80)],
+     [(39, 39), (49, 49)], [(111, 111), (121, 121)],
+     [(121, 39), (111, 49)], [(49, 111), (39, 121)]]
+  | "moon" =>
+    [[(124, 98), (110, 120), (86, 132), (58, 130), (36, 114), (26, 90), (28, 62), (44, 40), (68, 28),
+      (60, 50), (64, 74), (80, 92), (102, 100), (124, 98)]]
+  | "rotate-ccw" =>
+    [[(34, 80), (40, 106), (58, 124), (84, 128), (108, 120), (124, 102), (128, 78), (120, 54), (102, 38), (78, 34), (52, 42), (38, 58)],
+     [(34, 30), (34, 60), (64, 60)]]
+  | "rotate-cw" =>
+    [[(126, 80), (120, 106), (102, 124), (76, 128), (52, 120), (36, 102), (32, 78), (40, 54), (58, 38), (82, 34), (108, 42), (122, 58)],
+     [(126, 30), (126, 60), (96, 60)]]
+  | "crop" =>
+    [[(46, 22), (46, 114), (138, 114)],
+     [(22, 46), (114, 46), (114, 138)]]
+  | "copy" =>
+    [[(56, 56), (134, 56), (134, 134), (56, 134), (56, 56)],
+     [(40, 106), (26, 106), (26, 26), (106, 26), (106, 40)]]
+  | "tag" =>
+    [[(28, 28), (78, 28), (134, 84), (84, 134), (28, 78), (28, 28)],
+     [(54, 54), (58, 58)]]
+  | "heart" =>
+    [[(80, 130), (62, 116), (42, 98), (28, 80), (24, 62), (30, 44), (44, 34), (62, 34), (74, 44), (80, 54),
+      (86, 44), (98, 34), (116, 34), (130, 44), (136, 62), (132, 80), (118, 98), (98, 116), (80, 130)]]
+  | "images" =>
+    [[(26, 34), (134, 34), (134, 126), (26, 126), (26, 34)],
+     [(28, 110), (62, 76), (88, 102), (108, 84), (132, 110)],
+     [(54, 58), (58, 58)]]
+  | "sliders" =>
+    [[(26, 46), (134, 46)], [(56, 34), (56, 58)],
+     [(26, 80), (134, 80)], [(104, 68), (104, 92)],
+     [(26, 114), (134, 114)], [(68, 102), (68, 126)]]
+  | "camera" =>
+    [[(24, 52), (48, 52), (60, 36), (100, 36), (112, 52), (136, 52), (136, 124), (24, 124), (24, 52)],
+     [(102, 86), (96, 102), (80, 108), (64, 102), (58, 86), (64, 70), (80, 64), (96, 70), (102, 86)]]
+  | "phone" =>
+    [[(46, 22), (114, 22), (114, 138), (46, 138), (46, 22)],
+     [(70, 122), (90, 122)]]
+  | "cloud" =>
+    [[(42, 122), (25, 118), (18, 104), (20, 88), (30, 76), (46, 72), (54, 52), (72, 44), (92, 46),
+      (108, 58), (114, 74), (130, 76), (140, 88), (140, 106), (130, 120), (116, 122), (42, 122)]]
+  | "globe" =>
+    [[(134, 80), (126, 108), (108, 126), (80, 134), (52, 126), (34, 108), (26, 80), (34, 52), (52, 34), (80, 26), (108, 34), (126, 52), (134, 80)],
+     [(28, 80), (132, 80)],
+     [(80, 26), (98, 54), (98, 106), (80, 134)],
+     [(80, 26), (62, 54), (62, 106), (80, 134)]]
+  | "calendar" =>
+    [[(26, 40), (134, 40), (134, 132), (26, 132), (26, 40)],
+     [(26, 68), (134, 68)],
+     [(54, 24), (54, 48)], [(106, 24), (106, 48)]]
+  | "map-pin" =>
+    [[(80, 136), (56, 104), (42, 80), (42, 58), (56, 36), (80, 28), (104, 36), (118, 58), (118, 80), (104, 104), (80, 136)],
+     [(94, 66), (88, 76), (80, 80), (72, 76), (66, 66), (72, 56), (80, 52), (88, 56), (94, 66)]]
+  | "zoom" =>
+    [[(98, 28), (132, 28), (132, 62)], [(132, 28), (94, 66)],
+     [(62, 132), (28, 132), (28, 98)], [(28, 132), (66, 94)]]
+  | _ =>
+    [[(32, 32), (128, 32), (128, 128), (32, 128), (32, 32)]]
+
+private def sourceIconName : SourceFilter → String
+  | .all    => "images"
+  | .fuji   => "camera"
+  | .phone  => "phone"
+  | .icloud => "cloud"
+  | .google => "globe"
+  | .canon  => "camera"
+
+-- =============================================================================
+-- Scene Builder Helpers
+-- =============================================================================
+
 private structure Builder where
   sc : Nat
   ac : Text.GlyphAtlasCache
   prims : Scene := #[]
   hits : Array (EntityId × Rect) := #[]
   focus : Array EntityId := #[]
+
+/-- Output of `buildFrame`: frame view, scroll regions, and exact SHA lookup arrays for grid & filmstrip hits. -/
+structure BuildFrameResult where
+  view : Runtime.FrameView
+  scrollRegions : List Runtime.ScrollRegion
+  gridHitShas : Array String
+  filmstripHitShas : Array String
 
 private def px (sc : Nat) (n : Int) : Int := (n * (sc : Int)) / (scaleDen : Int)
 private def pxN (sc : Nat) (n : Nat) : Nat := (n * sc) / scaleDen
@@ -153,14 +271,16 @@ private def pushQuad (b : Builder) (x y w h : Int) (fill : Color) (rad : Nat := 
   let bwPx := if bw > 0 then max 1 (pxN b.sc bw) else 0
   { b with prims := b.prims.push (.quad (devRect b.sc x y w h) fill (pxN b.sc rad) bwPx border) }
 
-/-- Multi-layered macOS vibrancy glass capsule (soft shadow + translucent obsidian fill + top sheen + hairline). -/
-private def pushGlassPill (b : Builder) (x y w h : Int) (fill border : Color) (rad : Nat) : Builder :=
+/-- Fast darkroom frosted glass capsule (zero heavy CPU multi-pass Gaussian blur per zoom frame):
+outer subtle shadow ring + translucent obsidian fill + crisp top glass sheen + 1px hairline border. -/
+private def pushDarkroomGlass (b : Builder) (x y w h : Int) (fill border : Color) (rad : Nat) : Builder :=
   let r := devRect b.sc x y w h
   let radPx := pxN b.sc rad
   let bwPx := max 1 (pxN b.sc 1)
-  let b1 := { b with prims := b.prims.push (.shadow r 0x0000005C radPx (max 1 (pxN b.sc 12))) }
-  let b2 := { b1 with prims := b1.prims.push (.quad r fill radPx bwPx border) }
-  { b2 with prims := b2.prims.push (.linear r 0xFFFFFF14 0xFFFFFF00 180 radPx) }
+  let haloR : Rect := { x := r.x - 1, y := r.y + 1, w := r.w + 2, h := r.h + 2 }
+  let b0 := { b with prims := b.prims.push (.quad haloR 0x00000048 (radPx + 1) 0 0) }
+  let b1 := { b0 with prims := b0.prims.push (.quad r fill radPx bwPx border) }
+  { b1 with prims := b1.prims.push (.linear r 0xFFFFFF12 0xFFFFFF00 180 radPx) }
 
 private def pushRRect (b : Builder) (x y w h : Int) (fill : Color)
     (bt br bb bl : Nat) (border : Color) : Builder :=
@@ -176,118 +296,202 @@ private def drawText (b : Builder) (font : Text.FontHandle) (pt : Nat)
   let (ac', _, glyphs) ← Text.layoutTextRun b.ac font (pt * subPerPx) b.sc (sub x) (sub y) col txt features
   return { b with ac := ac', prims := b.prims ++ glyphs }
 
+private def drawTextAdv (b : Builder) (font : Text.FontHandle) (pt : Nat)
+    (x y : Int) (col : Color) (txt : String) (features : String := "") : IO (Builder × Int) := do
+  if txt.isEmpty || font.facePtr == 0 then return (b, 0)
+  let (ac', advSub, glyphs) ← Text.layoutTextRun b.ac font (pt * subPerPx) b.sc (sub x) (sub y) col txt features
+  return ({ b with ac := ac', prims := b.prims ++ glyphs }, advSub / (subPerPx : Int))
+
+/-- Draw a supersampled vector icon centered mathematically in device pixels inside logical rect `(x, y, w, h)`. -/
+private def drawVectorIconInBox (b : Builder) (name : String) (x y w h : Int)
+    (sizeLogical : Nat) (col : Color) (strokeTenths : Nat := 14) : Builder :=
+  let box := devRect b.sc x y w h
+  let iconPx := max 8 (pxN b.sc sizeLogical)
+  let (ac', entry) := b.ac.getOrRasterizeIcon (folioIconPaths name) iconPx strokeTenths iconPx
+  let ix := box.x + (box.w - (iconPx : Int)) / 2
+  let iy := box.y + (box.h - (iconPx : Int)) / 2
+  let dst : Rect := { x := ix, y := iy, w := iconPx, h := iconPx }
+  { b with ac := ac', prims := b.prims.push (.mask entry.page entry.uv dst col) }
+
+/-- Compute an aspect-preserving centered source sub-rect inside `im` for destination size `(dstW, dstH)`.
+Prevents any thumbnail or filmstrip image from ever appearing stretched or squished. -/
+private def aspectCropSrc (ac : Text.GlyphAtlasCache) (texIdx : Nat) (dstW dstH : Int) : Rect :=
+  if dstW <= 0 || dstH <= 0 then ⟨0, 0, 0, 0⟩
+  else
+    match ac.images[texIdx]? with
+    | none => ⟨0, 0, 0, 0⟩
+    | some im =>
+      let iw : Int := im.width
+      let ih : Int := im.height
+      if iw <= 1 || ih <= 1 then ⟨0, 0, 0, 0⟩
+      else
+        let lhs := iw * dstH
+        let rhs := ih * dstW
+        -- Tolerance ~3% avoids unnecessary cropping on exact-ratio thumbnails
+        if lhs * 100 > rhs * 103 then
+          let cropW := max 1 ((ih * dstW) / dstH)
+          let sx := max 0 ((iw - cropW) / 2)
+          ⟨sx, 0, min iw cropW, ih⟩
+        else if rhs * 100 > lhs * 103 then
+          let cropH := max 1 ((iw * dstH) / dstW)
+          let sy := max 0 ((ih - cropH) / 2)
+          ⟨0, sy, iw, min ih cropH⟩
+        else
+          ⟨0, 0, 0, 0⟩
+
 structure ExtraFonts where
   serif : Text.FontHandle
   faSolid : Text.FontHandle
   faRegular : Text.FontHandle
   faBrands : Text.FontHandle
 
-private def sourceIcon (fonts : ExtraFonts) : SourceFilter → (Text.FontHandle × String × Int)
-  | .all    => (fonts.faSolid, "\uF302", 0)   -- images
-  | .fuji   => (fonts.faSolid, "\uF030", 0)   -- camera
-  | .phone  => (fonts.faSolid, "\uF3CD", 2)   -- mobile-screen (narrower glyph)
-  | .icloud => (fonts.faBrands, "\uF179", 2)  -- Apple logo (narrower glyph)
-  | .google => (fonts.faBrands, "\uF3AA", 0)  -- Google Drive logo
-  | .canon  => (fonts.faSolid, "\uF083", 0)   -- camera-retro
-
 private def drawButton (b : Builder) (font : Text.FontHandle) (id : EntityId)
     (x y w h : Int) (label : String) (hovered : Bool)
     (fill fillHov border fg : Color) (pt : Nat := 12) (rad : Nat := 7) : IO Builder := do
   let f := if hovered then fillHov else fill
-  let b1 := pushQuad b x y w h f rad (if border == 0 then 0 else 1) border
+  let b1 := if f != 0 || border != 0 then pushQuad b x y w h f rad (if border == 0 then 0 else 1) border else b
   let b2 := pushHit b1 id x y w h
-  let estW : Int := (label.length : Int) * (pt : Int) * 54 / 100
-  let tx := max (x + 8) (x + (w - estW) / 2)
+  let estW : Int := (label.length : Int) * (pt : Int) * 55 / 100
+  let tx := max (x + 6) (x + (w - estW) / 2)
   let ty := y + (h / 2) + 4
   drawText b2 font pt tx ty fg label
 
-private def drawIconButton (b : Builder) (iconFont : Text.FontHandle) (id : EntityId)
-    (x y w h : Int) (glyph : String) (hovered : Bool)
-    (fill fillHov border fg : Color) (pt : Nat := 13) (rad : Nat := 15) (xNudge : Int := 0) : IO Builder := do
+private def drawVectorIconButton (b : Builder) (id : EntityId)
+    (x y w h : Int) (iconName : String) (hovered : Bool)
+    (fill fillHov border fg : Color) (iconSize : Nat := 15) (rad : Nat := 18)
+    (strokeTenths : Nat := 14) (glass : Bool := false) : Builder :=
   let f := if hovered then fillHov else fill
-  let b1 := pushQuad b x y w h f rad (if border == 0 then 0 else 1) border
+  let b1 :=
+    if glass then pushDarkroomGlass b x y w h f border rad
+    else if f != 0 || border != 0 then pushQuad b x y w h f rad (if border == 0 then 0 else 1) border
+    else b
   let b2 := pushHit b1 id x y w h
-  let tx := x + (w - (pt : Int)) / 2 + xNudge
-  let ty := y + (h / 2) + ((pt : Int) * 36 / 100)
-  drawText b2 iconFont pt tx ty fg glyph
-
-private def drawIconTextButton (b : Builder) (iconFont labelFont : Text.FontHandle) (id : EntityId)
-    (x y w h : Int) (glyph label : String) (hovered : Bool)
-    (fill fillHov border iconFg labelFg : Color) (iconPt : Nat := 11) (labelPt : Nat := 11)
-    (rad : Nat := 15) : IO Builder := do
-  let f := if hovered then fillHov else fill
-  let b1 := pushQuad b x y w h f rad (if border == 0 then 0 else 1) border
-  let b2 := pushHit b1 id x y w h
-  let estLabelW : Int := (label.length : Int) * (labelPt : Int) * 54 / 100
-  let totalW : Int := (iconPt : Int) + 6 + estLabelW
-  let startX := max (x + 9) (x + (w - totalW) / 2)
-  let iconTy := y + (h / 2) + ((iconPt : Int) * 36 / 100)
-  let labelTy := y + (h / 2) + 4
-  let b3 ← drawText b2 iconFont iconPt startX iconTy iconFg glyph
-  drawText b3 labelFont labelPt (startX + (iconPt : Int) + 6) labelTy labelFg label
+  drawVectorIconInBox b2 iconName x y w h iconSize fg strokeTenths
 
 private def drawPill (b : Builder) (font : Text.FontHandle) (id : EntityId)
     (x y w h : Int) (label : String) (active hovered : Bool)
-    (bgNorm bgAct bgHov border fgNorm fgAct : Color) (pt : Nat := 11) : IO Builder := do
+    (bgNorm bgAct bgHov border fgNorm fgAct : Color) (pt : Nat := 11) (rad : Nat := 6) : IO Builder := do
   let fill := if active then bgAct else if hovered then bgHov else bgNorm
   let fg := if active then fgAct else fgNorm
-  let bw := if active || border != 0 then 1 else 0
-  let b1 := pushQuad b x y w h fill 6 bw border
+  let bw := if border != 0 then 1 else 0
+  let b1 := if fill != 0 || bw > 0 then pushQuad b x y w h fill rad bw border else b
   let b2 := pushHit b1 id x y w h
-  let estW : Int := (label.length : Int) * (pt : Int) * 54 / 100
-  let tx := max (x + 8) (x + (w - estW) / 2)
+  let estW : Int := (label.length : Int) * (pt : Int) * 55 / 100
+  let tx := max (x + 6) (x + (w - estW) / 2)
   let ty := y + (h / 2) + 4
   drawText b2 font pt tx ty fg label
 
-private def drawPillWithIcon (b : Builder) (iconFont labelFont : Text.FontHandle) (id : EntityId)
-    (x y w h : Int) (glyph label : String) (active hovered : Bool)
-    (bgNorm bgAct bgHov border fgNorm fgAct iconAct : Color) (pt : Nat := 11) : IO Builder := do
-  let fill := if active then bgAct else if hovered then bgHov else bgNorm
-  let fg := if active then fgAct else fgNorm
-  let ic := if active then iconAct else fgNorm
-  let bw := if active || border != 0 then 1 else 0
-  let b1 := pushQuad b x y w h fill 6 bw border
-  let b2 := pushHit b1 id x y w h
-  let iconPt : Nat := 11
-  let estLabelW : Int := (label.length : Int) * (pt : Int) * 54 / 100
-  let totalW : Int := (iconPt : Int) + 6 + estLabelW
-  let startX := max (x + 8) (x + (w - totalW) / 2)
-  let b3 ← drawText b2 iconFont iconPt startX (y + (h / 2) + 4) ic glyph
-  drawText b3 labelFont pt (startX + (iconPt : Int) + 6) (y + (h / 2) + 4) fg label
-
 private def drawSideRow (b : Builder) (labelFont badgeFont : Text.FontHandle)
     (id : EntityId) (x y w h : Int) (label badge : String)
-    (active hovered : Bool) (dotCol : Option Color)
-    (actBg hovBg fgNorm fgAct fgSubtle : Color)
-    (icon : Option (Text.FontHandle × String × Color × Int) := none) : IO Builder := do
+    (active hovered : Bool) (iconName : Option String) (iconCol : Color)
+    (dotCol : Option Color) (actBg hovBg pillBg fgNorm fgAct fgSubtle : Color) : IO Builder := do
   let mut b0 := b
   let fill := if active then actBg else if hovered then hovBg else 0
   if fill != 0 then
     b0 := pushQuad b0 x y w h fill 6
   b0 := pushHit b0 id x y w h
   let mut textX := x + 10
-  match icon with
-  | some (icFont, glyph, icCol, xOff) =>
-    b0 ← drawText b0 icFont 12 (x + 10 + xOff) (y + (h / 2) + 4) icCol glyph
-    textX := x + 30
+  match iconName with
+  | some nm =>
+    b0 := drawVectorIconInBox b0 nm (x + 8) y 18 h 14 iconCol 15
+    textX := x + 31
   | none =>
     if let some dc := dotCol then
-      b0 := pushQuad b0 (x + 10) (y + (h - 7) / 2) 7 7 dc 4
-      textX := x + 23
+      b0 := pushQuad b0 (x + 11) (y + (h - 7) / 2) 7 7 dc 4
+      textX := x + 25
   b0 ← drawText b0 labelFont 12 textX (y + (h / 2) + 4) (if active then fgAct else fgNorm) (truncateStr label 20)
   if !badge.isEmpty then
-    let estB : Int := (badge.length : Int) * 6 + 6
-    b0 ← drawText b0 badgeFont 10 (x + w - estB - 6) (y + (h / 2) + 4) fgSubtle badge "tnum"
+    let bw : Int := max 20 ((badge.length : Int) * 6 + 10)
+    let bx := x + w - bw - 6
+    let by_ := y + (h - 17) / 2
+    if active || pillBg != 0 then
+      b0 := pushQuad b0 bx by_ bw 17 (if active then pillBg else 0) 5
+    b0 ← drawText b0 badgeFont 10 (bx + 5) (y + (h / 2) + 3) fgSubtle badge "tnum"
   return b0
 
 private def formatTone (opt : Option Int) : String :=
   match opt with
-  | none => "—"
+  | none => "0"
   | some v => if v > 0 then s!"+{v}" else toString v
 
-/-- Build the complete scene, hit-test list, focus order, and scroll regions for Folio Photos. -/
-def buildFrame (rt : Runtime.RuntimeState FolioState) (fonts : ExtraFonts) :
-    IO (Runtime.FrameView × List Runtime.ScrollRegion) := do
+/-- Render a crisp minimalist dark map preview widget inside the floating `(i)` info card,
+deterministically anchored to `(latMicro, lonMicro)` with stylized coastline/roads, coordinate grid,
+compass marker, and glowing ruby location pin. -/
+private def drawMiniMapPreview (b : Builder) (monoFont : Text.FontHandle)
+    (x y w h : Int) (latMicro lonMicro : Int) (accentRose : Color) : IO Builder := do
+  let mut b0 := b
+  let r := devRect b0.sc x y w h
+  let radPx := pxN b0.sc 9
+  -- Map background (deep dark cartographic slate)
+  b0 := { b0 with prims := b0.prims.push (.clipPush r) }
+  b0 := pushQuad b0 x y w h 0x111720FF 9 1 0xFFFFFF1C
+
+  -- Deterministic local terrain / land blocks & coastal contours seeded by coordinates
+  let seedLat : Int := (Int.natAbs latMicro / 4000) % 97
+  let seedLon : Int := (Int.natAbs lonMicro / 4000) % 89
+  let shiftX : Int := ((seedLon * 13) % 64) - 32
+  let shiftY : Int := ((seedLat * 11) % 36) - 18
+
+  -- Subtle land mass shapes
+  b0 := pushQuad b0 (x - 18 + shiftX) (y - 10 + shiftY) (w * 58 / 100) (h * 74 / 100) 0x1A232EFF 22
+  b0 := pushQuad b0 (x + w * 42 / 100 + shiftX / 2) (y + h * 26 / 100 - shiftY / 2) (w * 64 / 100) (h * 78 / 100) 0x18212BFF 18
+  -- Subtle green park patch
+  b0 := pushQuad b0 (x + w * 18 / 100 + shiftX / 3) (y + h * 54 / 100) 56 26 0x162925FF 8
+
+  -- Latitude / longitude graticule hairlines
+  let stepX : Int := 34
+  let stepY : Int := 26
+  let offX : Int := (seedLon * 5) % stepX
+  let offY : Int := (seedLat * 7) % stepY
+  for i in [0:9] do
+    let gx := x + offX + (i : Int) * stepX
+    if gx > x && gx < x + w then
+      b0 := pushQuad b0 gx y 1 h 0xFFFFFF0B 0
+  for j in [0:5] do
+    let gy := y + offY + (j : Int) * stepY
+    if gy > y && gy < y + h then
+      b0 := pushQuad b0 x gy w 1 0xFFFFFF0B 0
+
+  -- Stylized primary & secondary roads crossing near the pin
+  let cx := x + w / 2
+  let cy := y + h / 2 - 2
+  b0 := pushQuad b0 x (cy + 14) w 2 0x86AEE424 0
+  b0 := pushQuad b0 (cx - 28 + shiftX / 4) y 2 h 0x86AEE420 0
+  b0 := pushQuad b0 x (cy - 22) w 1 0xFFFFFF16 0
+  b0 := pushQuad b0 (cx + 38 - shiftX / 5) y 1 h 0xFFFFFF16 0
+
+  -- Radial glowing pin aura + crisp ruby pin marker centered at (cx, cy)
+  b0 := pushQuad b0 (cx - 18) (cy - 18) 36 36 0xE5395522 18
+  b0 := pushQuad b0 (cx - 10) (cy - 10) 20 20 0xE5395544 10
+  b0 := pushQuad b0 (cx - 5) (cy - 5) 10 10 accentRose 5 1 0xFFFFFFFF
+  b0 := pushQuad b0 (cx - 2) (cy - 2) 4 4 0xFFFFFFFF 2
+
+  -- Mini 'N' compass badge at top-right
+  b0 := pushQuad b0 (x + w - 24) (y + 7) 17 17 0x0B0B0CB8 8 1 0xFFFFFF1E
+  b0 ← drawText b0 monoFont 9 (x + w - 19) (y + 19) 0xD8D8D7CC "N"
+
+  -- Compact coordinate pill at bottom-left
+  let coordTxt := formatGpsCoords latMicro lonMicro
+  let pillW := min (w - 14) (max 112 ((coordTxt.length : Int) * 6 + 14))
+  b0 := pushQuad b0 (x + 7) (y + h - 22) pillW 16 0x0B0B0CC8 5 1 0xFFFFFF18
+  b0 ← drawText b0 monoFont 9 (x + 13) (y + h - 11) 0xE6E6E5DD coordTxt "tnum"
+
+  b0 := { b0 with prims := b0.prims.push .clipPop }
+  -- Clean rounded outer hairline over clipped map
+  b0 := { b0 with prims := b0.prims.push (.quad r 0 radPx (max 1 (pxN b0.sc 1)) 0xFFFFFF20) }
+  return b0
+
+/-- Resolve a tile's texture slot safely by its exact `thumbPath` string key (never via stale raw slots). -/
+private def resolveTileTex (resolveTex : String → Option Nat) (t : PhotoTile) : Option Nat :=
+  if !t.thumbPath.isEmpty then
+    (resolveTex t.thumbPath).orElse (fun _ => t.texId)
+  else
+    t.texId
+
+/-- Build the complete scene, hit-test list, focus order, scroll regions, and exact tile SHA maps. -/
+def buildFrame (rt : Runtime.RuntimeState FolioState) (fonts : ExtraFonts)
+    (resolveTex : String → Option Nat := fun _ => none)
+    (viewerTexKey : Option String := none) : IO BuildFrameResult := do
   let st := rt.app
   let pal := palette st.theme
   let sc := rt.wayland.scale120
@@ -296,33 +500,462 @@ def buildFrame (rt : Runtime.RuntimeState FolioState) (fonts : ExtraFonts) :
   let vh : Int := max 240 ((bh : Int) * (scaleDen : Int) / max 1 (sc : Int))
   let hov := rt.hoveredEntity
   let headFont := if fonts.serif.facePtr != 0 then fonts.serif else rt.semiboldFont
+  let isLiveWindow := !rt.wayland.headless
 
   let mut b : Builder := { sc := sc, ac := rt.atlas }
+  let mut scrollRegions : List Runtime.ScrollRegion := []
+  let mut gridHitShas : Array String := #[]
+  let mut filmstripHitShas : Array String := #[]
 
+  -- ===========================================================================
+  -- A. FULLSCREEN DARKROOM LIGHTBOX (isolated: skips grid/sidebar build & hits!)
+  -- ===========================================================================
+  if let some sha := st.viewerSha then
+    let curTile := findTileBySha st.tiles sha
+    let visForViewer := visibleTiles st
+    let visArrV := visForViewer.toArray
+    let curIdxOpt : Option Nat :=
+      let rec findI (xs : List PhotoTile) (i : Nat) : Option Nat :=
+        match xs with
+        | [] => none
+        | x :: rest => if x.sha256 == sha then some i else findI rest (i + 1)
+      findI visForViewer 0
+
+    let drBg := pal.darkroom -- 0x0B0B0CFF
+    let drBtnBg : Color := 0x1D1D20FF
+    let drBtnHov : Color := 0x2C2C32FF
+    let drBorder : Color := 0x2F2F34FF
+    let drFg : Color := 0xF4F4F5FF
+    let drMuted : Color := 0xA1A1AAFF
+    let glassBg : Color := 0x151518D4
+    let glassHov : Color := 0x2B2B31E8
+    let glassBorder : Color := 0xFFFFFF24
+    let glassActBg : Color := 0x24364DE6
+
+    -- Resolve viewer texture safely by key first, then explicit slot, then tile thumbnail key
+    let texToUse : Option Nat :=
+      (viewerTexKey.bind resolveTex)
+      |>.orElse (fun _ => st.viewerTexId)
+      |>.orElse (fun _ => curTile.bind (resolveTileTex resolveTex))
+
+    let (natW, natH) : Nat × Nat :=
+      match texToUse.bind (fun idx => b.ac.images[idx]?) with
+      | some im => (max 1 im.width, max 1 im.height)
+      | none => match curTile with
+        | some t => t.effectiveDims
+        | none => (3, 2)
+
+    let g := computeLightboxGeom vw vh st.inspectorOpen st.cropActive natW natH
+      st.viewerZoomPct st.viewerPanX st.viewerPanY
+    let stageW := g.stageW
+    let drawW := g.drawW
+    let drawH := g.drawH
+    let imgX := g.imgX
+    let imgY := g.imgY
+
+    -- Photo stage
+    b := { b with prims := b.prims.push (.clipPush (devRect sc 0 0 stageW vh)) }
+    match texToUse with
+    | some tid =>
+      b := { b with prims := b.prims.push (.image tid ⟨0, 0, 0, 0⟩ (devRect sc imgX imgY drawW drawH) (pxN sc 4)) }
+      -- Subtle 1px darkroom hairline so dark edges never melt into #0B0B0C
+      b := pushQuad b imgX imgY drawW drawH 0 4 1 0xFFFFFF18
+    | none =>
+      b := pushQuad b imgX imgY drawW drawH 0x161618FF 4 1 drBorder
+      b ← drawText b rt.monoFont 12 (imgX + 20) (imgY + drawH / 2) drMuted "Rendering full-resolution photo..."
+
+    -- Interactive rule-of-thirds crop overlay (`Shift+C`)
+    if st.cropActive then
+      let cb := st.cropBox.clamp
+      let cropX := imgX + (drawW * (cb.xM : Int)) / 1000
+      let cropY := imgY + (drawH * (cb.yM : Int)) / 1000
+      let cropW := max 24 ((drawW * (cb.wM : Int)) / 1000)
+      let cropH := max 24 ((drawH * (cb.hM : Int)) / 1000)
+      let maskCol : Color := 0x000000AC
+      if cropY > imgY then
+        b := pushQuad b imgX imgY drawW (cropY - imgY) maskCol 0
+      if cropY + cropH < imgY + drawH then
+        b := pushQuad b imgX (cropY + cropH) drawW ((imgY + drawH) - (cropY + cropH)) maskCol 0
+      if cropX > imgX then
+        b := pushQuad b imgX cropY (cropX - imgX) cropH maskCol 0
+      if cropX + cropW < imgX + drawW then
+        b := pushQuad b (cropX + cropW) cropY ((imgX + drawW) - (cropX + cropW)) cropH maskCol 0
+      b := pushQuad b cropX cropY cropW cropH 0 0 1 0xFFFFFFE6
+      let thirdCol : Color := 0xFFFFFF58
+      b := pushQuad b (cropX + cropW / 3) cropY 1 cropH thirdCol 0
+      b := pushQuad b (cropX + (cropW * 2) / 3) cropY 1 cropH thirdCol 0
+      b := pushQuad b cropX (cropY + cropH / 3) cropW 1 thirdCol 0
+      b := pushQuad b cropX (cropY + (cropH * 2) / 3) cropW 1 thirdCol 0
+      let arm : Int := 16
+      let thk : Int := 3
+      let hCol : Color := 0xFFFFFFFF
+      b := pushQuad b (cropX - 1) (cropY - 1) arm thk hCol 1
+      b := pushQuad b (cropX - 1) (cropY - 1) thk arm hCol 1
+      b := pushQuad b (cropX + cropW - arm + 1) (cropY - 1) arm thk hCol 1
+      b := pushQuad b (cropX + cropW - thk + 1) (cropY - 1) thk arm hCol 1
+      b := pushQuad b (cropX - 1) (cropY + cropH - thk + 1) arm thk hCol 1
+      b := pushQuad b (cropX - 1) (cropY + cropH - arm + 1) thk arm hCol 1
+      b := pushQuad b (cropX + cropW - arm + 1) (cropY + cropH - thk + 1) arm thk hCol 1
+      b := pushQuad b (cropX + cropW - thk + 1) (cropY + cropH - arm + 1) thk arm hCol 1
+
+    b := { b with prims := b.prims.push .clipPop }
+
+    let showHud := st.hudVisible || st.cropActive || st.inspectorOpen
+    if showHud then
+      -- -----------------------------------------------------------------------
+      -- Top-left: Compact circular expandable `(i)` button (Item 7)
+      -- -----------------------------------------------------------------------
+      b := drawVectorIconButton b idViewerInspector 16 14 36 36 "info"
+            (hov == some idViewerInspector)
+            (if st.inspectorOpen then glassActBg else glassBg) glassHov
+            (if st.inspectorOpen then pal.accent else glassBorder)
+            (if st.inspectorOpen then pal.accent else drFg)
+            16 18 15 true
+
+      -- Expanded sleek floating Info Popover Card (Date, Location + Mini Map, Camera/Exposure)
+      if st.inspectorOpen then
+        if let some t := curTile then
+          let cardW : Int := min 296 (stageW - 32)
+          let hasGps := t.gpsLatMicro.isSome && t.gpsLonMicro.isSome
+          let hasRecipe := t.recipe.isSome
+          let hasTags := !t.tags.isEmpty
+          let cardH : Int :=
+            168
+            + (if hasGps then 134 else 0)
+            + (if hasRecipe then 24 else 0)
+            + (if hasTags then 22 else 0)
+          let cardH := min cardH (vh - 130)
+          let cardX : Int := 16
+          let cardY : Int := 58
+          b := pushDarkroomGlass b cardX cardY cardW cardH 0x131317EC 0xFFFFFF26 14
+          b := pushHit b idViewerInfoCard cardX cardY cardW cardH
+
+          let innerX := cardX + 16
+          let innerW := cardW - 32
+          let mut cy := cardY + 26
+
+          -- 1. Stem + Index counter + Resolution/size subline
+          let counterTxt := match curIdxOpt with
+            | some i => s!"{i + 1}/{visForViewer.length}"
+            | none => ""
+          b ← drawText b rt.semiboldFont 13 innerX cy drFg (truncateStr t.stem 22)
+          if !counterTxt.isEmpty then
+            let cw : Int := (counterTxt.length : Int) * 6 + 4
+            b ← drawText b rt.monoFont 10 (cardX + cardW - cw - 14) cy drMuted counterTxt "tnum"
+          cy := cy + 16
+          let (dw, dh) :=
+            if t.widthPx > 1 && t.heightPx > 1 then
+              let rot := t.rotateCw % 360
+              if rot == 90 || rot == 270 then (t.heightPx, t.widthPx) else (t.widthPx, t.heightPx)
+            else t.effectiveDims
+          let dimSub :=
+            if t.sizeBytes > 0 then s!"{dw} × {dh} · {formatBytes t.sizeBytes}"
+            else s!"{dw} × {dh}"
+          b ← drawText b rt.monoFont 10 innerX cy 0x8E8E96FF dimSub "tnum"
+
+          -- 2. Date & Time row
+          cy := cy + 12
+          b := pushQuad b innerX cy innerW 1 0xFFFFFF12 0
+          cy := cy + 14
+          let dateStr :=
+            let dt := formatEpochDateTime t.capturedAt
+            if !dt.isEmpty then dt else formatMonthHeader t.monthKey
+          b := drawVectorIconInBox b "calendar" innerX (cy - 11) 14 14 13 drMuted 13
+          b ← drawText b rt.primaryFont 11 (innerX + 20) cy drFg dateStr
+
+          -- 3. Location + Little Map Preview (when GPS present)
+          if let (some latM, some lonM) := (t.gpsLatMicro, t.gpsLonMicro) then
+            cy := cy + 20
+            let placeStr := if !t.locationLabel.isEmpty then t.locationLabel else lookupPlaceName latM lonM
+            b := drawVectorIconInBox b "map-pin" innerX (cy - 11) 14 14 13 pal.rose 13
+            b ← drawText b rt.primaryFont 11 (innerX + 20) cy drFg (truncateStr placeStr 28)
+            cy := cy + 10
+            b ← drawMiniMapPreview b rt.monoFont innerX cy innerW 100 latM lonM pal.rose
+            cy := cy + 108
+
+          -- 4. Camera & Exposure (cleanly rounded f/6.4, 23mm, 1/2900s, ISO 500)
+          cy := cy + 10
+          b := pushQuad b innerX cy innerW 1 0xFFFFFF12 0
+          cy := cy + 16
+          let camStr :=
+            if !t.cameraModel.isEmpty then s!"{t.cameraMake} {t.cameraModel}".trimAscii.toString
+            else t.source
+          b := drawVectorIconInBox b "camera" innerX (cy - 11) 14 14 13 drMuted 13
+          b ← drawText b rt.semiboldFont 11 (innerX + 20) cy drFg (truncateStr camStr 22)
+          if !t.recipeFilm.isEmpty then
+            let rLbl := truncateStr t.recipeFilm 15
+            let rW : Int := (rLbl.length : Int) * 6 + 12
+            let rx := cardX + cardW - rW - 14
+            if rx > innerX + 128 then
+              b := pushQuad b rx (cy - 11) rW 17 0xD9B23A24 5 1 0xD9B23A58
+              b ← drawText b rt.monoFont 9 (rx + 6) cy pal.amber rLbl
+
+          cy := cy + 20
+          let isoStr := if t.iso > 0 then s!"ISO {t.iso}" else ""
+          let expParts := [t.focalLength, t.aperture, t.shutter, isoStr].filter (fun s => !s.isEmpty)
+          let expLine := if expParts.isEmpty then "No exposure data" else String.intercalate "  ·  " expParts
+          b := pushQuad b innerX (cy - 13) innerW 22 0xFFFFFF0A 6
+          b ← drawText b rt.monoFont 10 (innerX + 8) (cy + 1) 0xE6E6E5EE (truncateStr expLine 38) "tnum"
+
+          if let some rec := t.recipe then
+            cy := cy + 22
+            let drStr := if rec.dynamicRange.isEmpty then "DR100" else rec.dynamicRange
+            let recSum := s!"{drStr} · H{formatTone rec.highlightTone} S{formatTone rec.shadowTone} · Col {formatTone rec.color}"
+            b ← drawText b rt.monoFont 10 innerX cy pal.amber (truncateStr recSum 38) "tnum"
+
+          -- 5. Compact Archive & Tags footer
+          cy := cy + 16
+          let b2Dot := if t.archivedB2 then pal.good else pal.amber
+          b := pushQuad b innerX (cy - 7) 6 6 b2Dot 3
+          let archTxt :=
+            if t.archivedB2 && t.pinnedOffline then "Archived B2 · Pinned offline"
+            else if t.archivedB2 then "Archived in Backblaze B2"
+            else if t.pinnedOffline then "Local · Pinned offline"
+            else "Local archive"
+          b ← drawText b rt.monoFont 9 (innerX + 12) cy 0x8E8E96FF archTxt
+          if hasTags && cy + 18 < cardY + cardH then
+            cy := cy + 16
+            let tagLine := String.intercalate "  " (t.tags.take 4 |>.map (s!"#{·}"))
+            b ← drawText b rt.monoFont 10 innerX cy pal.accent (truncateStr tagLine 38)
+
+      -- -----------------------------------------------------------------------
+      -- Top-right: Pixel-centered circular `×` Close button (Item 4) + Zoom % pill
+      -- -----------------------------------------------------------------------
+      let closeX := stageW - 16 - 36
+      b := drawVectorIconButton b idViewerClose closeX 14 36 36 "close"
+            (hov == some idViewerClose) glassBg glassHov glassBorder drFg 16 18 18 true
+      if st.viewerZoomPct != 100 then
+        let zpX := closeX - 62
+        b := pushDarkroomGlass b zpX 14 54 36 glassBg glassBorder 18
+        b ← drawButton b rt.monoFont idViewerZoomReset zpX 14 54 36 s!"{st.viewerZoomPct}%"
+              (hov == some idViewerZoomReset) 0 glassHov 0 pal.accent 10 18
+
+      -- Left & right edge floating Prev / Next circular glass chevrons
+      if visForViewer.length > 1 then
+        let navY := (vh - 38) / 2
+        b := drawVectorIconButton b idViewerPrev 16 navY 38 38 "chevron-left"
+              (hov == some idViewerPrev) glassBg glassHov glassBorder drFg 16 19 15 true
+        b := drawVectorIconButton b idViewerNext (stageW - 16 - 38) navY 38 38 "chevron-right"
+              (hov == some idViewerNext) glassBg glassHov glassBorder drFg 16 19 15 true
+
+      -- -----------------------------------------------------------------------
+      -- Bottom-Center: Crop Bar OR (Filmstrip + Symmetric Dock with Centered 3D Glass Heart)
+      -- -----------------------------------------------------------------------
+      if st.cropActive then
+        let barW : Int := 404
+        let barH : Int := 44
+        let barX := (stageW - barW) / 2
+        let barY := vh - barH - 18
+        b := pushDarkroomGlass b barX barY barW barH 0x131214DC glassBorder 22
+        b ← drawPill b rt.monoFont idCropFree (barX + 12) (barY + 8) 52 28 "Free"
+              (st.cropPreset == .free) (hov == some idCropFree) drBtnBg glassActBg drBtnHov glassBorder drMuted pal.accent 11 14
+        b ← drawPill b rt.monoFont idCrop3x2 (barX + 70) (barY + 8) 46 28 "3:2"
+              (st.cropPreset == .ratio3x2) (hov == some idCrop3x2) drBtnBg glassActBg drBtnHov glassBorder drMuted pal.accent 11 14
+        b ← drawPill b rt.monoFont idCrop4x5 (barX + 122) (barY + 8) 46 28 "4:5"
+              (st.cropPreset == .ratio4x5) (hov == some idCrop4x5) drBtnBg glassActBg drBtnHov glassBorder drMuted pal.accent 11 14
+        b ← drawPill b rt.monoFont idCrop1x1 (barX + 174) (barY + 8) 46 28 "1:1"
+              (st.cropPreset == .ratio1x1) (hov == some idCrop1x1) drBtnBg glassActBg drBtnHov glassBorder drMuted pal.accent 11 14
+        b ← drawButton b rt.primaryFont idCropReset (barX + 234) (barY + 8) 68 28 "Reset"
+              (hov == some idCropReset) drBtnBg drBtnHov glassBorder drMuted 11 14
+        b ← drawButton b rt.semiboldFont idCropSave (barX + 310) (barY + 8) 80 28 "Save"
+              (hov == some idCropSave) pal.good 0x22B482FF 0 0xFFFFFFFF 11 14
+      else
+        let dockW : Int := 320
+        let dockH : Int := 46
+        let dockX := (stageW - dockW) / 2
+        let dockY := vh - dockH - 18
+        let btnY := dockY + 6
+
+        -- Aspect-preserving floating Filmstrip Scrubber right above the action dock
+        if let some curIdx := curIdxOpt then
+          if visArrV.size > 1 && stageW >= 420 && vh >= 480 then
+            let halfWin : Nat := 4
+            let startIdx : Nat := if curIdx >= halfWin then curIdx - halfWin else 0
+            let endIdx : Nat := min visArrV.size (startIdx + 9)
+            let startIdx := if endIdx - startIdx < 9 && endIdx >= 9 then endIdx - 9 else startIdx
+            let count := endIdx - startIdx
+            if count > 1 then
+              let thumbW : Int := 38
+              let thumbH : Int := 26
+              let curW : Int := 46
+              let curH : Int := 32
+              let gap : Int := 5
+              let stripInnerW : Int := ((count - 1 : Nat) : Int) * (thumbW + gap) + curW
+              let stripW : Int := stripInnerW + 18
+              let stripH : Int := 44
+              let stripX := (stageW - stripW) / 2
+              let stripY := dockY - stripH - 8
+              b := pushDarkroomGlass b stripX stripY stripW stripH glassBg glassBorder 14
+              let mut fx := stripX + 9
+              for k in [0:count] do
+                let tidx := startIdx + k
+                let isCur := tidx == curIdx
+                let fw := if isCur then curW else thumbW
+                let fh := if isCur then curH else thumbH
+                let fy := stripY + (stripH - fh) / 2
+                let fid : EntityId := idFilmstripBase + filmstripHitShas.size
+                let isFHov := hov == some fid
+                if let some ft := visArrV[tidx]? then
+                  match resolveTileTex resolveTex ft with
+                  | some tslot =>
+                    let srcCrop := aspectCropSrc b.ac tslot fw fh
+                    b := { b with prims := b.prims.push (.image tslot srcCrop (devRect sc fx fy fw fh) (pxN sc 4)) }
+                  | none =>
+                    b := pushQuad b fx fy fw fh 0x242428FF 4
+                  if isCur then
+                    b := pushQuad b fx fy fw fh 0 4 2 0xFFFFFFFF
+                  else if isFHov then
+                    b := pushQuad b fx fy fw fh 0 4 1 pal.accent
+                  else
+                    b := pushQuad b fx fy fw fh 0 4 1 0xFFFFFF28
+                  b := pushHit b fid fx fy fw fh
+                  filmstripHitShas := filmstripHitShas.push ft.sha256
+                fx := fx + fw + gap
+
+        -- Symmetric floating frosted action dock (`320×46`):
+        -- [ ↺ ] [ ↻ ] [ Crop ]  |  [  ♥  ]  |  [ Tag ] [ Copy ] [ Zoom ]
+        b := pushDarkroomGlass b dockX dockY dockW dockH glassBg glassBorder 23
+
+        -- Left group (x: dockX+12 .. dockX+126)
+        b := drawVectorIconButton b idViewerRotateCcw (dockX + 12) btnY 34 34 "rotate-ccw"
+              (hov == some idViewerRotateCcw) 0 glassHov 0 drFg 15 17 14
+        b := drawVectorIconButton b idViewerRotateCw (dockX + 52) btnY 34 34 "rotate-cw"
+              (hov == some idViewerRotateCw) 0 glassHov 0 drFg 15 17 14
+        b := drawVectorIconButton b idViewerCrop (dockX + 92) btnY 34 34 "crop"
+              (hov == some idViewerCrop) (if st.cropActive then glassActBg else 0) glassHov
+              0 (if st.cropActive then pal.accent else drFg) 15 17 14
+
+        -- Subtle vertical divider left of heart
+        b := pushQuad b (dockX + 132) (dockY + 13) 1 20 0xFFFFFF1C 0
+
+        -- DEAD-CENTER FAVORITE HEART (Item 8):
+        -- Subtle smooth translucent outline when unselected; realistic 3D ruby-red glass heart when selected!
+        let isFav := curTile.map (·.favorite) |>.getD false
+        let favHov := hov == some idViewerFavorite
+        let heartBoxX := dockX + 138
+        let heartBoxY := dockY + 1
+        let heartBoxW : Int := 44
+        let heartBoxH : Int := 44
+        if favHov then
+          b := pushQuad b (heartBoxX + 4) (heartBoxY + 4) 36 36 (if isFav then 0xE5395524 else 0xFFFFFF16) 18
+        b := pushHit b idViewerFavorite heartBoxX heartBoxY heartBoxW heartBoxH
+        let hSz : Int := if isFav then 30 else 24
+        let hx := heartBoxX + (heartBoxW - hSz) / 2
+        let hy := heartBoxY + (heartBoxH - hSz) / 2
+        let hSlot := if isFav then slotGlassHeart else slotOutlineHeart
+        b := { b with prims := b.prims.push (.image hSlot ⟨0, 0, 0, 0⟩ (devRect sc hx hy hSz hSz) 0) }
+
+        -- Subtle vertical divider right of heart
+        b := pushQuad b (dockX + 187) (dockY + 13) 1 20 0xFFFFFF1C 0
+
+        -- Right group (x: dockX+194 .. dockX+308) — exact mirror of left group!
+        b := drawVectorIconButton b idViewerTag (dockX + 194) btnY 34 34 "tag"
+              (hov == some idViewerTag) (if st.tagPromptOpen then glassActBg else 0) glassHov
+              0 (if st.tagPromptOpen then pal.accent else drFg) 15 17 14
+        b := drawVectorIconButton b idViewerCopy (dockX + 234) btnY 34 34 "copy"
+              (hov == some idViewerCopy) 0 glassHov 0 drFg 15 17 14
+        let zoomBtnId := if st.viewerZoomPct > minZoomPct then idViewerZoomReset else idViewerZoomIn
+        b := drawVectorIconButton b zoomBtnId (dockX + 274) btnY 34 34 "zoom"
+              (hov == some zoomBtnId)
+              (if st.viewerZoomPct > minZoomPct then glassActBg else 0) glassHov
+              0 (if st.viewerZoomPct > minZoomPct then pal.accent else drFg) 15 17 14
+
+    -- Mini Zoom Navigator Inset (bottom-right when zoomed > 125%)
+    if st.viewerZoomPct > 125 && !st.cropActive && stageW >= 540 then
+      let navMaxW : Int := 116
+      let navMaxH : Int := 78
+      let navFitH : Int := (navMaxW * (natH : Int)) / (max 1 natW : Int)
+      let (nw, nh) :=
+        if navFitH <= navMaxH then (navMaxW, max 32 navFitH)
+        else (max 32 ((navMaxH * (natW : Int)) / (max 1 natH : Int)), navMaxH)
+      let pad : Int := 6
+      let boxW := nw + pad * 2
+      let boxH := nh + pad * 2
+      let bx := stageW - boxW - 16
+      let by_ := vh - boxH - 18
+      b := pushDarkroomGlass b bx by_ boxW boxH glassBg glassBorder 10
+      let tx := bx + pad
+      let ty := by_ + pad
+      if let some tid := texToUse then
+        b := { b with prims := b.prims.push (.image tid ⟨0, 0, 0, 0⟩ (devRect sc tx ty nw nh) (pxN sc 4)) }
+      let visX0 := clampInt 0 drawW (-imgX)
+      let visY0 := clampInt 0 drawH (-imgY)
+      let visX1 := clampInt 0 drawW (stageW - imgX)
+      let visY1 := clampInt 0 drawH (vh - imgY)
+      let rx := tx + (visX0 * nw) / max 1 drawW
+      let ry := ty + (visY0 * nh) / max 1 drawH
+      let rw := max 8 (((visX1 - visX0) * nw) / max 1 drawW)
+      let rh := max 8 (((visY1 - visY0) * nh) / max 1 drawH)
+      b := pushQuad b rx ry rw rh 0xFFFFFF1C 2 1 pal.accent
+
+    -- Quick Tag Prompt Overlay inside Lightbox
+    if st.tagPromptOpen then
+      b := pushQuad b 0 0 vw vh 0x00000088 0
+      b := pushHit b idTagBackdrop 0 0 vw vh
+      let tw : Int := min 420 (vw - 64)
+      let th : Int := 180
+      let tx0 := (vw - tw) / 2
+      let ty0 := (vh - th) / 2
+      b := pushDarkroomGlass b tx0 ty0 tw th 0x16161AF0 0xFFFFFF28 14
+      b ← drawText b headFont 16 (tx0 + 18) (ty0 + 28) drFg "Add Tag"
+      b ← drawText b rt.monoFont 10 (tx0 + tw - 42) (ty0 + 26) drMuted "Esc"
+      b ← drawText b rt.primaryFont 11 (tx0 + 18) (ty0 + 50) drMuted "Click a tag below to apply it to the active photo:"
+      let mut chipX := tx0 + 18
+      let mut chipY := ty0 + 68
+      let mut qIdx := 0
+      for tg in quickTagChoices do
+        let cw : Int := max 68 ((tg.length : Int) * 8 + 26)
+        if chipX + cw > tx0 + tw - 16 then
+          chipX := tx0 + 18
+          chipY := chipY + 34
+        let qid := idQuickTagBase + qIdx
+        b ← drawButton b rt.monoFont qid chipX chipY cw 26 s!"#{tg}"
+              (hov == some qid) 0x222228FF 0x2E2E36FF 0xFFFFFF22 pal.accent 11 7
+        chipX := chipX + cw + 8
+        qIdx := qIdx + 1
+
+    return {
+      view := (b.ac, drBg, b.prims, b.hits.toList, b.focus.toList)
+      scrollRegions := []
+      gridHitShas := #[]
+      filmstripHitShas := filmstripHitShas
+    }
+
+  -- ===========================================================================
+  -- B. LIBRARY VIEW (Orb-grade Translucent Blurred Sidebar + Main Photo Grid)
+  -- ===========================================================================
+  let clearCol : Color := if isLiveWindow then 0x00000000 else pal.bg
   let sidebarW : Int := if st.sidebarHidden then 0 else min 224 (vw / 3)
-  let hoverBg : Color := if st.theme == .dark then 0x242426FF else 0xEBE8DFFF
-  let activeBg : Color := if st.theme == .dark then 0x272729FF else 0xE4E0D6FF
-  let pillBorder : Color := pal.border
+  let mainX := sidebarW
+  let mainW := max 240 (vw - sidebarW)
+  let topH : Int := 46
   let primaryBtnBg := pal.fgStrong
   let primaryBtnHov : Color := if st.theme == .dark then 0xFFFFFFFF else 0x2B2823FF
   let primaryBtnFg := pal.bg
 
+  -- Paint opaque main canvas (`mainX..vw`) so main area stays 100% solid while sidebar stays translucent!
+  b := pushQuad b mainX 0 mainW vh pal.bg 0
+
   -- ===========================================================================
-  -- 1. COLLAPSIBLE FROSTED LEFT SIDEBAR (`224px`, hidden in Focus Mode)
+  -- 1. TRANSLUCENT FROSTED LEFT SIDEBAR (`224px`, matching Orb Linux vibrancy)
   -- ===========================================================================
   if sidebarW > 0 then
+    -- Translucent sidebar surface (`0x121313C7` dark = 78% / `0xF6F6F4B8` light = 72%) + 1px hairline border
     b := pushRRect b 0 0 sidebarW vh pal.bgSidebar 0 1 0 0 pal.border
 
-    -- Brand header (`Michelangelus` serif + subtle live dot)
-    b := pushQuad b 16 19 8 8 (if st.daemonOnline then pal.good else pal.amber) 4
-    b ← drawText b headFont 17 31 28 pal.fgStrong "Folio Photos"
+    -- Top utility row (matching Orb: refined title on left + quiet borderless search & sidebar-toggle icons)
+    b ← drawText b headFont 16 16 28 pal.fgStrong "Folio"
+    b := drawVectorIconButton b idBtnPalette (sidebarW - 64) 10 26 26 "search"
+          (hov == some idBtnPalette) 0 pal.rowHover 0 pal.fgMuted 14 6 16
+    b := drawVectorIconButton b idBtnFocus (sidebarW - 34) 10 26 26 "sidebar"
+          (hov == some idBtnFocus) 0 pal.rowHover 0 pal.fgMuted 14 6 16
 
-    let itemX : Int := 10
-    let itemW : Int := sidebarW - 20
+    let itemX : Int := 8
+    let itemW : Int := sidebarW - 16
     let mut sy : Int := 52
 
-    -- LIBRARY section
-    b ← drawText b rt.primaryFont 10 18 sy pal.fgSubtle "LIBRARY"
+    -- Library section (sentence-case muted heading matching Orb)
+    b ← drawText b rt.primaryFont 11 16 sy pal.fgSubtle "Library"
     sy := sy + 10
     let totalCount := max st.stats.totalAssets st.tiles.length
     let favCount := max st.stats.favorites (st.tiles.filter (·.favorite)).length
@@ -330,31 +963,32 @@ def buildFrame (rt : Runtime.RuntimeState FolioState) (fonts : ExtraFonts) :
     let editCount := (st.tiles.filter (·.hasEdits)).length
 
     let allActive := st.navSection == .allPhotos && st.activeTag.isEmpty && st.activeRecipe.isEmpty
-    b ← drawSideRow b (if st.navSection == .allPhotos then rt.semiboldFont else rt.primaryFont) rt.monoFont
-          idNavAll itemX sy itemW 28 "All Photos" (toString totalCount)
-          allActive (hov == some idNavAll) none activeBg hoverBg pal.fg pal.fgStrong pal.fgSubtle
-          (some (fonts.faSolid, "\uF302", if allActive then pal.fgStrong else pal.fgMuted, 0))
-    sy := sy + 30
+    b ← drawSideRow b (if allActive then rt.semiboldFont else rt.primaryFont) rt.monoFont
+          idNavAll itemX sy itemW 30 "All Photos" (toString totalCount)
+          allActive (hov == some idNavAll) (some "images")
+          (if allActive then pal.fgStrong else pal.fgMuted) none
+          pal.rowActive pal.rowHover pal.pillFill pal.fg pal.fgStrong pal.fgSubtle
+    sy := sy + 31
 
-    let favBadge := if pinCount > 0 then s!"{favCount} · {pinCount} pin" else toString favCount
+    let favBadge := if pinCount > 0 then s!"{favCount}" else toString favCount
     let favActive := st.navSection == .favorites
     b ← drawSideRow b (if favActive then rt.semiboldFont else rt.primaryFont) rt.monoFont
-          idNavFavorites itemX sy itemW 28 "Favorites" favBadge
-          favActive (hov == some idNavFavorites) none
-          activeBg hoverBg pal.fg pal.fgStrong pal.fgSubtle
-          (some (fonts.faSolid, "\uF004", pal.rose, 1))
-    sy := sy + 30
+          idNavFavorites itemX sy itemW 30 "Favorites" favBadge
+          favActive (hov == some idNavFavorites) (some "heart")
+          (if favActive then pal.rose else pal.rose) none
+          pal.rowActive pal.rowHover pal.pillFill pal.fg pal.fgStrong pal.fgSubtle
+    sy := sy + 31
 
     let editsActive := st.navSection == .recentEdits
     b ← drawSideRow b (if editsActive then rt.semiboldFont else rt.primaryFont) rt.monoFont
-          idNavRecentEdits itemX sy itemW 28 "Recent Edits" (if editCount > 0 then toString editCount else "")
-          editsActive (hov == some idNavRecentEdits) none
-          activeBg hoverBg pal.fg pal.fgStrong pal.fgSubtle
-          (some (fonts.faSolid, "\uF1DE", if editsActive then pal.fgStrong else pal.fgMuted, 0))
-    sy := sy + 42
+          idNavRecentEdits itemX sy itemW 30 "Recent Edits" (if editCount > 0 then toString editCount else "")
+          editsActive (hov == some idNavRecentEdits) (some "sliders")
+          (if editsActive then pal.fgStrong else pal.fgMuted) none
+          pal.rowActive pal.rowHover pal.pillFill pal.fg pal.fgStrong pal.fgSubtle
+    sy := sy + 44
 
-    -- SOURCES section (with Apple, Google Drive, Phone, Camera icons)
-    b ← drawText b rt.primaryFont 10 18 sy pal.fgSubtle "SOURCES"
+    -- Sources section
+    b ← drawText b rt.primaryFont 11 16 sy pal.fgSubtle "Sources"
     sy := sy + 10
     let sources : List (EntityId × SourceFilter × String) :=
       [ (idSideSrcFuji, .fuji, "Fuji")
@@ -366,20 +1000,18 @@ def buildFrame (rt : Runtime.RuntimeState FolioState) (fonts : ExtraFonts) :
     for (sid, sf, lbl) in sources do
       let cnt := (st.tiles.filter (fun t => sf.matchesSource t.source)).length
       let isAct := st.sourceFilter == sf
-      let (icFont, icGlyph, icOff) := sourceIcon fonts sf
       let icCol := if isAct then pal.accent else pal.fgMuted
       b ← drawSideRow b (if isAct then rt.semiboldFont else rt.primaryFont) rt.monoFont
-            sid itemX sy itemW 26 lbl (if cnt > 0 then toString cnt else "")
-            isAct (hov == some sid) none
-            activeBg hoverBg pal.fgMuted pal.fgStrong pal.fgSubtle
-            (some (icFont, icGlyph, icCol, icOff))
-      sy := sy + 27
+            sid itemX sy itemW 28 lbl (if cnt > 0 then toString cnt else "")
+            isAct (hov == some sid) (some (sourceIconName sf)) icCol none
+            pal.rowActive pal.rowHover pal.pillFill pal.fgMuted pal.fgStrong pal.fgSubtle
+      sy := sy + 29
 
-    -- FUJI RECIPES section (shown only when Fuji source is selected)
-    let bottomReserve : Int := 72
+    -- Fuji Recipes section (shown only when Fuji source is selected)
+    let bottomReserve : Int := 56
     if st.sourceFilter == .fuji && sy + 64 < vh - bottomReserve && !st.recipes.isEmpty then
-      sy := sy + 14
-      b ← drawText b rt.primaryFont 10 18 sy pal.fgSubtle "FUJI RECIPES"
+      sy := sy + 16
+      b ← drawText b rt.primaryFont 11 16 sy pal.fgSubtle "Fuji Recipes"
       sy := sy + 10
       let mut rIdx := 0
       for rc in st.recipes.take 5 do
@@ -387,16 +1019,16 @@ def buildFrame (rt : Runtime.RuntimeState FolioState) (fonts : ExtraFonts) :
           let rid := idRecipeBase + rIdx
           let isAct := st.activeRecipe == rc.film
           b ← drawSideRow b (if isAct then rt.semiboldFont else rt.primaryFont) rt.monoFont
-                rid itemX sy itemW 25 rc.film (toString rc.count)
-                isAct (hov == some rid) (if isAct then some pal.amber else none)
-                activeBg hoverBg pal.fgMuted pal.fgStrong pal.fgSubtle
-          sy := sy + 26
+                rid itemX sy itemW 26 rc.film (toString rc.count)
+                isAct (hov == some rid) none pal.fgMuted (if isAct then some pal.amber else none)
+                pal.rowActive pal.rowHover pal.pillFill pal.fgMuted pal.fgStrong pal.fgSubtle
+          sy := sy + 27
         rIdx := rIdx + 1
 
-    -- TAGS section (if vertical space permits)
+    -- Tags section
     if sy + 60 < vh - bottomReserve && !st.tags.isEmpty then
-      sy := sy + 14
-      b ← drawText b rt.primaryFont 10 18 sy pal.fgSubtle "TAGS"
+      sy := sy + 16
+      b ← drawText b rt.primaryFont 11 16 sy pal.fgSubtle "Tags"
       sy := sy + 10
       let mut tIdx := 0
       for tc in st.tags.take 5 do
@@ -404,93 +1036,88 @@ def buildFrame (rt : Runtime.RuntimeState FolioState) (fonts : ExtraFonts) :
           let tid := idTagBase + tIdx
           let isAct := st.activeTag == tc.tag
           b ← drawSideRow b (if isAct then rt.semiboldFont else rt.primaryFont) rt.monoFont
-                tid itemX sy itemW 25 s!"#{tc.tag}" (toString tc.count)
-                isAct (hov == some tid) none
-                activeBg hoverBg pal.fgMuted pal.fgStrong pal.fgSubtle
-          sy := sy + 26
+                tid itemX sy itemW 26 s!"#{tc.tag}" (toString tc.count)
+                isAct (hov == some tid) none pal.fgMuted none
+                pal.rowActive pal.rowHover pal.pillFill pal.fgMuted pal.fgStrong pal.fgSubtle
+          sy := sy + 27
         tIdx := tIdx + 1
 
-    -- Bottom B2 Sync pill (`#199E70` green dot)
-    let pillH : Int := 44
-    let pillY := vh - pillH - 12
-    let pillHover := hov == some idBtnSyncPill
-    b := pushQuad b 12 pillY (sidebarW - 24) pillH (if pillHover then hoverBg else pal.surface) 9 1 pal.border
-    b := pushHit b idBtnSyncPill 12 pillY (sidebarW - 24) pillH
+    -- Minimal hairline-separated bottom B2 Vault footer (matching Orb's bottom Settings footer!)
+    let footH : Int := 44
+    let footY := vh - footH
+    b := pushQuad b 10 footY (sidebarW - 20) 1 pal.borderSoft 0
+    let footHover := hov == some idBtnSyncPill
+    if footHover || st.navSection == .sync then
+      b := pushQuad b 8 (footY + 6) (sidebarW - 16) 32 (if st.navSection == .sync then pal.rowActive else pal.rowHover) 6
+    b := pushHit b idBtnSyncPill 8 (footY + 6) (sidebarW - 16) 32
     let syncDotCol := if st.syncBusy then pal.amber else if st.daemonOnline || st.demoMode then pal.good else pal.fgSubtle
-    b := pushQuad b 24 (pillY + 13) 8 8 syncDotCol 4
+    b := pushQuad b 18 (footY + 19) 7 7 syncDotCol 4
     let syncTitle :=
       if st.syncBusy then "Syncing B2..."
-      else if st.daemonOnline then "B2 Vault Synced"
+      else if st.daemonOnline then "B2 Vault"
       else "Demo · Offline"
-    b ← drawText b rt.semiboldFont 11 38 (pillY + 20) pal.fgStrong syncTitle
+    b ← drawText b rt.primaryFont 12 32 (footY + 26) pal.fg syncTitle
     let b2Cnt := max st.stats.archivedB2 (st.tiles.filter (·.archivedB2)).length
-    let syncSub := s!"{b2Cnt}/{totalCount} B2 · {pinCount} pinned"
-    b ← drawText b rt.monoFont 10 24 (pillY + 35) pal.fgMuted syncSub "tnum"
+    let syncSub := s!"{b2Cnt}/{totalCount}"
+    let subW : Int := (syncSub.length : Int) * 6 + 6
+    b ← drawText b rt.monoFont 10 (sidebarW - subW - 14) (footY + 26) pal.fgSubtle syncSub "tnum"
 
   -- ===========================================================================
-  -- 2. MAIN CANVAS TOP TOOLBAR
+  -- 2. SEAMLESS ORB-STYLE MAIN TOP HEADER BAR
   -- ===========================================================================
-  let mainX := sidebarW
-  let mainW := max 240 (vw - sidebarW)
-  let topH : Int := 52
-  b := pushRRect b mainX 0 mainW topH pal.bg 0 0 1 0 pal.border
+  b := pushRRect b mainX 0 mainW topH pal.bg 0 0 1 0 pal.borderSoft
 
-  -- Source pills on left of toolbar (with crisp source icons)
-  let toolbarSources : List (EntityId × SourceFilter × Int) :=
-    [ (idSrcAll, .all, 44)
-    , (idSrcFuji, .fuji, 64)
-    , (idSrcPhone, .phone, 72)
-    , (idSrcICloud, .icloud, 74)
-    , (idSrcGoogle, .google, 76)
-    , (idSrcCanon, .canon, 72)
-    ]
   let mut pxCursor := mainX + 16
-  let rightReserve : Int := 314
+  -- When sidebar is collapsed, show Orb's sidebar-expand icon on the far left of the header
+  if st.sidebarHidden then
+    b := drawVectorIconButton b idBtnFocus pxCursor 10 26 26 "sidebar"
+          (hov == some idBtnFocus) 0 pal.rowHover 0 pal.fgMuted 14 6 13
+    pxCursor := pxCursor + 34
+
+  -- Quiet borderless-feel source filter tabs (subtle translucent pill ONLY on active / hover)
+  let toolbarSources : List (EntityId × SourceFilter × Int) :=
+    [ (idSrcAll, .all, 42)
+    , (idSrcFuji, .fuji, 48)
+    , (idSrcPhone, .phone, 58)
+    , (idSrcICloud, .icloud, 60)
+    , (idSrcGoogle, .google, 62)
+    , (idSrcCanon, .canon, 58)
+    ]
+  let rightReserve : Int := 124
   for (sid, sf, pw) in toolbarSources do
     if pxCursor + pw < mainX + mainW - rightReserve then
       let isAct := st.sourceFilter == sf
-      if sf == .all then
-        b ← drawPill b (if isAct then rt.semiboldFont else rt.primaryFont) sid pxCursor 13 pw 26 sf.label
-              isAct (hov == some sid) 0 activeBg hoverBg (if isAct then pal.border else 0) pal.fgMuted pal.fgStrong 11
-      else
-        let (icFont, icGlyph, _) := sourceIcon fonts sf
-        b ← drawPillWithIcon b icFont (if isAct then rt.semiboldFont else rt.primaryFont) sid pxCursor 13 pw 26
-              icGlyph sf.label isAct (hov == some sid) 0 activeBg hoverBg
-              (if isAct then pal.border else 0) pal.fgMuted pal.fgStrong pal.accent 11
-      pxCursor := pxCursor + pw + 5
+      b ← drawPill b (if isAct then rt.semiboldFont else rt.primaryFont) sid pxCursor 10 pw 26 sf.label
+            isAct (hov == some sid) 0 pal.rowActive pal.rowHover 0 pal.fgMuted pal.fgStrong 12 6
+      pxCursor := pxCursor + pw + 4
 
   -- Active recipe / tag filter chip (when selected and room permits)
-  if (!st.activeTag.isEmpty || !st.activeRecipe.isEmpty) && pxCursor + 120 < mainX + mainW - rightReserve then
+  if (!st.activeTag.isEmpty || !st.activeRecipe.isEmpty) && pxCursor + 116 < mainX + mainW - rightReserve then
     let chipLbl := if !st.activeTag.isEmpty then s!"#{st.activeTag} ×" else s!"{truncateStr st.activeRecipe 14} ×"
-    b ← drawButton b rt.monoFont idBtnClearFilter (pxCursor + 6) 13 116 26 chipLbl
-          (hov == some idBtnClearFilter) pal.surfaceElevated hoverBg pal.accent pal.accent 10 6
+    b ← drawButton b rt.monoFont idBtnClearFilter (pxCursor + 8) 10 110 26 chipLbl
+          (hov == some idBtnClearFilter) pal.pillFill pal.rowActive 0 pal.accent 10 6
 
-  -- Right toolbar buttons: Cmd+K, Focus, Theme, Sync
-  let rx := mainX + mainW - 16
-  b ← drawButton b rt.primaryFont idBtnSync (rx - 56) 13 56 26 (if st.syncBusy then "..." else "Sync")
-        (hov == some idBtnSync) pal.surface hoverBg pillBorder pal.fgStrong 11 6
-  let themeLbl := if st.theme == .dark then "Paper" else "Obsidian"
-  b ← drawButton b rt.primaryFont idBtnTheme (rx - 126) 13 64 26 themeLbl
-        (hov == some idBtnTheme) pal.surface hoverBg pillBorder pal.fgMuted 11 6
-  let focusLbl := if st.sidebarHidden then "Sidebar" else "Focus"
-  b ← drawButton b rt.primaryFont idBtnFocus (rx - 190) 13 58 26 focusLbl
-        (hov == some idBtnFocus) (if st.sidebarHidden then activeBg else pal.surface) hoverBg pillBorder
-        (if st.sidebarHidden then pal.fgStrong else pal.fgMuted) 11 6
-  b ← drawButton b rt.monoFont idBtnPalette (rx - 294) 13 98 26 "Search  ⌘K"
-        (hov == some idBtnPalette) pal.surface hoverBg pillBorder pal.fgMuted 11 6
+  -- Right quiet ghost icon controls (matching Orb's restrained header icons — crisp 16pt stroke)
+  let rx := mainX + mainW - 14
+  b := drawVectorIconButton b idBtnSync (rx - 28) 10 28 26 "refresh"
+        (hov == some idBtnSync) 0 pal.rowHover 0 (if st.syncBusy then pal.amber else pal.fgMuted) 15 6 16
+  let themeIcon := if st.theme == .dark then "sun" else "moon"
+  b := drawVectorIconButton b idBtnTheme (rx - 60) 10 28 26 themeIcon
+        (hov == some idBtnTheme) 0 pal.rowHover 0 pal.fgMuted 15 6 16
+  if st.sidebarHidden then
+    b := drawVectorIconButton b idBtnPalette (rx - 92) 10 28 26 "search"
+          (hov == some idBtnPalette) 0 pal.rowHover 0 pal.fgMuted 15 6 16
 
   -- ===========================================================================
   -- 3. MAIN CANVAS BODY (Justified Grid with Michelangelus Month Headers OR Sync View)
   -- ===========================================================================
-  let mut scrollRegions : List Runtime.ScrollRegion := []
-  let padX : Int := 20
+  let padX : Int := 22
   let bodyX := mainX + padX
-  let bodyY := topH + 12
+  let bodyY := topH + 10
   let bodyW := max 180 (mainW - 2 * padX)
   let bodyH := max 120 (vh - bodyY - 12)
 
   if st.navSection == .sync then
-    -- B2 Archive, Hub CRDT & Offline Favorites Vault dashboard
     let cardW := min 740 bodyW
     b ← drawText b headFont 22 bodyX (bodyY + 26) pal.fgStrong "Backblaze B2 & Favorites Vault"
     b ← drawText b rt.primaryFont 12 bodyX (bodyY + 48) pal.fgMuted
@@ -511,7 +1138,6 @@ def buildFrame (rt : Runtime.RuntimeState FolioState) (fonts : ExtraFonts) :
           (if st.syncBusy then "Syncing..." else "Sync Now")
           (hov == some idBtnSyncNowBig) primaryBtnBg primaryBtnHov 0 primaryBtnFg 12 7
 
-    -- Metrics strip (`Lilex` monospace)
     let mY := c1Y + 170
     let boxW := (cardW - 24) / 3
     b := pushQuad b bodyX mY boxW 86 pal.surface 10 1 pal.border
@@ -554,16 +1180,16 @@ def buildFrame (rt : Runtime.RuntimeState FolioState) (fonts : ExtraFonts) :
 
       b := { b with prims := b.prims.push (.clipPush (devRect sc bodyX bodyY bodyW bodyH)) }
 
-      -- Month headers (`Michelangelus` editorial serif)
+      -- Month headers (`Michelangelus` editorial serif + exact measured advance so count never collides!)
       for hdr in gridRes.headers do
         let hy : Int := bodyY + (hdr.y : Int) - scrollPx
         if hy + 40 >= bodyY && hy <= bodyY + bodyH + 20 then
-          b ← drawText b headFont 20 bodyX (hy + 26) pal.fgStrong hdr.label
+          let (bNext, advW) ← drawTextAdv b headFont 20 bodyX (hy + 26) pal.fgStrong hdr.label
+          b := bNext
           let countTxt := if hdr.count == 1 then "1 photo" else s!"{hdr.count} photos"
-          let labelEstW : Int := (hdr.label.length : Int) * 10 + 18
-          b ← drawText b rt.monoFont 10 (bodyX + labelEstW) (hy + 25) pal.fgSubtle countTxt "tnum"
+          b ← drawText b rt.monoFont 10 (bodyX + advW + 12) (hy + 25) pal.fgSubtle countTxt "tnum"
 
-      -- Placed justified photo tiles (O(1) array indexing for 120 Hz scroll)
+      -- Placed justified photo tiles with aspect-preserving crop + exact `gridHitShas` mapping
       let visArr := vis.toArray
       for p in gridRes.tiles do
         let tx : Int := bodyX + (p.x : Int)
@@ -571,30 +1197,32 @@ def buildFrame (rt : Runtime.RuntimeState FolioState) (fonts : ExtraFonts) :
         let tw : Int := p.w
         let th : Int := p.h
         if ty + th >= bodyY - 24 && ty <= bodyY + bodyH + 24 then
-          let tileOpt := visArr[p.tileIdx]?
-          let tileEnt : EntityId := idTileBase + p.tileIdx
-          let isHov := hov == some tileEnt
+          if let some t := visArr[p.tileIdx]? then
+            let hitIdx := gridHitShas.size
+            let tileEnt : EntityId := idTileBase + hitIdx
+            let isHov := hov == some tileEnt
 
-          match tileOpt.bind (·.texId) with
-          | some texIdx =>
-            b := { b with prims := b.prims.push (.image texIdx ⟨0, 0, 0, 0⟩ (devRect sc tx ty tw th) (pxN sc pal.photoCornerPx)) }
-          | none =>
-            b := pushQuad b tx ty tw th pal.surfaceElevated pal.photoCornerPx 1 pal.border
+            match resolveTileTex resolveTex t with
+            | some texIdx =>
+              let srcCrop := aspectCropSrc b.ac texIdx tw th
+              b := { b with prims := b.prims.push (.image texIdx srcCrop (devRect sc tx ty tw th) (pxN sc pal.photoCornerPx)) }
+            | none =>
+              b := pushQuad b tx ty tw th pal.surfaceElevated pal.photoCornerPx 1 pal.border
 
-          if isHov then
-            b := pushQuad b tx ty tw th 0 pal.photoCornerPx 1 pal.fgStrong
+            if isHov then
+              b := pushQuad b tx ty tw th 0 pal.photoCornerPx 1 0xFFFFFF99
 
-          -- Clipped hit target
-          let hitY0 := max bodyY ty
-          let hitY1 := min (bodyY + bodyH) (ty + th)
-          if hitY1 > hitY0 then
-            b := pushHit b tileEnt tx hitY0 tw (hitY1 - hitY0)
+            -- Clipped hit target paired 1-to-1 with `gridHitShas[hitIdx] = t.sha256`
+            let hitY0 := max bodyY ty
+            let hitY1 := min (bodyY + bodyH) (ty + th)
+            if hitY1 > hitY0 then
+              b := pushHit b tileEnt tx hitY0 tw (hitY1 - hitY0)
+              gridHitShas := gridHitShas.push t.sha256
 
-          if let some t := tileOpt then
-            -- Subtle coral-rose Favorite heart badge (top-left, matches Android Monolith UI)
+            -- Subtle Favorite glass heart badge (top-left)
             if t.favorite then
-              b := pushQuad b (tx + 8) (ty + 8) 22 22 0x161413C8 11 1 0xEAE5DC38
-              b ← drawText b fonts.faSolid 10 (tx + 14) (ty + 22) pal.rose "\uF004"
+              b := pushQuad b (tx + 8) (ty + 8) 22 22 0x101013B8 11 1 0xFFFFFF22
+              b := { b with prims := b.prims.push (.image slotGlassHeart ⟨0, 0, 0, 0⟩ (devRect sc (tx + 12) (ty + 12) 14 14) 0) }
 
             -- Optional edited indicator pill (rotation/crop)
             if t.hasEdits then
@@ -609,7 +1237,7 @@ def buildFrame (rt : Runtime.RuntimeState FolioState) (fonts : ExtraFonts) :
               b := pushQuad b (tx + tw - 16) (ty + 12) 6 6 pal.good 3
 
             -- Bottom film/stem caption on hover or when placeholder
-            if isHov || t.texId.isNone then
+            if isHov || (resolveTileTex resolveTex t).isNone then
               b := pushQuad b tx (ty + th - 26) tw 26 0x0B0B0CD4 0
               let maxChars := max 8 ((tw.toNat - 14) / 7)
               let capRaw :=
@@ -627,361 +1255,7 @@ def buildFrame (rt : Runtime.RuntimeState FolioState) (fonts : ExtraFonts) :
         b := pushQuad b (bodyX + bodyW + 6) barY 4 barH pal.fgSubtle 2
 
   -- ===========================================================================
-  -- 4. `#0B0B0C` PURE DARKROOM FULLSCREEN LIGHTBOX (Apple Preview & Photos Glass HUD)
-  -- ===========================================================================
-  if let some sha := st.viewerSha then
-    let curTile := findTileBySha st.tiles sha
-    let visForViewer := visibleTiles st
-    let visArrV := visForViewer.toArray
-    let curIdxOpt : Option Nat :=
-      let rec findI (xs : List PhotoTile) (i : Nat) : Option Nat :=
-        match xs with
-        | [] => none
-        | x :: rest => if x.sha256 == sha then some i else findI rest (i + 1)
-      findI visForViewer 0
-    let drBg := pal.darkroom -- 0x0B0B0CFF
-    let drBtnBg : Color := 0x1D1D20FF
-    let drBtnHov : Color := 0x2B2B30FF
-    let drBorder : Color := 0x2F2F34FF
-    let drFg : Color := 0xF4F4F5FF
-    let drMuted : Color := 0xA1A1AAFF
-    let glassBg : Color := 0x121215C4
-    let glassHov : Color := 0x29292EE6
-    let glassBorder : Color := 0xEAE5DC3C
-    let glassActBg : Color := 0x223246E0
-    let glassFavBg : Color := 0x3C1A23E0
-
-    b := pushQuad b 0 0 vw vh drBg 0
-
-    let texToUse := st.viewerTexId.orElse (fun _ => curTile.bind (·.texId))
-    let (natW, natH) : Nat × Nat :=
-      match texToUse.bind (fun idx => b.ac.images[idx]?) with
-      | some im => (max 1 im.width, max 1 im.height)
-      | none => match curTile with
-        | some t => t.effectiveDims
-        | none => (3, 2)
-    let g := computeLightboxGeom vw vh st.inspectorOpen st.cropActive natW natH
-      st.viewerZoomPct st.viewerPanX st.viewerPanY
-    let stageW := g.stageW
-    let inspW := g.inspW
-    let drawW := g.drawW
-    let drawH := g.drawH
-    let imgX := g.imgX
-    let imgY := g.imgY
-
-    b := { b with prims := b.prims.push (.clipPush (devRect sc 0 0 stageW vh)) }
-    match texToUse with
-    | some tid =>
-      b := { b with prims := b.prims.push (.image tid ⟨0, 0, 0, 0⟩ (devRect sc imgX imgY drawW drawH) (pxN sc pal.photoCornerPx)) }
-      -- Subtle 1px darkroom hairline so dark edges never melt into #0B0B0C
-      b := pushQuad b imgX imgY drawW drawH 0 pal.photoCornerPx 1 0xFFFFFF1A
-    | none =>
-      b := pushQuad b imgX imgY drawW drawH 0x161618FF 4 1 drBorder
-      b ← drawText b rt.monoFont 12 (imgX + 20) (imgY + drawH / 2) drMuted "Rendering full-resolution photo..."
-
-    -- Interactive rule-of-thirds crop overlay (`Shift+C`, draggable corners + box move)
-    if st.cropActive then
-      let cb := st.cropBox.clamp
-      let cropX := imgX + (drawW * (cb.xM : Int)) / 1000
-      let cropY := imgY + (drawH * (cb.yM : Int)) / 1000
-      let cropW := max 24 ((drawW * (cb.wM : Int)) / 1000)
-      let cropH := max 24 ((drawH * (cb.hM : Int)) / 1000)
-      let maskCol : Color := 0x000000AC
-      if cropY > imgY then
-        b := pushQuad b imgX imgY drawW (cropY - imgY) maskCol 0
-      if cropY + cropH < imgY + drawH then
-        b := pushQuad b imgX (cropY + cropH) drawW ((imgY + drawH) - (cropY + cropH)) maskCol 0
-      if cropX > imgX then
-        b := pushQuad b imgX cropY (cropX - imgX) cropH maskCol 0
-      if cropX + cropW < imgX + drawW then
-        b := pushQuad b (cropX + cropW) cropY ((imgX + drawW) - (cropX + cropW)) cropH maskCol 0
-      -- Crisp outer crop border + rule-of-thirds lines
-      b := pushQuad b cropX cropY cropW cropH 0 0 1 0xFFFFFFE6
-      let thirdCol : Color := 0xFFFFFF58
-      b := pushQuad b (cropX + cropW / 3) cropY 1 cropH thirdCol 0
-      b := pushQuad b (cropX + (cropW * 2) / 3) cropY 1 cropH thirdCol 0
-      b := pushQuad b cropX (cropY + cropH / 3) cropW 1 thirdCol 0
-      b := pushQuad b cropX (cropY + (cropH * 2) / 3) cropW 1 thirdCol 0
-      -- macOS Preview style L-bracket corner handles
-      let arm : Int := 16
-      let thk : Int := 3
-      let hCol : Color := 0xFFFFFFFF
-      -- Top-left
-      b := pushQuad b (cropX - 1) (cropY - 1) arm thk hCol 1
-      b := pushQuad b (cropX - 1) (cropY - 1) thk arm hCol 1
-      -- Top-right
-      b := pushQuad b (cropX + cropW - arm + 1) (cropY - 1) arm thk hCol 1
-      b := pushQuad b (cropX + cropW - thk + 1) (cropY - 1) thk arm hCol 1
-      -- Bottom-left
-      b := pushQuad b (cropX - 1) (cropY + cropH - thk + 1) arm thk hCol 1
-      b := pushQuad b (cropX - 1) (cropY + cropH - arm + 1) thk arm hCol 1
-      -- Bottom-right
-      b := pushQuad b (cropX + cropW - arm + 1) (cropY + cropH - thk + 1) arm thk hCol 1
-      b := pushQuad b (cropX + cropW - thk + 1) (cropY + cropH - arm + 1) thk arm hCol 1
-
-    b := { b with prims := b.prims.push .clipPop }
-
-    let showHud := st.hudVisible || st.cropActive
-    if showHud then
-      -- Top-left floating frosted title pill + optional inline EXIF shooting telemetry pill
-      let vTitle := match curTile with
-        | some t =>
-          let extra := if !t.recipeFilm.isEmpty then s!" · {t.recipeFilm}" else if !t.cameraModel.isEmpty then s!" · {t.cameraModel}" else ""
-          truncateStr (t.stem ++ extra) 30
-        | none => "Darkroom"
-      let counterTxt := match curIdxOpt with
-        | some i => s!"{i + 1}/{visForViewer.length}"
-        | none => ""
-      let titleEstW : Int := (vTitle.length : Int) * 7 + (if counterTxt.isEmpty then 0 else (counterTxt.length : Int) * 6 + 14) + 28
-      let titlePillW : Int := min (max 120 titleEstW) (max 140 (stageW - 140))
-      b := pushGlassPill b 16 14 titlePillW 34 glassBg glassBorder 17
-      b ← drawText b rt.semiboldFont 12 30 35 drFg vTitle
-      if !counterTxt.isEmpty && titlePillW > 160 then
-        let cntW : Int := (counterTxt.length : Int) * 6 + 12
-        b ← drawText b rt.monoFont 10 (16 + titlePillW - cntW - 2) 35 drMuted counterTxt "tnum"
-
-      -- Quick-peek inline EXIF telemetry pill (when Inspector drawer is closed)
-      if !st.inspectorOpen then
-        if let some t := curTile then
-          let isoStr := if t.iso > 0 then s!"ISO {t.iso}" else ""
-          let exifParts := [t.focalLength, t.aperture, t.shutter, isoStr].filter (fun s => !s.isEmpty)
-          if !exifParts.isEmpty then
-            let exifTxt := String.intercalate " · " exifParts
-            let exifW : Int := min (max 96 ((exifTxt.length : Int) * 6 + 24)) (max 120 (stageW - 160))
-            if 16 + titlePillW + 8 + exifW < stageW - 110 then
-              b := pushGlassPill b (16 + titlePillW + 8) 14 exifW 34 glassBg glassBorder 17
-              b ← drawText b rt.monoFont 10 (16 + titlePillW + 20) 35 drMuted exifTxt "tnum"
-            else
-              b := pushGlassPill b 16 54 exifW 26 glassBg glassBorder 13
-              b ← drawText b rt.monoFont 10 28 71 drMuted exifTxt "tnum"
-
-      -- Top-right floating circular Close pill (and Zoom % reset pill when zoomed)
-      let closeX := stageW - 16 - 34
-      b := { b with prims := b.prims.push (.shadow (devRect sc closeX 14 34 34) 0x0000005C (pxN sc 17) (max 1 (pxN sc 10))) }
-      b ← drawIconButton b fonts.faSolid idViewerClose closeX 14 34 34 "\uF00D"
-            (hov == some idViewerClose) glassBg glassHov glassBorder drFg 13 17
-      if st.viewerZoomPct != 100 then
-        b := { b with prims := b.prims.push (.shadow (devRect sc (closeX - 62) 14 54 34) 0x0000005C (pxN sc 17) (max 1 (pxN sc 10))) }
-        b ← drawButton b rt.monoFont idViewerZoomReset (closeX - 62) 14 54 34 s!"{st.viewerZoomPct}%"
-              (hov == some idViewerZoomReset) glassBg glassHov glassBorder pal.accent 10 17
-
-      -- Left & right edge floating Prev / Next circular glass chevrons
-      if visForViewer.length > 1 then
-        let navY := (vh - 38) / 2
-        b := { b with prims := b.prims.push (.shadow (devRect sc 16 navY 38 38) 0x0000005C (pxN sc 19) (max 1 (pxN sc 10))) }
-        b ← drawIconButton b fonts.faSolid idViewerPrev 16 navY 38 38 "\uF053"
-              (hov == some idViewerPrev) glassBg glassHov glassBorder drFg 13 19 2
-        b := { b with prims := b.prims.push (.shadow (devRect sc (stageW - 16 - 38) navY 38 38) 0x0000005C (pxN sc 19) (max 1 (pxN sc 10))) }
-        b ← drawIconButton b fonts.faSolid idViewerNext (stageW - 16 - 38) navY 38 38 "\uF054"
-              (hov == some idViewerNext) glassBg glassHov glassBorder drFg 13 19 3
-
-      -- Floating Bottom-Center Overlay: Crop Presets Bar OR (Filmstrip Scrubber + Apple Action Dock)
-      if st.cropActive then
-        let barW : Int := 404
-        let barH : Int := 42
-        let barX := (stageW - barW) / 2
-        let barY := vh - barH - 18
-        b := pushGlassPill b barX barY barW barH 0x131214D4 glassBorder 21
-        b ← drawPill b rt.monoFont idCropFree (barX + 12) (barY + 7) 52 28 "Free"
-              (st.cropPreset == .free) (hov == some idCropFree) drBtnBg glassActBg drBtnHov glassBorder drMuted pal.accent 11
-        b ← drawPill b rt.monoFont idCrop3x2 (barX + 70) (barY + 7) 46 28 "3:2"
-              (st.cropPreset == .ratio3x2) (hov == some idCrop3x2) drBtnBg glassActBg drBtnHov glassBorder drMuted pal.accent 11
-        b ← drawPill b rt.monoFont idCrop4x5 (barX + 122) (barY + 7) 46 28 "4:5"
-              (st.cropPreset == .ratio4x5) (hov == some idCrop4x5) drBtnBg glassActBg drBtnHov glassBorder drMuted pal.accent 11
-        b ← drawPill b rt.monoFont idCrop1x1 (barX + 174) (barY + 7) 46 28 "1:1"
-              (st.cropPreset == .ratio1x1) (hov == some idCrop1x1) drBtnBg glassActBg drBtnHov glassBorder drMuted pal.accent 11
-        b ← drawButton b rt.primaryFont idCropReset (barX + 234) (barY + 7) 68 28 "Reset"
-              (hov == some idCropReset) drBtnBg drBtnHov glassBorder drMuted 11 14
-        b ← drawButton b rt.semiboldFont idCropSave (barX + 310) (barY + 7) 80 28 "Save"
-              (hov == some idCropSave) pal.good 0x22B482FF 0 0xFFFFFFFF 11 14
-      else
-        let dockW : Int := 332
-        let dockH : Int := 42
-        let dockX := (stageW - dockW) / 2
-        let dockY := vh - dockH - 18
-        let btnY := dockY + 6
-
-        -- Apple Photos floating Filmstrip Scrubber right above the action dock
-        if let some curIdx := curIdxOpt then
-          if visArrV.size > 1 && stageW >= 420 && vh >= 480 then
-            let halfWin : Nat := 4
-            let startIdx : Nat := if curIdx >= halfWin then curIdx - halfWin else 0
-            let endIdx : Nat := min visArrV.size (startIdx + 9)
-            let startIdx := if endIdx - startIdx < 9 && endIdx >= 9 then endIdx - 9 else startIdx
-            let count := endIdx - startIdx
-            if count > 1 then
-              let thumbW : Int := 38
-              let thumbH : Int := 26
-              let curW : Int := 46
-              let curH : Int := 32
-              let gap : Int := 5
-              let stripInnerW : Int := ((count - 1 : Nat) : Int) * (thumbW + gap) + curW
-              let stripW : Int := stripInnerW + 18
-              let stripH : Int := 44
-              let stripX := (stageW - stripW) / 2
-              let stripY := dockY - stripH - 8
-              b := pushGlassPill b stripX stripY stripW stripH glassBg glassBorder 14
-              let mut fx := stripX + 9
-              for k in [0:count] do
-                let tidx := startIdx + k
-                let isCur := tidx == curIdx
-                let fw := if isCur then curW else thumbW
-                let fh := if isCur then curH else thumbH
-                let fy := stripY + (stripH - fh) / 2
-                let fid : EntityId := idFilmstripBase + k
-                let isFHov := hov == some fid
-                if let some ft := visArrV[tidx]? then
-                  match ft.texId with
-                  | some tslot =>
-                    b := { b with prims := b.prims.push (.image tslot ⟨0, 0, 0, 0⟩ (devRect sc fx fy fw fh) (pxN sc 4)) }
-                  | none =>
-                    b := pushQuad b fx fy fw fh 0x242428FF 4
-                  if isCur then
-                    b := pushQuad b fx fy fw fh 0 4 2 0xFFFFFFFF
-                  else if isFHov then
-                    b := pushQuad b fx fy fw fh 0 4 1 pal.accent
-                  else
-                    b := pushQuad b fx fy fw fh 0 4 1 0xFFFFFF28
-                  b := pushHit b fid fx fy fw fh
-                fx := fx + fw + gap
-
-        -- Bottom floating frosted action dock
-        b := pushGlassPill b dockX dockY dockW dockH glassBg glassBorder 21
-        let isFav := curTile.map (·.favorite) |>.getD false
-        let favFont := if isFav then fonts.faSolid else fonts.faRegular
-        let mut dx := dockX + 8
-        b ← drawIconButton b favFont idViewerFavorite dx btnY 36 30 "\uF004"
-              (hov == some idViewerFavorite) (if isFav then glassFavBg else 0) glassHov
-              (if isFav then pal.rose else 0) (if isFav then pal.rose else drFg) 13 15
-        dx := dx + 42
-        b := pushQuad b dx (dockY + 12) 1 18 0xEAE5DC26 0
-        dx := dx + 7
-        b ← drawIconButton b fonts.faSolid idViewerRotateCcw dx btnY 32 30 "\uF2EA"
-              (hov == some idViewerRotateCcw) 0 glassHov 0 drFg 12 15
-        dx := dx + 34
-        b ← drawIconButton b fonts.faSolid idViewerRotateCw dx btnY 32 30 "\uF2F9"
-              (hov == some idViewerRotateCw) 0 glassHov 0 drFg 12 15
-        dx := dx + 36
-        b ← drawIconTextButton b fonts.faSolid rt.primaryFont idViewerCrop dx btnY 62 30 "\uF125" "Crop"
-              (hov == some idViewerCrop) (if st.cropActive then glassActBg else 0) glassHov
-              (if st.cropActive then pal.accent else 0) (if st.cropActive then pal.accent else drFg)
-              (if st.cropActive then pal.accent else drFg) 11 11 15
-        dx := dx + 68
-        b := pushQuad b dx (dockY + 12) 1 18 0xEAE5DC26 0
-        dx := dx + 7
-        b ← drawIconTextButton b fonts.faSolid rt.primaryFont idViewerInspector dx btnY 58 30 "\uF05A" "Info"
-              (hov == some idViewerInspector) (if st.inspectorOpen then glassActBg else 0) glassHov
-              (if st.inspectorOpen then pal.accent else 0) (if st.inspectorOpen then pal.accent else drFg)
-              (if st.inspectorOpen then pal.accent else drFg) 11 11 15
-        dx := dx + 62
-        b ← drawIconTextButton b fonts.faSolid rt.primaryFont idViewerCopy dx btnY 64 30 "\uF0C5" "Copy"
-              (hov == some idViewerCopy) 0 glassHov 0 drFg drFg 11 11 15
-
-    -- macOS Preview style Mini Zoom Navigator Inset (bottom-right when zoomed > 125%)
-    if st.viewerZoomPct > 125 && !st.cropActive && stageW >= 540 then
-      let navMaxW : Int := 116
-      let navMaxH : Int := 78
-      let navFitH : Int := (navMaxW * (natH : Int)) / (max 1 natW : Int)
-      let (nw, nh) :=
-        if navFitH <= navMaxH then (navMaxW, max 32 navFitH)
-        else (max 32 ((navMaxH * (natW : Int)) / (max 1 natH : Int)), navMaxH)
-      let pad : Int := 6
-      let boxW := nw + pad * 2
-      let boxH := nh + pad * 2
-      let bx := stageW - boxW - 16
-      let by_ := vh - boxH - 18
-      b := pushGlassPill b bx by_ boxW boxH glassBg glassBorder 10
-      let tx := bx + pad
-      let ty := by_ + pad
-      if let some tid := texToUse then
-        b := { b with prims := b.prims.push (.image tid ⟨0, 0, 0, 0⟩ (devRect sc tx ty nw nh) (pxN sc 4)) }
-      -- Compute visible viewport box inside the image
-      let visX0 := clampInt 0 drawW (-imgX)
-      let visY0 := clampInt 0 drawH (-imgY)
-      let visX1 := clampInt 0 drawW (stageW - imgX)
-      let visY1 := clampInt 0 drawH (vh - imgY)
-      let rx := tx + (visX0 * nw) / max 1 drawW
-      let ry := ty + (visY0 * nh) / max 1 drawH
-      let rw := max 8 (((visX1 - visX0) * nw) / max 1 drawW)
-      let rh := max 8 (((visY1 - visY0) * nh) / max 1 drawH)
-      b := pushQuad b rx ry rw rh 0xFFFFFF1C 2 1 pal.accent
-
-    -- Right-side EXIF + Fuji Recipe + B2 Provenance Inspector Drawer (`Lilex`)
-    if inspW > 0 then
-      let ix := stageW
-      b := pushRRect b ix 0 inspW vh 0x131315FF 0 0 0 1 drBorder
-      let mut ry : Int := 28
-      b ← drawText b rt.primaryFont 10 (ix + 18) ry drMuted "EXIF & OPTICS"
-      ry := ry + 22
-      if let some t := curTile then
-        let exifRows : List (String × String) :=
-          [ ("Camera", if t.cameraModel.isEmpty then t.source else s!"{t.cameraMake} {t.cameraModel}".trimAscii.toString)
-          , ("Lens / Exposure",
-              let parts := [t.focalLength, t.aperture, t.shutter].filter (fun s => !s.isEmpty)
-              if parts.isEmpty then "—" else String.intercalate " · " parts)
-          , ("ISO", if t.iso > 0 then s!"ISO {t.iso}" else "—")
-          , ("Dimensions", s!"{t.widthPx} × {t.heightPx}")
-          , ("File Size", formatBytes t.sizeBytes)
-          , ("Captured", formatMonthHeader t.monthKey)
-          ]
-        for (k, v) in exifRows do
-          b ← drawText b rt.primaryFont 11 (ix + 18) ry drMuted k
-          b ← drawText b rt.monoFont 11 (ix + 126) ry drFg (truncateStr v 22) "tnum"
-          ry := ry + 21
-
-        -- Fuji Recipe MakerNote section
-        ry := ry + 10
-        b := pushQuad b (ix + 18) ry (inspW - 36) 1 drBorder
-        ry := ry + 22
-        b ← drawText b rt.primaryFont 10 (ix + 18) ry drMuted "FUJIFILM RECIPE"
-        ry := ry + 22
-        if let some rec := t.recipe then
-          let recRows : List (String × String) :=
-            [ ("Film Sim", rec.film)
-            , ("Dynamic Range", if rec.dynamicRange.isEmpty then "—" else rec.dynamicRange)
-            , ("Tone (H / S)", s!"{formatTone rec.highlightTone} / {formatTone rec.shadowTone}")
-            , ("Color / Sharp", s!"{formatTone rec.color} / {formatTone rec.sharpness}")
-            , ("Grain", if rec.grainEffect.isEmpty then "Off" else rec.grainEffect)
-            ]
-          for (k, v) in recRows do
-            b ← drawText b rt.primaryFont 11 (ix + 18) ry drMuted k
-            b ← drawText b rt.monoFont 11 (ix + 126) ry pal.amber (truncateStr v 22)
-            ry := ry + 21
-        else
-          let filmLbl := if t.recipeFilm.isEmpty then "No MakerNote recipe" else t.recipeFilm
-          b ← drawText b rt.monoFont 11 (ix + 18) ry drMuted filmLbl
-          ry := ry + 22
-
-        -- B2 Provenance & Edit State section
-        ry := ry + 10
-        b := pushQuad b (ix + 18) ry (inspW - 36) 1 drBorder
-        ry := ry + 22
-        b ← drawText b rt.primaryFont 10 (ix + 18) ry drMuted "B2 PROVENANCE & EDITS"
-        ry := ry + 22
-        let provRows : List (String × String) :=
-          [ ("Source", t.source)
-          , ("B2 Archive", if t.archivedB2 then "Verified in B2" else "Pending upload")
-          , ("Offline Vault", if t.pinnedOffline then "Pinned locally" else "On-demand cache")
-          , ("SHA-256", truncateStr t.sha256 16)
-          , ("B2 Key", truncateStr (if t.b2OriginalKey.isEmpty then "—" else t.b2OriginalKey) 22)
-          , ("Rotation", s!"{t.rotateCw % 360}° CW")
-          , ("Crop", match t.crop with | some c => s!"{c.wM / 10}%×{c.hM / 10}%" | none => "Full frame")
-          ]
-        for (k, v) in provRows do
-          if ry < vh - 58 then
-            b ← drawText b rt.primaryFont 11 (ix + 18) ry drMuted k
-            let vCol := if k == "B2 Archive" && t.archivedB2 then pal.good else drFg
-            b ← drawText b rt.monoFont 11 (ix + 126) ry vCol (truncateStr v 22) "tnum"
-            ry := ry + 21
-
-        -- Tags list
-        if ry < vh - 36 then
-          ry := ry + 8
-          let tagsStr := if t.tags.isEmpty then "No tags (press #Tag)" else String.intercalate "  " (t.tags.map (s!"#{·}"))
-          b ← drawText b rt.monoFont 11 (ix + 18) ry pal.accent (truncateStr tagsStr 34)
-
-  -- ===========================================================================
-  -- 5. COMMAND PALETTE OVERLAY (`Cmd/Ctrl+K`, with real backdropBlur!)
+  -- 4. COMMAND PALETTE OVERLAY (`Cmd/Ctrl+K`, with backdropBlur)
   -- ===========================================================================
   if st.paletteOpen then
     b := { b with prims := b.prims.push (.backdropBlur 6) }
@@ -993,7 +1267,7 @@ def buildFrame (rt : Runtime.RuntimeState FolioState) (fonts : ExtraFonts) :
     let py0 := max 48 ((vh - ph) / 3)
     b := pushQuad b px0 py0 pw ph pal.surface 12 1 pal.border
     b ← drawText b headFont 16 (px0 + 18) (py0 + 28) pal.fgStrong "Command Palette"
-    b ← drawText b rt.monoFont 10 (px0 + pw - 52) (py0 + 26) pal.fgSubtle "Esc"
+    b ← drawText b rt.monoFont 10 (px0 + pw - 42) (py0 + 26) pal.fgSubtle "Esc"
     b := pushQuad b px0 (py0 + 42) pw 1 pal.border
     let mut ay := py0 + 50
     let mut idx := 0
@@ -1002,7 +1276,7 @@ def buildFrame (rt : Runtime.RuntimeState FolioState) (fonts : ExtraFonts) :
         let aid := idPaletteActionBase + idx
         let isHov := hov == some aid
         if isHov then
-          b := pushQuad b (px0 + 10) ay (pw - 20) 30 hoverBg 6
+          b := pushQuad b (px0 + 10) ay (pw - 20) 30 pal.rowHover 6
         b := pushHit b aid (px0 + 10) ay (pw - 20) 30
         b ← drawText b rt.primaryFont 12 (px0 + 20) (ay + 19) pal.fgStrong label
         if !shortcut.isEmpty then
@@ -1011,34 +1285,11 @@ def buildFrame (rt : Runtime.RuntimeState FolioState) (fonts : ExtraFonts) :
         ay := ay + 31
       idx := idx + 1
 
-  -- ===========================================================================
-  -- 6. QUICK TAG PROMPT OVERLAY
-  -- ===========================================================================
-  if st.tagPromptOpen then
-    b := pushQuad b 0 0 vw vh 0x00000088 0
-    b := pushHit b idTagBackdrop 0 0 vw vh
-    let tw : Int := min 420 (vw - 64)
-    let th : Int := 180
-    let tx0 := (vw - tw) / 2
-    let ty0 := (vh - th) / 2
-    b := pushQuad b tx0 ty0 tw th pal.surface 12 1 pal.border
-    b ← drawText b headFont 16 (tx0 + 18) (ty0 + 28) pal.fgStrong "Add Tag"
-    b ← drawText b rt.monoFont 10 (tx0 + tw - 52) (ty0 + 26) pal.fgSubtle "Esc"
-    b ← drawText b rt.primaryFont 11 (tx0 + 18) (ty0 + 50) pal.fgMuted "Click a tag below to apply it to the active photo:"
-    let mut chipX := tx0 + 18
-    let mut chipY := ty0 + 68
-    let mut qIdx := 0
-    for tg in quickTagChoices do
-      let cw : Int := max 68 ((tg.length : Int) * 8 + 26)
-      if chipX + cw > tx0 + tw - 16 then
-        chipX := tx0 + 18
-        chipY := chipY + 34
-      let qid := idQuickTagBase + qIdx
-      b ← drawButton b rt.monoFont qid chipX chipY cw 26 s!"#{tg}"
-            (hov == some qid) pal.surfaceElevated hoverBg pal.border pal.accent 11 6
-      chipX := chipX + cw + 8
-      qIdx := qIdx + 1
-
-  return ((b.ac, pal.bg, b.prims, b.hits.toList, b.focus.toList), scrollRegions)
+  return {
+    view := (b.ac, clearCol, b.prims, b.hits.toList, b.focus.toList)
+    scrollRegions := scrollRegions
+    gridHitShas := gridHitShas
+    filmstripHitShas := filmstripHitShas
+  }
 
 end FolioDesktop.Ui

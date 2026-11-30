@@ -326,6 +326,8 @@ impl FolioMobileCore {
             aperture: exif.aperture,
             shutter: exif.shutter,
             iso: exif.iso,
+            gps_lat: exif.gps_lat,
+            gps_lon: exif.gps_lon,
             recipe_film: exif.recipe.as_ref().map(|r| r.film.clone()),
             recipe: exif.recipe,
             stack_id: Some(stack_id_for(src, &month_key, &stem)),

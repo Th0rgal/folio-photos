@@ -19,8 +19,8 @@ namespace LeanUI.Vk
 
 open LeanUI.Swapchain
 
-/-- Staging buffer cap per in-flight frame slot (`4 MiB × 2 = 8 MiB` total). -/
-def stagingCapBytes : Nat := 4 * 1024 * 1024
+/-- Staging buffer cap per in-flight frame slot (`24 MiB × 2` total — fits a full Retina 2560×1664 frame in one zero-stall submission). -/
+def stagingCapBytes : Nat := 24 * 1024 * 1024
 
 /-- Outcome of a single Vulkan present call. -/
 inductive PresentOutcome where

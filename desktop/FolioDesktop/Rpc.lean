@@ -377,24 +377,79 @@ private def parseCrop (v : JsonVal) : Option CropBox :=
     if box.isFull then none else some box
   | _ => none
 
+/-- Parse a decimal JSON number string and round cleanly to at most 1 decimal place,
+stripping trailing `.0` (fixes raw `f32` serialization like `6.400000095367432` -> `6.4`). -/
+def formatCleanDecimal1 (raw : String) : String :=
+  let s := raw.trimAscii.toString
+  if s.isEmpty then ""
+  else
+    let neg := s.startsWith "-"
+    let body := if neg then (s.drop 1).toString else s
+    let parts := body.splitOn "."
+    match parts with
+    | [intPart] =>
+      match intPart.toNat? with
+      | some n => if neg && n > 0 then s!"-{n}" else toString n
+      | none => s
+    | intPart :: fracPart :: _ =>
+      match intPart.toNat? with
+      | none => s
+      | some n =>
+        let chars := fracPart.toList
+        let d1 : Nat := match chars[0]? with
+          | some c => if '0' ≤ c && c ≤ '9' then c.toNat - '0'.toNat else 0
+          | none => 0
+        let d2 : Nat := match chars[1]? with
+          | some c => if '0' ≤ c && c ≤ '9' then c.toNat - '0'.toNat else 0
+          | none => 0
+        let roundUp : Nat := if Nat.ble 5 d2 then 1 else 0
+        let tenths : Nat := n * 10 + d1 + roundUp
+        let whole := tenths / 10
+        let rem := tenths % 10
+        let sign := if neg && tenths > 0 then "-" else ""
+        if rem == 0 then s!"{sign}{whole}" else s!"{sign}{whole}.{rem}"
+    | _ => s
+
+/-- Parse a decimal degree string (e.g. `"-9.1394"`) into signed microdegrees (`-9139400`). -/
+def parseMicroDegStr (raw : String) : Option Int :=
+  let s := raw.trimAscii.toString
+  if s.isEmpty then none
+  else
+    let neg := s.startsWith "-"
+    let body := if neg then (s.drop 1).toString else s
+    let parts := body.splitOn "."
+    match parts with
+    | [intPart] =>
+      intPart.toNat?.map fun n =>
+        let mag : Int := (n : Int) * 1000000
+        if neg then -mag else mag
+    | intPart :: fracPart :: _ =>
+      intPart.toNat?.map fun n =>
+        let digits := (fracPart.toList.take 6).filter (fun c => c >= '0' && c <= '9')
+        let (fracVal, scale) := digits.foldl (init := (0, 1)) fun (acc, sc) c =>
+          (acc * 10 + (c.toNat - '0'.toNat), sc * 10)
+        let scaledFrac := (fracVal * 1000000) / scale
+        let mag : Int := (n : Int) * 1000000 + (scaledFrac : Int)
+        if neg then -mag else mag
+    | _ => none
+
+private def parseMicroDeg (v : Option JsonVal) : Option Int :=
+  match v with
+  | some (.num raw) => parseMicroDegStr raw
+  | _ => none
+
 private def formatFocalStr (v : Option JsonVal) : String :=
   match v with
   | some j =>
-    let raw := j.asNumStr
-    if raw.isEmpty then ""
-    else
-      let clean := if raw.endsWith ".0" then (raw.dropEnd 2).toString else raw
-      s!"{clean}mm"
+    let clean := formatCleanDecimal1 j.asNumStr
+    if clean.isEmpty then "" else s!"{clean}mm"
   | none => ""
 
 private def formatApertureStr (v : Option JsonVal) : String :=
   match v with
   | some j =>
-    let raw := j.asNumStr
-    if raw.isEmpty then ""
-    else
-      let clean := if raw.endsWith ".0" then (raw.dropEnd 2).toString else raw
-      s!"f/{clean}"
+    let clean := formatCleanDecimal1 j.asNumStr
+    if clean.isEmpty then "" else s!"f/{clean}"
   | none => ""
 
 private def parseAsset (v : JsonVal) (thumbPath : String := "") (thumbW thumbH : Nat := 0) : PhotoTile :=
@@ -406,6 +461,12 @@ private def parseAsset (v : JsonVal) (thumbPath : String := "") (thumbW thumbH :
   let recipeFilm :=
     let rf := v.getStr "recipe_film" ""
     if !rf.isEmpty then rf else recipeOpt.map (·.film) |>.getD ""
+  let rotCw := (v.getNat "rotate_cw" 0) % 360
+  let latM := parseMicroDeg (v.getField "gps_lat")
+  let lonM := parseMicroDeg (v.getField "gps_lon")
+  let locLabel := match latM, lonM with
+    | some la, some lo => lookupPlaceName la lo
+    | _, _ => ""
   { sha256 := v.getStr "sha256" ""
     stem := v.getStr "stem" ""
     ext := v.getStr "ext" "jpg"
@@ -413,8 +474,8 @@ private def parseAsset (v : JsonVal) (thumbPath : String := "") (thumbW thumbH :
     b2OriginalKey := v.getStr "b2_original_key" ""
     localPath := v.getStr "local_path" ""
     sizeBytes := v.getNat "size_bytes" 0
-    widthPx := max 1 (v.getNat "width" 6000)
-    heightPx := max 1 (v.getNat "height" 4000)
+    widthPx := v.getNat "width" 0
+    heightPx := v.getNat "height" 0
     capturedAt := v.getInt "captured_at" 0
     monthKey := let mk := v.getStr "month_key" "2026-11"; if mk.isEmpty then "2026-11" else mk
     cameraMake := v.getStr "camera_make" ""
@@ -423,18 +484,22 @@ private def parseAsset (v : JsonVal) (thumbPath : String := "") (thumbW thumbH :
     aperture := formatApertureStr (v.getField "aperture")
     shutter := v.getStr "shutter" ""
     iso := v.getNat "iso" 0
+    gpsLatMicro := latM
+    gpsLonMicro := lonM
+    locationLabel := locLabel
     recipeFilm := recipeFilm
     recipe := recipeOpt
     hasRawPair := v.getBool "has_raw_pair" false
     archivedB2 := v.getBool "archived_b2" false
     favorite := v.getBool "favorite" false
     pinnedOffline := !pinnedPath.isEmpty || v.getBool "pin_original" false
-    rotateCw := (v.getNat "rotate_cw" 0) % 360
+    rotateCw := rotCw
     crop := (v.getField "crop").bind parseCrop
     tags := tags
     thumbPath := thumbPath
     thumbW := thumbW
-    thumbH := thumbH }
+    thumbH := thumbH
+    thumbRotateCw := rotCw }
 
 def fetchStatus : IO (Except String StatusResponse) := do
   match ← runRpcRaw "status" "{}" with
@@ -534,9 +599,10 @@ def curatedDemoTiles : List PhotoTile :=
   [ { sha256 := "a1f49c01e8b24d77a01234567890abcdef0123456789abcdef01234567890001"
       stem := "DSCF4812", ext := "jpg", source := "fuji"
       b2OriginalKey := "pictures/fuji/2026-11/DSCF4812.JPG"
-      sizeBytes := 14280440, widthPx := 6240, heightPx := 4160, monthKey := "2026-11"
+      sizeBytes := 14280440, widthPx := 6240, heightPx := 4160, capturedAt := 1795799820, monthKey := "2026-11"
       cameraMake := "FUJIFILM", cameraModel := "X100VI"
       focalLength := "23mm", aperture := "f/2", shutter := "1/500s", iso := 320
+      gpsLatMicro := some 35003660, gpsLonMicro := some 135778550, locationLabel := "Kyoto, Japan"
       recipeFilm := "Classic Neg."
       recipe := some { film := "Classic Neg.", dynamicRange := "DR400", highlightTone := some (-1),
                        shadowTone := some 2, color := some 2, sharpness := some 0, grainEffect := "Weak / Small" }
@@ -545,9 +611,10 @@ def curatedDemoTiles : List PhotoTile :=
   , { sha256 := "a1f49c01e8b24d77a01234567890abcdef0123456789abcdef01234567890002"
       stem := "DSCF4819", ext := "jpg", source := "fuji"
       b2OriginalKey := "pictures/fuji/2026-11/DSCF4819.JPG"
-      sizeBytes := 12910120, widthPx := 4160, heightPx := 6240, monthKey := "2026-11"
+      sizeBytes := 12910120, widthPx := 4160, heightPx := 6240, capturedAt := 1795615920, monthKey := "2026-11"
       cameraMake := "FUJIFILM", cameraModel := "X100VI"
       focalLength := "23mm", aperture := "f/2.8", shutter := "1/250s", iso := 400
+      gpsLatMicro := some 35016900, gpsLonMicro := some 135671300, locationLabel := "Kyoto, Japan"
       recipeFilm := "Classic Chrome"
       recipe := some { film := "Classic Chrome", dynamicRange := "DR200", highlightTone := some (-2),
                        shadowTone := some 1, color := some 1, sharpness := some (-1), grainEffect := "Strong / Small" }
@@ -556,17 +623,19 @@ def curatedDemoTiles : List PhotoTile :=
   , { sha256 := "a1f49c01e8b24d77a01234567890abcdef0123456789abcdef01234567890003"
       stem := "PXL_20261118_1742", ext := "jpg", source := "phone"
       b2OriginalKey := "photos/originals/2026/2026-11/20261118_174209_a1f49c03.jpg"
-      sizeBytes := 5420310, widthPx := 4080, heightPx := 3072, monthKey := "2026-11"
+      sizeBytes := 5420310, widthPx := 4080, heightPx := 3072, capturedAt := 1795023729, monthKey := "2026-11"
       cameraMake := "Motorola", cameraModel := "Razr 60 Ultra"
       focalLength := "24mm", aperture := "f/1.7", shutter := "1/120s", iso := 200
+      gpsLatMicro := some 48858400, gpsLonMicro := some 2348800, locationLabel := "Paris, France"
       archivedB2 := true, favorite := false, pinnedOffline := false
       tags := ["street", "coffee"] }
   , { sha256 := "a1f49c01e8b24d77a01234567890abcdef0123456789abcdef01234567890004"
       stem := "DSCF4833", ext := "jpg", source := "fuji"
       b2OriginalKey := "pictures/fuji/2026-11/DSCF4833.JPG"
-      sizeBytes := 15110920, widthPx := 6240, heightPx := 3510, monthKey := "2026-11"
+      sizeBytes := 15110920, widthPx := 6240, heightPx := 3510, capturedAt := 1794673800, monthKey := "2026-11"
       cameraMake := "FUJIFILM", cameraModel := "X100VI"
-      focalLength := "23mm", aperture := "f/4", shutter := "1/1000s", iso := 160
+      focalLength := "23mm", aperture := "f/6.4", shutter := "1/2900s", iso := 500
+      gpsLatMicro := some 38713900, gpsLonMicro := some (-9139400), locationLabel := "Lisbon, Portugal"
       recipeFilm := "Reala Ace"
       recipe := some { film := "Reala Ace", dynamicRange := "DR400", highlightTone := some 0,
                        shadowTone := some 1, color := some 2, sharpness := some 1, grainEffect := "Off" }
@@ -575,17 +644,19 @@ def curatedDemoTiles : List PhotoTile :=
   , { sha256 := "a1f49c01e8b24d77a01234567890abcdef0123456789abcdef01234567890005"
       stem := "IMG_7824", ext := "heic", source := "icloud"
       b2OriginalKey := "photos/originals/2026/2026-11/20261109_091422_a1f49c05.heic"
-      sizeBytes := 4180200, widthPx := 4032, heightPx := 3024, monthKey := "2026-11"
+      sizeBytes := 4180200, widthPx := 4032, heightPx := 3024, capturedAt := 1794215662, monthKey := "2026-11"
       cameraMake := "Apple", cameraModel := "iPhone 16 Pro"
       focalLength := "24mm", aperture := "f/1.8", shutter := "1/640s", iso := 80
+      gpsLatMicro := some 40634000, gpsLonMicro := some 14602700, locationLabel := "Amalfi Coast, Italy"
       archivedB2 := true, favorite := true, pinnedOffline := true
       tags := ["coast", "portraits"] }
   , { sha256 := "a1f49c01e8b24d77a01234567890abcdef0123456789abcdef01234567890006"
       stem := "DSCF4690", ext := "jpg", source := "fuji"
       b2OriginalKey := "pictures/fuji/2026-10/DSCF4690.JPG"
-      sizeBytes := 13480100, widthPx := 6240, heightPx := 4160, monthKey := "2026-10"
+      sizeBytes := 13480100, widthPx := 6240, heightPx := 4160, capturedAt := 1792954800, monthKey := "2026-10"
       cameraMake := "FUJIFILM", cameraModel := "X100VI"
       focalLength := "23mm", aperture := "f/2", shutter := "1/60s", iso := 1600
+      gpsLatMicro := some 35659500, gpsLonMicro := some 139700400, locationLabel := "Tokyo, Japan"
       recipeFilm := "Acros + Ye"
       recipe := some { film := "Acros + Ye", dynamicRange := "DR200", highlightTone := some 1,
                        shadowTone := some 3, color := some 0, sharpness := some 1, grainEffect := "Strong / Large" }
@@ -594,25 +665,28 @@ def curatedDemoTiles : List PhotoTile :=
   , { sha256 := "a1f49c01e8b24d77a01234567890abcdef0123456789abcdef01234567890007"
       stem := "CR3_0914", ext := "jpg", source := "canon"
       b2OriginalKey := "pictures/canon/2026-10/CR3_0914.JPG"
-      sizeBytes := 18920400, widthPx := 6720, heightPx := 4480, monthKey := "2026-10"
+      sizeBytes := 18920400, widthPx := 6720, heightPx := 4480, capturedAt := 1792324800, monthKey := "2026-10"
       cameraMake := "Canon", cameraModel := "EOS R5"
       focalLength := "50mm", aperture := "f/1.4", shutter := "1/2000s", iso := 100
+      gpsLatMicro := some 47376900, gpsLonMicro := some 8541700, locationLabel := "Zurich, Switzerland"
       hasRawPair := true, archivedB2 := true, favorite := false, pinnedOffline := false
       tags := ["portraits", "architecture"] }
   , { sha256 := "a1f49c01e8b24d77a01234567890abcdef0123456789abcdef01234567890008"
       stem := "GP_20261012_AUTUMN", ext := "jpg", source := "google"
       b2OriginalKey := "photos/originals/2026/2026-10/20261012_163011_a1f49c08.jpg"
-      sizeBytes := 3890120, widthPx := 4000, heightPx := 3000, monthKey := "2026-10"
+      sizeBytes := 3890120, widthPx := 4000, heightPx := 3000, capturedAt := 1791822611, monthKey := "2026-10"
       cameraMake := "Google", cameraModel := "Pixel Archive"
       focalLength := "26mm", aperture := "f/1.9", shutter := "1/320s", iso := 125
+      gpsLatMicro := some 35011600, gpsLonMicro := some 135768100, locationLabel := "Kyoto, Japan"
       archivedB2 := true, favorite := false, pinnedOffline := false
       tags := ["landscape", "kyoto"] }
   , { sha256 := "a1f49c01e8b24d77a01234567890abcdef0123456789abcdef01234567890009"
       stem := "DSCF4512", ext := "jpg", source := "fuji"
       b2OriginalKey := "pictures/fuji/2026-09/DSCF4512.JPG"
-      sizeBytes := 14820010, widthPx := 6240, heightPx := 4160, monthKey := "2026-09"
+      sizeBytes := 14820010, widthPx := 6240, heightPx := 4160, capturedAt := 1789923600, monthKey := "2026-09"
       cameraMake := "FUJIFILM", cameraModel := "X100VI"
       focalLength := "23mm", aperture := "f/2.8", shutter := "1/800s", iso := 200
+      gpsLatMicro := some 38707100, gpsLonMicro := some (-9135500), locationLabel := "Lisbon, Portugal"
       recipeFilm := "Nostalgic Neg."
       recipe := some { film := "Nostalgic Neg.", dynamicRange := "DR400", highlightTone := some (-1),
                        shadowTone := some 1, color := some 3, sharpness := some (-1), grainEffect := "Weak / Small" }
@@ -621,9 +695,10 @@ def curatedDemoTiles : List PhotoTile :=
   , { sha256 := "a1f49c01e8b24d77a01234567890abcdef0123456789abcdef01234567890010"
       stem := "DSCF4504", ext := "jpg", source := "fuji"
       b2OriginalKey := "pictures/fuji/2026-09/DSCF4504.JPG"
-      sizeBytes := 13120840, widthPx := 4160, heightPx := 6240, monthKey := "2026-09"
+      sizeBytes := 13120840, widthPx := 4160, heightPx := 6240, capturedAt := 1789401600, monthKey := "2026-09"
       cameraMake := "FUJIFILM", cameraModel := "X100VI"
       focalLength := "23mm", aperture := "f/2", shutter := "1/400s", iso := 500
+      gpsLatMicro := some 48856600, gpsLonMicro := some 2352200, locationLabel := "Paris, France"
       recipeFilm := "Classic Chrome"
       recipe := some { film := "Classic Chrome", dynamicRange := "DR200", highlightTone := some (-2),
                        shadowTone := some 1, color := some 1, sharpness := some 0, grainEffect := "Weak / Small" }

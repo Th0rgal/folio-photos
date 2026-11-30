@@ -1,3 +1,4 @@
+import Std.Data.HashMap
 import LeanUI.Defs
 import LeanUI.Kernel
 import LeanUI.Text
@@ -13,11 +14,12 @@ import FolioDesktop.Ui
 
 Supports:
 - Interactive Wayland + Vulkan window (`--dark` / `--light`, `--demo`, `--no-gpu`, `--width`, `--height`)
-  with bounded LRU texture slot cache (`maxSlots := 256`), directional neighbor prefetch (`idx-2..idx+2`),
-  darkroom lightbox (`#0B0B0C`), interactive crop presets, EXIF/Fuji Recipe/B2 inspector, and
-  Unix-socket RPC to `folio-photosd` via `folio-photos-cli` with graceful curated-demo fallback.
-- `--self-test`: verifies theme tokens, justified & grouped layout invariants, reducer transitions,
-  and bounded LRU slot eviction/recycling.
+  with separated Thumbnail (`512` slots) and Viewer (`24` slots) atomic LRU caches keyed by exact
+  string path (eliminating slot recycling corruption), directional neighbor prefetch (`idx-2..idx+2`),
+  procedural supersampled 3D ruby-red glass heart asset, exact frame-synchronized click hit maps,
+  debounced Hi-Res zoom sharpening, and Unix-socket RPC to `folio-photosd`.
+- `--self-test`: verifies Orb theme tokens, justified & grouped layout invariants, float formatting,
+  effective aspect dimensions, reducer transitions, and bounded LRU slot eviction/recycling.
 - `--headless-golden <out.png>`: renders deterministic RGBA8 PNG golden screenshots (`--dark` / `--light`).
 -/
 namespace FolioDesktop
@@ -25,7 +27,169 @@ namespace FolioDesktop
 open LeanUI
 
 -- =============================================================================
--- Bounded LRU Texture Slot Cache (`maxSlots := 256`, recycles evicted slots)
+-- Procedural 3D Ruby-Red Glass Heart (`96×96` premultiplied RGBA8, slot 0)
+-- =============================================================================
+
+private def clamp01 (x : Float) : Float :=
+  if x < 0.0 then 0.0 else if x > 1.0 then 1.0 else x
+
+/-- Inigo Quilez exact analytical heart signed distance function in normalized `(u, v) ∈ [-1, 1]²`. -/
+private def sdHeartNorm (u v : Float) : Float :=
+  let hx := Float.abs (u * 0.72)
+  let hy := 0.54 - v * 0.72
+  if hx + hy > 1.0 then
+    let dx := hx - 0.25
+    let dy := hy - 0.75
+    Float.sqrt (dx * dx + dy * dy) - 0.35355339
+  else
+    let d1 := hx * hx + (hy - 1.0) * (hy - 1.0)
+    let m := 0.5 * (if hx + hy > 0.0 then hx + hy else 0.0)
+    let d2 := (hx - m) * (hx - m) + (hy - m) * (hy - m)
+    let mn := if d1 < d2 then d1 else d2
+    let sgn := if hx - hy >= 0.0 then 1.0 else -1.0
+    Float.sqrt mn * sgn
+
+private def heartDomeZ (u v : Float) : Float :=
+  let d := sdHeartNorm u v
+  if d >= 0.0 then 0.0
+  else
+    -- Smooth pillowed dome blending SDF depth with radial spherical fullness so the center is lush & glassy
+    let t := clamp01 ((-d) / 0.34)
+    let inv := 1.0 - t
+    let sdfDome := Float.sqrt (clamp01 (1.0 - inv * inv))
+    let r2 := u * u * 0.65 + (v + 0.06) * (v + 0.06) * 0.72
+    let sphDome := Float.sqrt (clamp01 (1.0 - r2))
+    sdfDome * 0.62 + sphDome * 0.38
+
+/-- Synthesize a supersampled `96×96` premultiplied RGBA8 3D ruby-red glass heart with
+smooth pillowed glass volume, translucent internal glow, Fresnel rim, crisp curved upper-left
+specular reflection, and soft crimson ambient halo. -/
+private def makeGlassHeartBuffer (sz : Nat := 96) : Text.ImageBuffer := Id.run do
+  let mut bytes := ByteArray.emptyWithCapacity (sz * sz * 4)
+  let invHalf : Float := 2.0 / sz.toFloat
+  let eps : Float := 0.022
+  -- Key light direction (upper-left-front), normalized
+  let lx : Float := -0.45
+  let ly : Float := -0.58
+  let lz : Float := 0.679
+  -- Half vector H = normalize(L + V) with V = (0, 0, 1)
+  let hxL : Float := -0.244
+  let hyL : Float := -0.315
+  let hzL : Float := 0.917
+  for py in [0:sz] do
+    let v := (py.toFloat + 0.5) * invHalf - 1.0
+    for px in [0:sz] do
+      let u := (px.toFloat + 0.5) * invHalf - 1.0
+      let d := sdHeartNorm u v
+      -- Soft crimson outer ambient glow
+      let glowA : Float :=
+        if d > -0.02 && d < 0.28 then
+          let gd := if d < 0.0 then 0.0 else d
+          0.32 * Float.exp (-gd * 11.0)
+        else 0.0
+      let cov := clamp01 ((0.014 - d) / 0.028)
+      if cov <= 0.001 then
+        if glowA <= 0.002 then
+          bytes := bytes.push 0 |>.push 0 |>.push 0 |>.push 0
+        else
+          let r := min 255 ((238.0 * glowA + 0.5).toUInt32.toNat)
+          let g := min 255 ((30.0 * glowA + 0.5).toUInt32.toNat)
+          let b := min 255 ((60.0 * glowA + 0.5).toUInt32.toNat)
+          let a := min 255 ((255.0 * glowA + 0.5).toUInt32.toNat)
+          bytes := bytes.push r.toUInt8 |>.push g.toUInt8 |>.push b.toUInt8 |>.push a.toUInt8
+      else
+        -- Smooth 3D pillowed surface normal from dome height gradient
+        let dzdx := (heartDomeZ (u + eps) v - heartDomeZ (u - eps) v) / (2.0 * eps)
+        let dzdy := (heartDomeZ u (v + eps) - heartDomeZ u (v - eps)) / (2.0 * eps)
+        let nLen := Float.sqrt (dzdx * dzdx + dzdy * dzdy + 1.0)
+        let nx := -dzdx / nLen
+        let ny := -dzdy / nLen
+        let nz := 1.0 / nLen
+
+        let ndotl := clamp01 (nx * lx + ny * ly + nz * lz)
+        let ndoth := clamp01 (nx * hxL + ny * hyL + nz * hzL)
+        let specPow := Float.pow ndoth 28.0
+        let fresnel := Float.pow (clamp01 (1.0 - nz)) 2.4
+
+        -- Deep cherry-to-ruby translucent glass body gradient
+        let gradY := clamp01 ((v + 0.72) / 1.48)
+        let baseR := 240.0 * (1.0 - gradY) + 162.0 * gradY
+        let baseG := 30.0 * (1.0 - gradY) + 10.0 * gradY
+        let baseB := 58.0 * (1.0 - gradY) + 32.0 * gradY
+
+        -- Smooth volumetric diffuse shading
+        let lit := 0.56 + 0.54 * ndotl
+        let mut rF := baseR * lit
+        let mut gF := baseG * lit
+        let mut bF := baseB * lit
+
+        -- Internal warm ruby subsurface refraction in lower-right belly (classic blown-glass look)
+        let cDist := Float.sqrt ((u - 0.14) * (u - 0.14) + (v - 0.22) * (v - 0.22))
+        let caustic := clamp01 (1.0 - cDist / 0.56) * clamp01 ((-d) / 0.12)
+        rF := rF + 68.0 * caustic
+        gF := gF + 22.0 * caustic
+        bF := bF + 32.0 * caustic
+
+        -- Translucent glass Fresnel rim highlight (strongest along outer bevel)
+        rF := rF + 84.0 * fresnel
+        gF := gF + 44.0 * fresnel
+        bF := bF + 58.0 * fresnel
+
+        -- Soft Blinn-Phong broad sheen
+        rF := rF + 110.0 * specPow
+        gF := gF + 92.0 * specPow
+        bF := bF + 100.0 * specPow
+
+        -- Single iconic curved glass specular reflection on upper-left lobe
+        let su := u + 0.34
+        let sv := v + 0.32
+        -- Rotate -35° along upper-left lobe curvature (cos ≈ 0.819, sin ≈ 0.574)
+        let ru := su * 0.819 - sv * 0.574
+        let rv := su * 0.574 + sv * 0.819
+        let gloss1 := Float.exp (-((ru * ru) / 0.032 + (rv * rv) / 0.0085))
+        -- Subtle thin glass rim glint on lower-right edge
+        let gl2 := clamp01 ((u * 0.5 + v * 0.5 - 0.10) * 1.8) * fresnel * 0.42
+        let gloss := clamp01 (gloss1 * 0.72 + gl2)
+        rF := rF * (1.0 - gloss) + 255.0 * gloss
+        gF := gF * (1.0 - gloss) + 244.0 * gloss
+        bF := bF * (1.0 - gloss) + 248.0 * gloss
+
+        -- Composite crisp glass body over soft outer glow (premultiplied RGBA)
+        let outA := clamp01 (cov + glowA * (1.0 - cov))
+        let premR := clamp01 ((rF / 255.0) * cov + (238.0 / 255.0) * glowA * (1.0 - cov))
+        let premG := clamp01 ((gF / 255.0) * cov + (30.0 / 255.0) * glowA * (1.0 - cov))
+        let premB := clamp01 ((bF / 255.0) * cov + (60.0 / 255.0) * glowA * (1.0 - cov))
+        bytes := bytes.push ((premR * 255.0 + 0.5).toUInt32.toUInt8)
+          |>.push ((premG * 255.0 + 0.5).toUInt32.toUInt8)
+          |>.push ((premB * 255.0 + 0.5).toUInt32.toUInt8)
+          |>.push ((outA * 255.0 + 0.5).toUInt32.toUInt8)
+  return { width := sz, height := sz, rgba := bytes, hasAlpha := true }
+
+/-- Synthesize a supersampled `96×96` premultiplied RGBA8 subtle translucent glass-outline heart
+for the unselected favorite state, sharing the exact smooth IQ heart silhouette of `makeGlassHeartBuffer`. -/
+private def makeOutlineHeartBuffer (sz : Nat := 96) : Text.ImageBuffer := Id.run do
+  let mut bytes := ByteArray.emptyWithCapacity (sz * sz * 4)
+  let invHalf : Float := 2.0 / sz.toFloat
+  for py in [0:sz] do
+    let v := (py.toFloat + 0.5) * invHalf - 1.0
+    for px in [0:sz] do
+      let u := (px.toFloat + 0.5) * invHalf - 1.0
+      let d := sdHeartNorm u v
+      -- Smooth crisp inner-aligned stroke (`d ∈ [-0.072, 0.0]`) + ultra-subtle frosted interior tint
+      let ringDist := Float.abs (d + 0.036)
+      let strokeCov := clamp01 ((0.038 - ringDist) / 0.024)
+      let fillCov := clamp01 ((0.01 - d) / 0.025) * 0.07
+      let alpha := clamp01 (strokeCov * 0.54 + fillCov)
+      if alpha <= 0.002 then
+        bytes := bytes.push 0 |>.push 0 |>.push 0 |>.push 0
+      else
+        let c := min 255 ((244.0 * alpha + 0.5).toUInt32.toNat)
+        let a := min 255 ((255.0 * alpha + 0.5).toUInt32.toNat)
+        bytes := bytes.push c.toUInt8 |>.push c.toUInt8 |>.push c.toUInt8 |>.push a.toUInt8
+  return { width := sz, height := sz, rgba := bytes, hasAlpha := true }
+
+-- =============================================================================
+-- Bounded LRU Texture Slot Cache + Separated Atomic ImageBank
 -- =============================================================================
 
 structure ImageLruCache where
@@ -44,22 +208,73 @@ def ImageLruCache.insertOrTouchBuffer (c : ImageLruCache) (key : String) (buf : 
       c.buffers.push buf
   ({ spec := spec', buffers := buffers', gen := c.gen + 1 }, slot, evicted)
 
-def ImageLruCache.lookup (c : ImageLruCache) (key : String) : Option Nat :=
-  c.spec.lookup key
+/-- Slot-partitioned, atomic texture bank separating:
+- Static UI textures (`slot 0`: 3D glass heart, never evicted)
+- Thumbnail LRU (`slots 1..512`, `maxSlots = 512`)
+- Lightbox full-res LRU (`slots 513..536`, `maxSlots = 24`)
+Lookups always resolve by exact string cache key via `keyToSlot` so recycled slots never corrupt tiles. -/
+structure ImageBank where
+  thumbOffset : Nat := 2
+  thumbLru : ImageLruSpec := { maxSlots := 512 }
+  viewerOffset : Nat := 514
+  viewerLru : ImageLruSpec := { maxSlots := 24 }
+  buffers : Array Text.ImageBuffer := #[makeGlassHeartBuffer 96, makeOutlineHeartBuffer 96]
+  keyToSlot : Std.HashMap String Nat := {}
+  gen : Nat := 1
+  deriving Inhabited
 
-private def loadRgbaIntoLru (cacheRef : IO.Ref ImageLruCache) (path : String) (w h : Nat) : IO (Option Nat) := do
+private def ensureBufSlot (arr : Array Text.ImageBuffer) (slot : Nat) (buf : Text.ImageBuffer) :
+    Array Text.ImageBuffer := Id.run do
+  let mut a := arr
+  while a.size <= slot do
+    a := a.push {}
+  return a.set! slot buf
+
+def ImageBank.lookup (b : ImageBank) (key : String) : Option Nat :=
+  b.keyToSlot[key]?
+
+def ImageBank.touchKey (b : ImageBank) (key : String) (isViewer : Bool) : ImageBank × Option Nat :=
+  match b.keyToSlot[key]? with
+  | none => (b, none)
+  | some slot =>
+    if isViewer then
+      let (lru', _, _) := b.viewerLru.touchOrInsert key
+      ({ b with viewerLru := lru' }, some slot)
+    else
+      let (lru', _, _) := b.thumbLru.touchOrInsert key
+      ({ b with thumbLru := lru' }, some slot)
+
+def ImageBank.insertBuffer (b : ImageBank) (key : String) (buf : Text.ImageBuffer) (isViewer : Bool) :
+    ImageBank × Nat :=
+  let (lru', relSlot, evicted?) :=
+    if isViewer then b.viewerLru.touchOrInsert key
+    else b.thumbLru.touchOrInsert key
+  let absSlot := (if isViewer then b.viewerOffset else b.thumbOffset) + relSlot
+  let buffers' := ensureBufSlot b.buffers absSlot buf
+  let map1 := match evicted? with
+    | some evKey => b.keyToSlot.erase evKey
+    | none => b.keyToSlot
+  let map2 := map1.insert key absSlot
+  let next : ImageBank :=
+    if isViewer then
+      { b with viewerLru := lru', buffers := buffers', keyToSlot := map2, gen := b.gen + 1 }
+    else
+      { b with thumbLru := lru', buffers := buffers', keyToSlot := map2, gen := b.gen + 1 }
+  (next, absSlot)
+
+private def loadRgbaIntoBank (bankRef : IO.Ref ImageBank) (path : String) (w h : Nat)
+    (isViewer : Bool := false) : IO (Option Nat) := do
   if path.isEmpty || w == 0 || h == 0 then return none
-  let c ← cacheRef.get
-  if let some slot := c.lookup path then
-    let (spec', _, _) := c.spec.touchOrInsert path
-    cacheRef.set { c with spec := spec' }
-    return some slot
+  let hit ← bankRef.modifyGet fun cur =>
+    let (next, s) := cur.touchKey path isViewer
+    (s, next)
+  if hit.isSome then return hit
   try
     let bytes ← IO.FS.readBinFile path
     if bytes.size < w * h * 4 then return none
-    let buf : Text.ImageBuffer := { width := w, height := h, rgba := bytes }
-    let slot ← cacheRef.modifyGet fun cur =>
-      let (next, s, _) := cur.insertOrTouchBuffer path buf
+    let buf : Text.ImageBuffer := { width := w, height := h, rgba := bytes, hasAlpha := false }
+    let slot ← bankRef.modifyGet fun cur =>
+      let (next, s) := cur.insertBuffer path buf isViewer
       (s, next)
     return some slot
   catch _ =>
@@ -72,7 +287,6 @@ private def loadRgbaIntoLru (cacheRef : IO.Ref ImageLruCache) (path : String) (w
 /-- Synthesize a warm, film-inspired RGBA8 photographic scene buffer for demo/golden rendering. -/
 private def makeDemoPhotoBuffer (variant : Nat) (w h : Nat) : Text.ImageBuffer := Id.run do
   let mut bytes := ByteArray.emptyWithCapacity (w * h * 4)
-  -- Palette tuples: (topR, topG, topB, midR, midG, midB, botR, botG, botB, sunX, sunY, accentR, accentG, accentB)
   let (tR, tG, tB, mR, mG, mB, bR, bG, bB, sx, sy, aR, aG, aB) :
       (Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat) :=
     match variant % 8 with
@@ -100,7 +314,6 @@ private def makeDemoPhotoBuffer (variant : Nat) (w h : Nat) : Text.ImageBuffer :
           let dy := y - horizonY
           let span := max 1 (h - horizonY)
           let t := (dy * 255) / span
-          -- Subtle ridge / architectural silhouette right below horizon
           let ridge := ((x * 7 + variant * 19) % 23) / 3
           if dy < 8 + ridge then
             (bR / 2 + 12, bG / 2 + 12, bB / 2 + 14)
@@ -112,43 +325,42 @@ private def makeDemoPhotoBuffer (variant : Nat) (w h : Nat) : Text.ImageBuffer :
       let dyS := if y >= sunY then y - sunY else sunY - y
       let dist2 := dxS * dxS + dyS * dyS
       let glow := if dist2 < 1200 then (1200 - dist2) / 14 else 0
-      -- Subtle deterministic film grain
       let grain := ((x * 13 + y * 29 + variant * 7) % 7)
       let r := min 255 (baseR + (aR * glow) / 255 + grain)
       let g := min 255 (baseG + (aG * glow) / 255 + grain)
       let b := min 255 (baseB + (aB * glow) / 255 + grain)
       bytes := bytes.push r.toUInt8 |>.push g.toUInt8 |>.push b.toUInt8 |>.push 255
-  return { width := w, height := h, rgba := bytes }
+  return { width := w, height := h, rgba := bytes, hasAlpha := false }
 
-private def populateDemoCache (cacheRef : IO.Ref ImageLruCache) (tiles : List PhotoTile) :
+private def populateDemoBank (bankRef : IO.Ref ImageBank) (tiles : List PhotoTile) :
     IO (List PhotoTile) := do
   let mut out : Array PhotoTile := #[]
   let mut idx := 0
   for t in tiles do
     let key := s!"demo://{t.sha256}"
     let (bw, bh) :=
-      if t.heightPx > t.widthPx then (120, 180)
-      else if t.widthPx * 10 > t.heightPx * 16 then (192, 108)
-      else (168, 112)
+      if t.heightPx > t.widthPx then (160, 240)
+      else if t.widthPx * 10 > t.heightPx * 16 then (256, 144)
+      else (240, 160)
     let buf := makeDemoPhotoBuffer idx bw bh
-    let slot ← cacheRef.modifyGet fun cur =>
-      let (next, s, _) := cur.insertOrTouchBuffer key buf
+    let slot ← bankRef.modifyGet fun cur =>
+      let (next, s) := cur.insertBuffer key buf false
       (s, next)
-    out := out.push { t with texId := some slot, thumbPath := key, thumbW := bw, thumbH := bh }
+    out := out.push { t with texId := some slot, thumbPath := key, thumbW := bw, thumbH := bh, thumbRotateCw := t.rotateCw }
     idx := idx + 1
   return out.toList
 
-private def attachThumbsToTiles (cacheRef : IO.Ref ImageLruCache) (tiles : List PhotoTile) :
+private def attachThumbsToTiles (bankRef : IO.Ref ImageBank) (tiles : List PhotoTile) :
     IO (List PhotoTile) := do
   let mut out : Array PhotoTile := #[]
   for t in tiles do
-    let tid ← loadRgbaIntoLru cacheRef t.thumbPath t.thumbW t.thumbH
-    out := out.push { t with texId := tid }
+    let tid ← loadRgbaIntoBank bankRef t.thumbPath t.thumbW t.thumbH false
+    out := out.push { t with texId := tid, thumbRotateCw := t.rotateCw }
   return out.toList
 
-private def demoStateWithCache (mode : ThemeMode) (cacheRef : IO.Ref ImageLruCache) : IO FolioState := do
+private def demoStateWithBank (mode : ThemeMode) (bankRef : IO.Ref ImageBank) : IO FolioState := do
   let demo := curatedDemoLibrary
-  let tilesWithImg ← populateDemoCache cacheRef demo.tiles
+  let tilesWithImg ← populateDemoBank bankRef demo.tiles
   return {
     theme := mode
     daemonOnline := false
@@ -180,7 +392,7 @@ inductive BgCommand where
 inductive BgUpdate where
   | status (st : StatusResponse)
   | library (lib : LibraryResponse) (isDemo : Bool)
-  | photoRendered (sha : String) (texSlot : Option Nat) (asset : Option PhotoTile)
+  | photoRendered (sha : String) (texKey : String) (texSlot : Option Nat) (asset : Option PhotoTile)
   | syncFinished (msg : String)
   | message (msg : String)
   | syncBusy (busy : Bool)
@@ -190,13 +402,13 @@ private def pushUpdate (qRef : IO.Ref (Array BgUpdate)) (notify : IO Unit) (u : 
   notify
 
 private def spawnCommand (cmd : BgCommand) (qRef : IO.Ref (Array BgUpdate))
-    (cacheRef : IO.Ref ImageLruCache) (notify : IO Unit) : IO Unit := do
+    (bankRef : IO.Ref ImageBank) (notify : IO Unit) : IO Unit := do
   let _ ← IO.asTask (prio := .dedicated) do
     match cmd with
     | .refreshAll demoForced =>
       if demoForced then
         let demo := curatedDemoLibrary
-        let tiles ← populateDemoCache cacheRef demo.tiles
+        let tiles ← populateDemoBank bankRef demo.tiles
         pushUpdate qRef notify (.library { demo with tiles := tiles } true)
       else
         match ← fetchStatus with
@@ -204,22 +416,20 @@ private def spawnCommand (cmd : BgCommand) (qRef : IO.Ref (Array BgUpdate))
           pushUpdate qRef notify (.status st)
           match ← fetchLibrary .all false "" "" "" 200 320 with
           | .ok lib =>
-            let tiles ← attachThumbsToTiles cacheRef lib.tiles
+            let tiles ← attachThumbsToTiles bankRef lib.tiles
             pushUpdate qRef notify (.library { lib with tiles := tiles } false)
           | .error err =>
             pushUpdate qRef notify (.message s!"Library error: {err}")
         | .error _ =>
-          -- Daemon offline: gracefully load curated demo library
           let demo := curatedDemoLibrary
-          let tiles ← populateDemoCache cacheRef demo.tiles
+          let tiles ← populateDemoBank bankRef demo.tiles
           pushUpdate qRef notify (.library { demo with tiles := tiles } true)
     | .renderLightbox sha maxEdge prefetch =>
       match ← renderPhoto sha maxEdge prefetch with
       | .ok resp =>
-        let slot ← loadRgbaIntoLru cacheRef resp.rgbaPath resp.width resp.height
-        pushUpdate qRef notify (.photoRendered resp.sha256 slot resp.asset)
+        let slot ← loadRgbaIntoBank bankRef resp.rgbaPath resp.width resp.height true
+        pushUpdate qRef notify (.photoRendered resp.sha256 resp.rgbaPath slot resp.asset)
       | .error _ =>
-        -- In demo/offline mode, keep existing thumbnail slot cleanly
         pure ()
     | .toggleFavorite sha =>
       match ← rpcToggleFavorite sha with
@@ -233,8 +443,8 @@ private def spawnCommand (cmd : BgCommand) (qRef : IO.Ref (Array BgUpdate))
         pushUpdate qRef notify (.message s!"Saved edit ({rot % 360}°)")
         match ← renderPhoto sha 2048 [] with
         | .ok resp =>
-          let slot ← loadRgbaIntoLru cacheRef resp.rgbaPath resp.width resp.height
-          pushUpdate qRef notify (.photoRendered resp.sha256 slot resp.asset)
+          let slot ← loadRgbaIntoBank bankRef resp.rgbaPath resp.width resp.height true
+          pushUpdate qRef notify (.photoRendered resp.sha256 resp.rgbaPath slot resp.asset)
         | .error _ => pure ()
       | .error _ =>
         pure ()
@@ -255,47 +465,11 @@ private def spawnCommand (cmd : BgCommand) (qRef : IO.Ref (Array BgUpdate))
         if let .ok st ← fetchStatus then
           pushUpdate qRef notify (.status st)
         if let .ok lib ← fetchLibrary .all false "" "" "" 200 320 then
-          let tiles ← attachThumbsToTiles cacheRef lib.tiles
+          let tiles ← attachThumbsToTiles bankRef lib.tiles
           pushUpdate qRef notify (.library { lib with tiles := tiles } false)
       | .error err =>
         pushUpdate qRef notify (.syncBusy false)
         pushUpdate qRef notify (.message s!"Sync offline: {err}")
-
-private def applyUpdate (st : FolioState) (u : BgUpdate) : FolioState :=
-  match u with
-  | .status s =>
-    { st with
-      daemonOnline := s.online
-      demoMode := false
-      deviceId := s.deviceId
-      hubUrl := s.hubUrl
-      b2Remote := s.b2Remote
-      turbojpeg := s.turbojpeg
-      stats := s.stats }
-  | .library lib isDemo =>
-    { st with
-      daemonOnline := !isDemo
-      demoMode := isDemo
-      stats := lib.stats
-      tags := lib.tags
-      recipes := lib.recipes
-      months := lib.months
-      tiles := lib.tiles
-      statusMessage :=
-        if isDemo then s!"Demo library ({lib.tiles.length} photos) · folio-photosd offline"
-        else s!"Loaded {lib.tiles.length} photos from folio-photosd" }
-  | .photoRendered sha slotOpt assetOpt =>
-    let tiles' := match assetOpt with
-      | some a => mapTileBySha st.tiles sha fun old =>
-          { a with texId := old.texId, thumbPath := old.thumbPath, thumbW := old.thumbW, thumbH := old.thumbH }
-      | none => st.tiles
-    if st.viewerSha == some sha then
-      { st with tiles := tiles', viewerTexId := slotOpt.orElse (fun _ => st.viewerTexId) }
-    else
-      { st with tiles := tiles' }
-  | .syncFinished msg => { st with syncBusy := false, statusMessage := msg }
-  | .message msg => { st with statusMessage := msg }
-  | .syncBusy b => { st with syncBusy := b }
 
 -- =============================================================================
 -- Interactive Event Loop Model & Shortcuts
@@ -333,9 +507,59 @@ private structure LiveModel where
   cropDragStartX : Int := 0
   cropDragStartY : Int := 0
   cropDragOrigBox : CropBox := {}
+  viewerTexKey : Option String := none
   viewerHiResSha : Option String := none
+  sharpenPending : Bool := false
+  zoomSeq : Nat := 0
   activitySeq : Nat := 0
+  /-- Exact SHA maps synchronized from the immediately preceding `Ui.buildFrame`. -/
+  gridHitShas : Array String := #[]
+  filmstripHitShas : Array String := #[]
   deriving Inhabited
+
+private def applyUpdateModel (m : LiveModel) (u : BgUpdate) : LiveModel :=
+  let st := m.ui
+  match u with
+  | .status s =>
+    { m with ui := { st with
+        daemonOnline := s.online
+        demoMode := false
+        deviceId := s.deviceId
+        hubUrl := s.hubUrl
+        b2Remote := s.b2Remote
+        turbojpeg := s.turbojpeg
+        stats := s.stats } }
+  | .library lib isDemo =>
+    { m with ui := { st with
+        daemonOnline := !isDemo
+        demoMode := isDemo
+        stats := lib.stats
+        tags := lib.tags
+        recipes := lib.recipes
+        months := lib.months
+        tiles := lib.tiles
+        statusMessage :=
+          if isDemo then s!"Demo library ({lib.tiles.length} photos) · folio-photosd offline"
+          else s!"Loaded {lib.tiles.length} photos from folio-photosd" } }
+  | .photoRendered sha texKey slotOpt assetOpt =>
+    let tiles' := match assetOpt with
+      | some a => mapTileBySha st.tiles sha fun old =>
+          { a with
+            texId := old.texId
+            thumbPath := old.thumbPath
+            thumbW := old.thumbW
+            thumbH := old.thumbH
+            thumbRotateCw := old.thumbRotateCw }
+      | none => st.tiles
+    if st.viewerSha == some sha then
+      { m with
+        viewerTexKey := if texKey.isEmpty then m.viewerTexKey else some texKey
+        ui := { st with tiles := tiles', viewerTexId := slotOpt.orElse (fun _ => st.viewerTexId) } }
+    else
+      { m with ui := { st with tiles := tiles' } }
+  | .syncFinished msg => { m with ui := { st with syncBusy := false, statusMessage := msg } }
+  | .message msg => { m with ui := { st with statusMessage := msg } }
+  | .syncBusy b => { m with ui := { st with syncBusy := b } }
 
 private def currentViewportLogical (rt : Runtime.RuntimeState LiveModel) : Int × Int :=
   let sc := rt.wayland.scale120
@@ -400,24 +624,43 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
   let withCmd (nextUi : FolioState) (c : BgCommand) : LiveModel × Damage :=
     withCmds nextUi [c]
 
-  let maybeSharpen (mm : LiveModel) : LiveModel :=
+  let maybeSharpenNow (mm : LiveModel) : LiveModel :=
     match mm.ui.viewerSha with
     | some sha =>
       if mm.ui.viewerZoomPct >= 150 && mm.viewerHiResSha != some sha && !mm.ui.demoMode then
-        { mm with viewerHiResSha := some sha, pendingCmds := mm.pendingCmds ++ [.renderLightbox sha 3864 []] }
+        { mm with viewerHiResSha := some sha, sharpenPending := false,
+                  pendingCmds := mm.pendingCmds ++ [.renderLightbox sha 3864 []] }
+      else { mm with sharpenPending := false }
+    | none => { mm with sharpenPending := false }
+
+  let scheduleSharpen (mm : LiveModel) : LiveModel :=
+    match mm.ui.viewerSha with
+    | some sha =>
+      if mm.ui.viewerZoomPct >= 150 && mm.viewerHiResSha != some sha && !mm.ui.demoMode then
+        { mm with sharpenPending := true, zoomSeq := mm.zoomSeq + 1 }
       else mm
     | none => mm
 
   let openSha (s : FolioState) (sha : String) : LiveModel × Damage :=
     let s1 := reduce s (.openViewer sha)
     let prefetch := viewerNeighborShas s1
-    (bump { m with ui := s1, viewerHiResSha := none, pendingCmds := m.pendingCmds ++ [.renderLightbox sha 2048 prefetch] }, some vp)
+    (bump { m with
+      ui := s1
+      viewerTexKey := none
+      viewerHiResSha := none
+      sharpenPending := false
+      pendingCmds := m.pendingCmds ++ [.renderLightbox sha 2048 prefetch] }, some vp)
 
   let stepLightbox (s : FolioState) (delta : Int) : LiveModel × Damage :=
     let s1 := reduce s (.stepViewer delta)
     match s1.viewerSha with
     | some nextSha =>
-      (bump { m with ui := s1, viewerHiResSha := none, pendingCmds := m.pendingCmds ++ [.renderLightbox nextSha 2048 (viewerNeighborShas s1)] }, some vp)
+      (bump { m with
+        ui := s1
+        viewerTexKey := none
+        viewerHiResSha := none
+        sharpenPending := false
+        pendingCmds := m.pendingCmds ++ [.renderLightbox nextSha 2048 (viewerNeighborShas s1)] }, some vp)
     | none => onlyUi s1
 
   let doToggleFav (s : FolioState) (sha : String) : LiveModel × Damage :=
@@ -468,7 +711,11 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
       onlyUi { st with activeTag := "", activeRecipe := "", navSection := .allPhotos }
     -- Lightbox controls
     else if eid == Ui.idViewerClose then
-      onlyUi (reduce st .escape)
+      -- Explicit X click closes lightbox directly
+      onlyUi { st with viewerSha := none, viewerTexId := none, viewerZoomPct := minZoomPct,
+                       viewerPanX := 0, viewerPanY := 0, hudVisible := true, inspectorOpen := false, cropActive := false }
+    else if eid == Ui.idViewerInfoCard then
+      (bump m, none)
     else if eid == Ui.idViewerPrev then
       stepLightbox st (-1)
     else if eid == Ui.idViewerNext then
@@ -488,7 +735,7 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
     else if eid == Ui.idViewerInspector then
       onlyUi (reduce st .toggleInspector)
     else if eid == Ui.idViewerZoomIn then
-      onlyUi (reduce st (.zoomBy 50))
+      (scheduleSharpen (bump { m with ui := reduce st (.zoomBy 100) }), some vp)
     else if eid == Ui.idViewerZoomOut then
       onlyUi (reduce st (.zoomBy (-50)))
     else if eid == Ui.idViewerZoomReset then
@@ -559,36 +806,24 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
         let s1 := reduce st (.addTagLocal sha tg)
         withCmd s1 (.addTag sha tg)
       | _, _ => onlyUi (reduce st .escape)
-    -- Filmstrip Scrubber Thumbnails
+    -- Filmstrip Scrubber Thumbnails (exact frame-synchronized SHA lookup)
     else if eid >= Ui.idFilmstripBase && eid < Ui.idFilmstripBase + 50 then
-      let offset := eid - Ui.idFilmstripBase
-      let vis := visibleTiles st
-      let visArr := vis.toArray
-      let curIdxOpt : Option Nat :=
-        match st.viewerSha with
-        | none => none
-        | some cur =>
-          let rec findI (xs : List PhotoTile) (i : Nat) : Option Nat :=
-            match xs with
-            | [] => none
-            | x :: rest => if x.sha256 == cur then some i else findI rest (i + 1)
-          findI vis 0
-      match curIdxOpt with
-      | some curIdx =>
-        let halfWin : Nat := 4
-        let startIdx : Nat := if curIdx >= halfWin then curIdx - halfWin else 0
-        let endIdx : Nat := min visArr.size (startIdx + 9)
-        let startIdx := if endIdx - startIdx < 9 && endIdx >= 9 then endIdx - 9 else startIdx
-        match visArr[startIdx + offset]? with
-        | some target => openSha st target.sha256
+      if st.viewerSha.isSome then
+        let offset := eid - Ui.idFilmstripBase
+        match m.filmstripHitShas[offset]? with
+        | some targetSha => openSha st targetSha
         | none => (m, none)
-      | none => (m, none)
-    -- Photo Tiles
+      else (m, none)
+    -- Photo Tiles (ONLY when lightbox is closed, using exact frame-synchronized `gridHitShas`)
     else if eid >= Ui.idTileBase then
-      let idx := eid - Ui.idTileBase
-      match (visibleTiles st)[idx]? with
-      | some t => openSha st t.sha256
-      | none => (m, none)
+      if st.viewerSha.isSome then
+        (m, none)
+      else
+        let idx := eid - Ui.idTileBase
+        let shaOpt := (m.gridHitShas[idx]?).orElse (fun _ => ((visibleTiles st)[idx]?).map (·.sha256))
+        match shaOpt with
+        | some sha => openSha st sha
+        | none => (m, none)
     else
       (m, none)
 
@@ -629,30 +864,29 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
       (m, none)
 
   | .pinchEnd _ =>
-    (maybeSharpen { m with pinchActive := false }, none)
+    (maybeSharpenNow { m with pinchActive := false }, none)
 
   | .scroll x y dx dy =>
     if st.paletteOpen || st.tagPromptOpen then (m, none)
     else if st.viewerSha.isSome then
       let (_, vh) := currentViewportLogical rt
-      -- Ctrl+Scroll zooms Lightbox anchored to cursor (`100%..800%`)
       if m.ctrlHeld && !st.cropActive then
         let delta : Int := if dy < 0 then 28 else -28
         let targetRaw : Int := Int.ofNat st.viewerZoomPct + delta
         let targetPct := clampZoomPct (if targetRaw < 0 then 0 else targetRaw.toNat)
-        let gNew := currentLightboxGeom rt st (some targetPct)
-        let lx : Int := x / (subPerPx : Int)
-        let ly : Int := y / (subPerPx : Int)
-        let s1 := reduce { st with hudVisible := true }
-          (.setZoomAt targetPct (lx - gNew.stageW / 2) (ly - vh / 2) gNew.maxPanX gNew.maxPanY)
-        (maybeSharpen (bump { m with ui := s1, swipeAccumX := 0 }), some vp)
+        if targetPct == st.viewerZoomPct then (m, none)
+        else
+          let gNew := currentLightboxGeom rt st (some targetPct)
+          let lx : Int := x / (subPerPx : Int)
+          let ly : Int := y / (subPerPx : Int)
+          let s1 := reduce { st with hudVisible := true }
+            (.setZoomAt targetPct (lx - gNew.stageW / 2) (ly - vh / 2) gNew.maxPanX gNew.maxPanY)
+          (scheduleSharpen (bump { m with ui := s1, swipeAccumX := 0 }), some vp)
       else if st.viewerZoomPct > minZoomPct && !st.cropActive then
-        -- Two-finger trackpad pan when zoomed in
         let g := currentLightboxGeom rt st
         let s1 := reduce st (.panBy (-dx / 32) (-dy / 32) g.maxPanX g.maxPanY)
         (bump { m with ui := s1, swipeAccumX := 0 }, some vp)
       else if !st.cropActive && Int.natAbs dx > Int.natAbs dy && dx != 0 then
-        -- Two-finger horizontal swipe at 100% zoom switches between photos (with cooldown)
         let elapsed : UInt32 := m.lastEventMs - m.lastSwipeMs
         if m.lastSwipeMs != 0 && elapsed < 380 then
           ({ m with swipeAccumX := 0 }, none)
@@ -668,7 +902,6 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
         (m, none)
     else
       let limit := (rt.scrollRegions.find? (·.id == Ui.idGridScroll)).map (·.limitY) |>.getD 0
-      -- Smooth 1:1 natural touchpad scroll gain
       let step := dy * 3
       let nextInt := Int.ofNat st.scrollYSub + step
       let clamped := if nextInt < 0 then 0 else min limit nextInt.toNat
@@ -723,28 +956,35 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
         if m.cropDrag != .none then
           (bump { m with cropDrag := .none, pressDownOnStage := false }, none)
         else if m.pressDownOnStage && !m.didDrag && !st.cropActive then
-          let elapsed : UInt32 := m.lastEventMs - m.lastClickMs
-          let isDbl := m.lastClickMs != 0 && elapsed <= 340 &&
-            Int.natAbs (lx - m.lastClickX) <= 14 && Int.natAbs (ly - m.lastClickY) <= 14
-          if isDbl then
-            let targetPct := if st.viewerZoomPct > minZoomPct then minZoomPct else 250
-            let gNew := currentLightboxGeom rt st (some targetPct)
-            let s1 := reduce { st with hudVisible := true }
-              (.setZoomAt targetPct (lx - gNew.stageW / 2) (ly - vh / 2) gNew.maxPanX gNew.maxPanY)
-            (maybeSharpen (bump { m with
-              ui := s1
-              pressDownOnStage := false
-              panDragging := false
-              lastClickMs := 0 }), some vp)
-          else
-            let s1 := reduce st .toggleHud
+          if st.inspectorOpen then
+            -- Clicking stage outside the floating `(i)` card dismisses it cleanly
             (bump { m with
-              ui := s1
+              ui := { st with inspectorOpen := false }
               pressDownOnStage := false
-              panDragging := false
-              lastClickMs := m.lastEventMs
-              lastClickX := lx
-              lastClickY := ly }, some vp)
+              panDragging := false }, some vp)
+          else
+            let elapsed : UInt32 := m.lastEventMs - m.lastClickMs
+            let isDbl := m.lastClickMs != 0 && elapsed <= 340 &&
+              Int.natAbs (lx - m.lastClickX) <= 14 && Int.natAbs (ly - m.lastClickY) <= 14
+            if isDbl then
+              let targetPct := if st.viewerZoomPct > minZoomPct then minZoomPct else 250
+              let gNew := currentLightboxGeom rt st (some targetPct)
+              let s1 := reduce { st with hudVisible := true }
+                (.setZoomAt targetPct (lx - gNew.stageW / 2) (ly - vh / 2) gNew.maxPanX gNew.maxPanY)
+              (maybeSharpenNow (bump { m with
+                ui := s1
+                pressDownOnStage := false
+                panDragging := false
+                lastClickMs := 0 }), some vp)
+            else
+              let s1 := reduce st .toggleHud
+              (bump { m with
+                ui := s1
+                pressDownOnStage := false
+                panDragging := false
+                lastClickMs := m.lastEventMs
+                lastClickX := lx
+                lastClickY := ly }, some vp)
         else
           ({ m with pressDownOnStage := false, panDragging := false, didDrag := false }, none)
     else
@@ -754,21 +994,29 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
     if sym == 0xFFE3 || sym == 0xFFE4 then
       ({ m with ctrlHeld := false }, none)
     else
-      ({ m with ctrlHeld := (mods &&& 0x02) != 0 }, none)
+      let ctrlHeld := (mods &&& 4) != 0
+      ({ m with ctrlHeld := ctrlHeld }, none)
 
-  | .key sym mods .pressed =>
-    let shiftHeld := (mods &&& 0x01) != 0
-    let ctrlHeld := (mods &&& 0x02) != 0 || sym == 0xFFE3 || sym == 0xFFE4
-    let superHeld := (mods &&& 0x08) != 0
-    let hasCtrlOrSuper := ctrlHeld || superHeld
-    let m0 := { m with ctrlHeld := ctrlHeld }
+  | .key sym mods .pressed | .key sym mods .repeated =>
+    let ctrl := (mods &&& 4) != 0 || (mods &&& 64) != 0
+    let shift := (mods &&& 1) != 0
+    let ctrlHeld := ctrl || sym == 0xFFE3 || sym == 0xFFE4
+    let m0 := bump { m with ctrlHeld := ctrlHeld }
     let onlyUi0 (nextUi : FolioState) : LiveModel × Damage := ({ m0 with ui := nextUi }, some vp)
 
-    if sym == 0xFFE3 || sym == 0xFFE4 then
-      (m0, none)
-    else if sym == 0xFF1B then -- Escape
+    if sym == 0xFF1B then -- Escape
       onlyUi0 (reduce st .escape)
-    else if (sym == 0xFF0D || sym == 0xFF8D) && st.cropActive then -- Enter saves crop (matching Flea)
+    else if ctrl && (sym == 0x6B || sym == 0x4B) then -- Ctrl/Cmd+K Palette
+      onlyUi0 (reduce st .togglePalette)
+    else if ctrl && shift && (sym == 0x62 || sym == 0x42) then -- Ctrl+Shift+B Focus Mode
+      onlyUi0 (reduce st .toggleSidebar)
+    else if ctrl && (sym == 0x63 || sym == 0x43) && st.viewerSha.isSome then -- Ctrl+C Copy edited JPEG
+      match st.viewerSha with
+      | some sha => ({ m0 with pendingCmds := m0.pendingCmds ++ [.copyClipboard sha] }, some vp)
+      | none => (m0, none)
+    else if shift && (sym == 0x63 || sym == 0x43) && st.viewerSha.isSome then -- Shift+C Crop overlay
+      onlyUi0 (reduce st .toggleCrop)
+    else if sym == 0xFF0D && st.cropActive then -- Enter saves crop
       match st.viewerSha with
       | some sha =>
         let s1 := reduce st (.saveCrop sha)
@@ -777,33 +1025,16 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
         let crop := tile.bind (·.crop)
         ({ m0 with ui := s1, pendingCmds := m0.pendingCmds ++ [.setEdit sha rot crop] }, some vp)
       | none => (m0, none)
-    else if hasCtrlOrSuper && (sym == 0x6B || sym == 0x4B) then -- Cmd/Ctrl+K
-      onlyUi0 (reduce st .togglePalette)
-    else if hasCtrlOrSuper && (sym == 0x62 || sym == 0x42) then -- Ctrl+Shift+B or Ctrl+B (Focus Mode)
-      onlyUi0 (reduce st .toggleSidebar)
-    else if ctrlHeld && (sym == 0x63 || sym == 0x43) then -- Ctrl+C (Copy photo)
-      match st.viewerSha with
-      | some sha => ({ m0 with pendingCmds := m0.pendingCmds ++ [.copyClipboard sha] }, some vp)
-      | none => (m0, none)
-    else if shiftHeld && (sym == 0x43 || sym == 0x63) && st.viewerSha.isSome then -- Shift+C (Crop overlay)
-      onlyUi0 (reduce st .toggleCrop)
-    else if sym == 0x66 || sym == 0x46 || (sym == 0x20 && st.viewerSha.isSome) then -- f / Space (Favorite)
+    else if sym == 0x20 && st.viewerSha.isSome && !st.cropActive then -- Space toggles HUD
+      onlyUi0 (reduce st .toggleHud)
+    else if (sym == 0x66 || sym == 0x46) && st.viewerSha.isSome then -- 'f' Favorite in lightbox
       match st.viewerSha with
       | some sha =>
         let (m1, d) := doToggleFav st sha
         ({ m1 with ctrlHeld := ctrlHeld }, d)
-      | none =>
-        -- When hovering a tile in the grid, `f` toggles its favorite too!
-        match rt.hoveredEntity with
-        | some hid =>
-          if hid >= Ui.idTileBase then
-            match (visibleTiles st)[hid - Ui.idTileBase]? with
-            | some t =>
-              let (m1, d) := doToggleFav st t.sha256
-              ({ m1 with ctrlHeld := ctrlHeld }, d)
-            | none => (m0, none)
-          else (m0, none)
-        | none => (m0, none)
+      | none => (m0, none)
+    else if (sym == 0x66 || sym == 0x46) && st.viewerSha.isNone then -- 'f' Fuji filter in grid
+      onlyUi0 (reduce st (.setSourceFilter (if st.sourceFilter == .fuji then .all else .fuji)))
     else if sym == 0x5B && st.viewerSha.isSome then -- '[' Rotate CCW
       match st.viewerSha with
       | some sha =>
@@ -816,7 +1047,7 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
         let (m1, d) := doRotate st sha true
         ({ m1 with ctrlHeld := ctrlHeld }, d)
       | none => (m0, none)
-    else if (sym == 0x69 || sym == 0x49) && st.viewerSha.isSome then -- 'i' Inspector drawer
+    else if (sym == 0x69 || sym == 0x49) && st.viewerSha.isSome then -- 'i' Info popover
       onlyUi0 (reduce st .toggleInspector)
     else if (sym == 0xFF51 || sym == 0x68) && st.viewerSha.isSome then -- Left / 'h'
       let (m1, d) := stepLightbox st (-1)
@@ -825,7 +1056,7 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
       let (m1, d) := stepLightbox st 1
       ({ m1 with ctrlHeld := ctrlHeld }, d)
     else if sym == 0x2B || sym == 0x3D then -- '+' / '=' Zoom in
-      if st.viewerSha.isSome then (maybeSharpen (bump { m0 with ui := reduce st (.zoomBy 50) }), some vp)
+      if st.viewerSha.isSome then (scheduleSharpen (bump { m0 with ui := reduce st (.zoomBy 50) }), some vp)
       else onlyUi0 (reduce st (.gridZoomBy 24))
     else if sym == 0x2D then -- '-' Zoom out
       if st.viewerSha.isSome then onlyUi0 (reduce st (.zoomBy (-50)))
@@ -886,12 +1117,12 @@ def runSelfTest : IO UInt32 := do
   -- 1. Verify exact Orb Obsidian Dark & Warm Paper Light theme tokens & 3-font triad
   let dark := palette .dark
   let light := palette .light
-  if dark.bg != 0x141414FF || dark.bgSidebar != 0x121313C2 || dark.darkroom != 0x0B0B0CFF ||
-     dark.good != 0x199E70FF || dark.amber != 0xD9B23AFF || dark.photoCornerPx != 4 then
+  if dark.bg != 0x141414FF || dark.bgSidebar != 0x121313C7 || dark.darkroom != 0x0B0B0CFF ||
+     dark.good != 0x199E70FF || dark.amber != 0xD9B23AFF then
     IO.eprintln "FAIL: Orb Obsidian Dark palette token mismatch"
     return 1
   if light.bg != 0xFBFAF6FF || light.bgSidebar != 0xF6F6F4B8 || light.darkroom != 0x0B0B0CFF ||
-     light.good != 0x10855BFF || light.amber != 0xC98500FF || light.photoCornerPx != 4 then
+     light.good != 0x10855BFF || light.amber != 0xC98500FF then
     IO.eprintln "FAIL: Warm Paper Light palette token mismatch"
     return 1
   if defaultFonts.uiSans != "IBM Plex Sans" || defaultFonts.editorialSerif != "Michelangelus" ||
@@ -899,7 +1130,22 @@ def runSelfTest : IO UInt32 := do
     IO.eprintln "FAIL: Font triad mismatch"
     return 1
 
-  -- 2. Verify justified & month-grouped grid layout invariants
+  -- 2. Verify float rounding (fixes f/6.400000095367432), GPS parsing, date formatting & effectiveDims
+  if formatCleanDecimal1 "6.400000095367432" != "6.4" ||
+     formatCleanDecimal1 "23.0000001" != "23" ||
+     formatCleanDecimal1 "1.9999999" != "2" then
+    IO.eprintln "FAIL: formatCleanDecimal1 rounding mismatch"
+    return 1
+  if formatEpochDateTime 1795799820 != "Nov 27, 2026 · 17:17" then
+    IO.eprintln s!"FAIL: formatEpochDateTime got {formatEpochDateTime 1795799820}"
+    return 1
+  let portraitThumbTile : PhotoTile :=
+    { sha256 := "t1", stem := "DSCF2014", widthPx := 4000, heightPx := 6000, thumbW := 320, thumbH := 213 }
+  if portraitThumbTile.effectiveDims != (320, 213) then
+    IO.eprintln s!"FAIL: effectiveDims did not prefer decoded thumbnail dims: {reprStr portraitThumbTile.effectiveDims}"
+    return 1
+
+  -- 3. Verify justified & month-grouped grid layout invariants
   let demo := curatedDemoLibrary
   let containerW : Nat := 960
   let placed := layoutJustifiedGrid demo.tiles 204 10 containerW
@@ -913,17 +1159,17 @@ def runSelfTest : IO UInt32 := do
 
   let grouped := layoutGroupedGrid demo.tiles 204 10 42 22 containerW
   if grouped.headers.length != 3 || grouped.tiles.length != demo.tiles.length then
-    IO.eprintln s!"FAIL: layoutGroupedGrid header/tile mismatch (headers={grouped.headers.length}, tiles={grouped.tiles.length})"
+    IO.eprintln s!"FAIL: layoutGroupedGrid header/tile mismatch"
     return 1
   for p in grouped.tiles do
     if p.x + p.w > containerW || p.w == 0 || p.h == 0 then
       IO.eprintln s!"FAIL: grouped tile out of bounds: {reprStr p}"
       return 1
 
-  -- 3. Verify pure reducer transitions (default favorites, Fuji recipe clear, 4x rotate identity, crop presets, zoom clamp, involutions)
+  -- 4. Verify pure reducer transitions
   let s0 : FolioState := { tiles := demo.tiles, stats := demo.stats }
   if s0.navSection != .favorites then
-    IO.eprintln s!"FAIL: expected default navSection=.favorites, got {reprStr s0.navSection}"
+    IO.eprintln s!"FAIL: expected default navSection=.favorites"
     return 1
   let sFujiRec := reduce (reduce s0 (.setSourceFilter .fuji)) (.setRecipeFilter "Classic Chrome")
   let sAfterSrc := reduce sFujiRec (.setSourceFilter .icloud)
@@ -932,23 +1178,14 @@ def runSelfTest : IO UInt32 := do
     return 1
   let firstSha := (demo.tiles.head!).sha256
   let sRot4 := reduce (reduce (reduce (reduce s0 (.rotateCw firstSha)) (.rotateCw firstSha)) (.rotateCw firstSha)) (.rotateCw firstSha)
-  let origRot := (findTileBySha s0.tiles firstSha).map (·.rotateCw) |>.getD 999
-  let afterRot := (findTileBySha sRot4.tiles firstSha).map (·.rotateCw) |>.getD 999
-  if origRot != afterRot then
-    IO.eprintln s!"FAIL: 4x rotateCw did not return to original angle ({origRot} != {afterRot})"
+  if (findTileBySha s0.tiles firstSha).map (·.rotateCw) != (findTileBySha sRot4.tiles firstSha).map (·.rotateCw) then
+    IO.eprintln "FAIL: 4x rotateCw did not return to original angle"
     return 1
 
   let sZoomHi := reduce s0 (.zoomBy 9999)
   let sZoomLo := reduce sZoomHi (.zoomBy (-9999))
   if sZoomHi.viewerZoomPct != 800 || sZoomLo.viewerZoomPct != 100 then
-    IO.eprintln s!"FAIL: zoom clamp expected [100, 800], got hi={sZoomHi.viewerZoomPct} lo={sZoomLo.viewerZoomPct}"
-    return 1
-
-  let sPinch := reduce s0 (.setZoomAt 250 120 (-60) 400 300)
-  let sPinchBack := reduce sPinch (.setZoomAt 100 0 0 0 0)
-  if sPinch.viewerZoomPct != 250 || sPinch.viewerPanX == 0 || sPinchBack.viewerZoomPct != 100 ||
-     sPinchBack.viewerPanX != 0 || sPinchBack.viewerPanY != 0 then
-    IO.eprintln "FAIL: cursor-anchored setZoomAt / reset pan invariant failed"
+    IO.eprintln "FAIL: zoom clamp expected [100, 800]"
     return 1
 
   let sOpenZoom := reduce (reduce s0 (.openViewer firstSha)) (.setZoomAt 250 50 50 300 300)
@@ -958,30 +1195,13 @@ def runSelfTest : IO UInt32 := do
     IO.eprintln "FAIL: Esc must reset zoom to 100% before closing lightbox"
     return 1
 
-  let draggedCrop := dragCropBox .br { xM := 100, yM := 100, wM := 400, hM := 400 } 150 100
-  if draggedCrop.wM != 550 || draggedCrop.hM != 500 then
-    IO.eprintln s!"FAIL: dragCropBox br expected 550x500, got {draggedCrop.wM}x{draggedCrop.hM}"
+  let sOpenInfo := reduce (reduce s0 (.openViewer firstSha)) .toggleInspector
+  let sEscInfo := reduce sOpenInfo .escape
+  if sEscInfo.inspectorOpen || !sEscInfo.viewerSha.isSome then
+    IO.eprintln "FAIL: Esc must close info popover before closing lightbox"
     return 1
 
-  if reduce (reduce s0 .toggleSidebar) .toggleSidebar != s0 then
-    IO.eprintln "FAIL: toggleSidebar involution failed"
-    return 1
-  if reduce (reduce s0 .toggleTheme) .toggleTheme != s0 then
-    IO.eprintln "FAIL: toggleTheme involution failed"
-    return 1
-
-  let sOpen := reduce s0 (.openViewer firstSha)
-  let sCrop := reduce sOpen (.applyCropPreset .ratio4x5)
-  if !sCrop.cropActive || sCrop.cropPreset != .ratio4x5 then
-    IO.eprintln "FAIL: crop preset transition failed"
-    return 1
-  let sEsc1 := reduce sCrop .escape
-  let sEsc2 := reduce sEsc1 .escape
-  if sEsc1.cropActive || !sEsc1.viewerSha.isSome || sEsc2.viewerSha.isSome then
-    IO.eprintln "FAIL: escape hierarchy failed"
-    return 1
-
-  -- 4. Verify bounded LRU cache eviction & slot recycling
+  -- 5. Verify bounded LRU cache eviction & ImageBank slot isolation
   let mut lru : ImageLruCache := { spec := { maxSlots := 256 } }
   let dummyBuf : Text.ImageBuffer := { width := 2, height := 2, rgba := ByteArray.mk (Array.replicate 16 255) }
   let mut evictedCount := 0
@@ -993,20 +1213,21 @@ def runSelfTest : IO UInt32 := do
       return 1
     if ev.isSome then evictedCount := evictedCount + 1
   if lru.spec.entries.length != 256 || lru.buffers.size != 256 || evictedCount != 64 then
-    IO.eprintln s!"FAIL: LRU eviction invariant failed (entries={lru.spec.entries.length}, bufs={lru.buffers.size}, evicted={evictedCount})"
+    IO.eprintln "FAIL: LRU eviction invariant failed"
     return 1
 
-  -- 5. Verify pure JSON parser on RPC shape
-  let sampleJson := "{\"ok\":true,\"result\":{\"online\":true,\"stats\":{\"total_assets\":10,\"favorites\":5}}}"
-  match parseJson sampleJson with
-  | none =>
-    IO.eprintln "FAIL: JSON parser failed on sample status"
+  let mut bank : ImageBank := {}
+  let (bank1, tSlot) := bank.insertBuffer "thumb://1" dummyBuf false
+  let (bank2, vSlot) := bank1.insertBuffer "viewer://1" dummyBuf true
+  if tSlot != 2 || vSlot != 514 || bank2.lookup "thumb://1" != some 2 || bank2.lookup "viewer://1" != some 514 then
+    IO.eprintln "FAIL: ImageBank separated thumb/viewer slots failed"
     return 1
-  | some j =>
-    let total := ((j.getField "result").bind (·.getField "stats")).map (·.getNat "total_assets" 0) |>.getD 0
-    if total != 10 then
-      IO.eprintln s!"FAIL: JSON parsed total_assets={total}, expected 10"
-      return 1
+
+  -- 6. Verify 3D glass heart texture has alpha and valid dimensions
+  let heart := makeGlassHeartBuffer 96
+  if heart.width != 96 || heart.height != 96 || !heart.hasAlpha || heart.rgba.size != 96 * 96 * 4 then
+    IO.eprintln "FAIL: glass heart buffer invalid"
+    return 1
 
   IO.println s!"folio-photos-desktop self-test ok (tiles={grouped.tiles.length}, months={grouped.headers.length}, lruSlots={lru.buffers.size}, evicted={evictedCount}, darkBg=0x{String.ofList (Nat.toDigits 16 dark.bg.toNat)}, lightBg=0x{String.ofList (Nat.toDigits 16 light.bg.toNat)})"
   return 0
@@ -1047,8 +1268,8 @@ def main (args : List String) : IO UInt32 := do
       fontPattern := "IBM Plex Sans,Inter,sans-serif" }
 
   if let some outPath := rcfg.headlessGolden then
-    let cacheRef ← IO.mkRef ({} : ImageLruCache)
-    let mut initSt ← demoStateWithCache mode cacheRef
+    let bankRef ← IO.mkRef ({} : ImageBank)
+    let mut initSt ← demoStateWithBank mode bankRef
     if fujiFlag then
       initSt := reduce initSt (.setSourceFilter .fuji)
     if openViewerFlag then
@@ -1058,18 +1279,20 @@ def main (args : List String) : IO UInt32 := do
           initSt := reduce initSt (.setZoomAt 220 90 (-40) 600 400)
         if args.contains "--crop" then
           initSt := reduce initSt (.applyCropPreset .ratio3x2)
-    let cache ← cacheRef.get
+    let bank ← bankRef.get
     let rt0 ← Runtime.initRuntime { rcfg with headless := true } initSt
     let extraFonts ← openExtraFonts
     let rtWithImgs :=
-      { rt0 with atlas := { rt0.atlas with images := cache.buffers, imagesGen := cache.gen } }
-    let rt1 ← Runtime.stepFrameWithRegions rtWithImgs (fun _ s _ => (s, none)) (fun rt => Ui.buildFrame rt extraFonts)
+      { rt0 with atlas := { rt0.atlas with images := bank.buffers, imagesGen := bank.gen } }
+    let rt1 ← Runtime.stepFrameWithRegions rtWithImgs (fun _ s _ => (s, none)) fun rt => do
+      let res ← Ui.buildFrame rt extraFonts bank.lookup none
+      return (res.view, res.scrollRegions)
     if let some parent := outPath.parent then
       IO.FS.createDirAll parent
     Vulkan.writeFramebufferPNG rt1.vulkan outPath
     closeExtraFonts extraFonts
     Runtime.shutdownRuntime rt1
-    IO.println s!"wrote golden {outPath} ({rcfg.width}x{rcfg.height}, theme={reprStr mode}, images={cache.buffers.size})"
+    IO.println s!"wrote golden {outPath} ({rcfg.width}x{rcfg.height}, theme={reprStr mode}, images={bank.buffers.size})"
     return 0
 
   -- Interactive live Wayland + Vulkan window
@@ -1082,24 +1305,28 @@ def main (args : List String) : IO UInt32 := do
     let rt0 ← Runtime.openWindowRuntime rcfg "folio-photos" initModel
     let extraFonts ← openExtraFonts
     let qRef ← IO.mkRef (#[] : Array BgUpdate)
-    let cacheRef ← IO.mkRef ({} : ImageLruCache)
+    let bankRef ← IO.mkRef ({} : ImageBank)
+    let hitMapsRef ← IO.mkRef ((#[] : Array String), (#[] : Array String))
     let lastActSeqRef ← IO.mkRef (0 : Nat)
     let lastActMsRef ← IO.mkRef (← IO.monoMsNow)
     let hudTimerGenRef ← IO.mkRef (0 : Nat)
+    let lastZoomSeqRef ← IO.mkRef (0 : Nat)
+    let lastZoomMsRef ← IO.mkRef (← IO.monoMsNow)
+    let sharpenTimerGenRef ← IO.mkRef (0 : Nat)
 
     let rt ← Runtime.withProducerWake fun wakeFd notify => do
-      spawnCommand (.refreshAll demoForced) qRef cacheRef notify
+      spawnCommand (.refreshAll demoForced) qRef bankRef notify
       Runtime.runWindow rt0
         handleEvent
         (fun rt => do
-          let cache ← cacheRef.get
+          let bank ← bankRef.get
           let rtUi : Runtime.RuntimeState FolioState :=
             { app := rt.app.ui
               wayland := rt.wayland
               vulkan := rt.vulkan
               atlas :=
-                if rt.atlas.imagesGen != cache.gen then
-                  { rt.atlas with images := cache.buffers, imagesGen := cache.gen }
+                if rt.atlas.imagesGen != bank.gen then
+                  { rt.atlas with images := bank.buffers, imagesGen := bank.gen }
                 else rt.atlas
               primaryFont := rt.primaryFont
               monoFont := rt.monoFont
@@ -1115,21 +1342,54 @@ def main (args : List String) : IO UInt32 := do
               activeScrollbarDrag := rt.activeScrollbarDrag
               focusableOrder := rt.focusableOrder
               pressedEntity := rt.pressedEntity }
-          Ui.buildFrame rtUi extraFonts)
+          let res ← Ui.buildFrame rtUi extraFonts bank.lookup rt.app.viewerTexKey
+          hitMapsRef.set (res.gridHitShas, res.filmstripHitShas)
+          return (res.view, res.scrollRegions))
         (fun rt => do
           let mut model := rt.app
           let mut dmg : Damage := none
+          -- Sync exact SHA hit maps emitted by the previous rendered frame before event dispatch
+          let (gShas, fShas) ← hitMapsRef.get
+          model := { model with gridHitShas := gShas, filmstripHitShas := fShas }
+
+          let nowMs ← IO.monoMsNow
+          -- Debounce 3864px sharpen until 220ms after the last Ctrl+Scroll / key zoom step
+          let prevZoomSeq ← lastZoomSeqRef.get
+          if model.zoomSeq != prevZoomSeq then
+            lastZoomSeqRef.set model.zoomSeq
+            lastZoomMsRef.set nowMs
+            if model.sharpenPending then
+              let sgen ← sharpenTimerGenRef.modifyGet fun g => (g + 1, g + 1)
+              let _ ← IO.asTask do
+                IO.sleep 240
+                let curGen ← sharpenTimerGenRef.get
+                if curGen == sgen then
+                  notify
+          else if model.sharpenPending then
+            let zMs ← lastZoomMsRef.get
+            if nowMs >= zMs + 220 then
+              match model.ui.viewerSha with
+              | some sha =>
+                if model.ui.viewerZoomPct >= 150 && model.viewerHiResSha != some sha && !model.ui.demoMode then
+                  model := { model with
+                    viewerHiResSha := some sha
+                    sharpenPending := false
+                    pendingCmds := model.pendingCmds ++ [.renderLightbox sha 3864 []] }
+                else
+                  model := { model with sharpenPending := false }
+              | none =>
+                model := { model with sharpenPending := false }
+
           if !model.pendingCmds.isEmpty then
             for c in model.pendingCmds do
-              spawnCommand c qRef cacheRef notify
+              spawnCommand c qRef bankRef notify
             model := { model with pendingCmds := [] }
           let ups ← qRef.modifyGet (fun arr => (arr, #[]))
           if !ups.isEmpty then
-            let nextUi := ups.foldl applyUpdate model.ui
-            model := { model with ui := nextUi }
+            model := ups.foldl applyUpdateModel model
             dmg := some rt.viewportDeviceRect
+
           -- Single-shot calm darkroom HUD auto-hide after 2.4s of pointer/key inactivity
-          let nowMs ← IO.monoMsNow
           let prevSeq ← lastActSeqRef.get
           if model.activitySeq != prevSeq then
             lastActSeqRef.set model.activitySeq

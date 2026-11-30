@@ -20,6 +20,10 @@ structure Palette where
   surfaceElevated : Color
   darkroom : Color
   border : Color
+  borderSoft : Color
+  rowHover : Color
+  rowActive : Color
+  pillFill : Color
   fgStrong : Color
   fg : Color
   fgMuted : Color
@@ -35,28 +39,36 @@ structure Palette where
 def palette : ThemeMode → Palette
   | .dark =>
     { bg := 0x141414FF
-      bgSidebar := 0x121313C2
+      bgSidebar := 0x121313C7   -- exact Orb Linux sidebar opacity: 78% (199/255) over Hyprland blur
       surface := 0x1A1918FF
-      surfaceElevated := 0x212121FF
+      surfaceElevated := 0x222224FF
       darkroom := 0x0B0B0CFF
-      border := 0x2F2F2FFF
-      fgStrong := 0xE6E6E5FF
+      border := 0x2C2C2CFF
+      borderSoft := 0xFFFFFF10
+      rowHover := 0xD8D8D70E
+      rowActive := 0xD8D8D718
+      pillFill := 0xD8D8D712
+      fgStrong := 0xECECEBFF
       fg := 0xD8D8D7FF
       fgMuted := 0x8E8E93FF
-      fgSubtle := 0x636366FF
+      fgSubtle := 0x68686CFF
       good := 0x199E70FF
       accent := 0x86AEE4FF
       amber := 0xD9B23AFF
-      rose := 0xEF7F8BFF
+      rose := 0xE53955FF
       bad := 0xE05D5DFF
-      photoCornerPx := 4 }
+      photoCornerPx := 5 }
   | .light =>
     { bg := 0xFBFAF6FF
-      bgSidebar := 0xF6F6F4B8
+      bgSidebar := 0xF6F6F4B8   -- exact Orb Linux light sidebar opacity: 72% (184/255) over Hyprland blur
       surface := 0xF3F1EBFF
       surfaceElevated := 0xE9E5DBFF
       darkroom := 0x0B0B0CFF
-      border := 0xE0DFD9FF
+      border := 0xE8E7E2FF
+      borderSoft := 0x24242310
+      rowHover := 0x2424230B
+      rowActive := 0x24242315
+      pillFill := 0x2424230F
       fgStrong := 0x171614FF
       fg := 0x26231EFF
       fgMuted := 0x5C574DFF
@@ -64,9 +76,9 @@ def palette : ThemeMode → Palette
       good := 0x10855BFF
       accent := 0x2D6FD1FF
       amber := 0xC98500FF
-      rose := 0xD4586AFF
+      rose := 0xD42E4BFF
       bad := 0xC0283AFF
-      photoCornerPx := 4 }
+      photoCornerPx := 5 }
 
 structure FontStack where
   uiSans : String := "IBM Plex Sans"

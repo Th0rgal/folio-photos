@@ -39,6 +39,10 @@ pub struct AssetRecord {
     pub aperture: Option<f32>,
     pub shutter: Option<String>,
     pub iso: Option<u32>,
+    #[serde(default)]
+    pub gps_lat: Option<f64>,
+    #[serde(default)]
+    pub gps_lon: Option<f64>,
     pub recipe_film: Option<String>,
     pub recipe: Option<FujiRecipe>,
     pub stack_id: Option<String>,
@@ -153,6 +157,8 @@ impl Catalog {
                aperture REAL,
                shutter TEXT,
                iso INTEGER,
+               gps_lat REAL,
+               gps_lon REAL,
                recipe_film TEXT,
                recipe_json TEXT,
                stack_id TEXT,
@@ -213,7 +219,36 @@ impl Catalog {
                value TEXT NOT NULL
              );",
         )?;
+        // Additive migrations for existing catalogs created before GPS columns were added.
+        let _ = conn.execute("ALTER TABLE assets ADD COLUMN gps_lat REAL", []);
+        let _ = conn.execute("ALTER TABLE assets ADD COLUMN gps_lon REAL", []);
         Ok(Self { conn })
+    }
+
+    pub fn update_asset_dimensions(
+        &self,
+        sha256: &str,
+        width: u32,
+        height: u32,
+    ) -> Result<(), CatalogError> {
+        self.conn.execute(
+            "UPDATE assets SET width = ?2, height = ?3 WHERE sha256 = ?1",
+            params![sha256, width as i64, height as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_asset_gps(
+        &self,
+        sha256: &str,
+        gps_lat: f64,
+        gps_lon: f64,
+    ) -> Result<(), CatalogError> {
+        self.conn.execute(
+            "UPDATE assets SET gps_lat = ?2, gps_lon = ?3 WHERE sha256 = ?1",
+            params![sha256, gps_lat, gps_lon],
+        )?;
+        Ok(())
     }
 
     pub fn upsert_asset(&self, a: &AssetRecord) -> Result<(), CatalogError> {
@@ -226,11 +261,11 @@ impl Catalog {
             "INSERT INTO assets (
                sha256, stem, ext, source, b2_original_key, local_path, size_bytes,
                width, height, captured_at, month_key, camera_make, camera_model,
-               focal_length_mm, aperture, shutter, iso, recipe_film, recipe_json,
+               focal_length_mm, aperture, shutter, iso, gps_lat, gps_lon, recipe_film, recipe_json,
                stack_id, has_raw_pair, tier0_ready, tier1_ready, archived_b2
              ) VALUES (
                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13,
-               ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24
+               ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26
              )
              ON CONFLICT(sha256) DO UPDATE SET
                local_path = COALESCE(excluded.local_path, assets.local_path),
@@ -246,6 +281,8 @@ impl Catalog {
                aperture = COALESCE(excluded.aperture, assets.aperture),
                shutter = COALESCE(excluded.shutter, assets.shutter),
                iso = COALESCE(excluded.iso, assets.iso),
+               gps_lat = COALESCE(excluded.gps_lat, assets.gps_lat),
+               gps_lon = COALESCE(excluded.gps_lon, assets.gps_lon),
                recipe_film = COALESCE(excluded.recipe_film, assets.recipe_film),
                recipe_json = COALESCE(excluded.recipe_json, assets.recipe_json),
                has_raw_pair = MAX(assets.has_raw_pair, excluded.has_raw_pair),
@@ -270,6 +307,8 @@ impl Catalog {
                 a.aperture,
                 a.shutter,
                 a.iso.map(|v| v as i64),
+                a.gps_lat,
+                a.gps_lon,
                 a.recipe_film,
                 recipe_json,
                 a.stack_id,
@@ -678,7 +717,7 @@ SELECT
   COALESCE(e.favorite, 0), COALESCE(e.rotate_cw, 0), e.crop_json,
   COALESCE(e.hidden, 0), COALESCE(e.pin_original, 0), e.caption,
   COALESCE(e.tags_json, '[]'), COALESCE(e.albums_json, '[]'),
-  v.local_path
+  v.local_path, a.gps_lat, a.gps_lon
 FROM assets a
 LEFT JOIN asset_edits e ON e.asset_sha = a.sha256
 LEFT JOIN favorites_vault v ON v.asset_sha = a.sha256
@@ -709,6 +748,8 @@ fn map_asset_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AssetRecord> {
         aperture: r.get(14)?,
         shutter: r.get(15)?,
         iso: r.get::<_, Option<i64>>(16)?.map(|v| v as u32),
+        gps_lat: r.get(33)?,
+        gps_lon: r.get(34)?,
         recipe_film: r.get(17)?,
         recipe: recipe_json.and_then(|s| serde_json::from_str(&s).ok()),
         stack_id: r.get(19)?,
@@ -752,6 +793,8 @@ mod tests {
             aperture: Some(2.0),
             shutter: Some("1/250s".into()),
             iso: Some(400),
+            gps_lat: Some(38.7139),
+            gps_lon: Some(-9.1394),
             recipe_film: Some("Classic Neg.".into()),
             recipe: None,
             stack_id: None,
@@ -829,5 +872,28 @@ mod tests {
         assert_eq!(stats.total_assets, 2);
         assert_eq!(stats.favorites, 1);
         assert_eq!(stats.total_ops, 3);
+    }
+
+    #[test]
+    fn catalog_gps_and_dimension_updates_persist() {
+        let cat = Catalog::open_in_memory().unwrap();
+        let mut a = dummy_asset("sha_gps", "DSCF0099", PhotoSource::Fuji);
+        a.width = 4000;
+        a.height = 6000;
+        a.gps_lat = None;
+        a.gps_lon = None;
+        cat.upsert_asset(&a).unwrap();
+
+        let loaded = cat.get_asset("sha_gps").unwrap().unwrap();
+        assert_eq!(loaded.gps_lat, None);
+        assert_eq!(loaded.gps_lon, None);
+
+        cat.update_asset_gps("sha_gps", 35.0116, 135.7681).unwrap();
+        cat.update_asset_dimensions("sha_gps", 6000, 4000).unwrap();
+
+        let updated = cat.get_asset("sha_gps").unwrap().unwrap();
+        assert!((updated.gps_lat.unwrap() - 35.0116).abs() < 1e-6);
+        assert!((updated.gps_lon.unwrap() - 135.7681).abs() < 1e-6);
+        assert_eq!((updated.width, updated.height), (6000, 4000));
     }
 }

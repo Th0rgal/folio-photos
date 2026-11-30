@@ -121,6 +121,8 @@ pub fn ingest_photo_bytes(
         aperture: exif.aperture,
         shutter: exif.shutter,
         iso: exif.iso,
+        gps_lat: exif.gps_lat,
+        gps_lon: exif.gps_lon,
         recipe_film: exif.recipe.as_ref().map(|r| r.film.clone()),
         recipe: exif.recipe,
         stack_id: Some(stack_id_for(source, &month_key, &stem)),
@@ -300,6 +302,11 @@ pub fn ingest_takeout(
                 if !dry_run
                     && let Some(sc) = sidecar
                 {
+                    if rec.gps_lat.is_none()
+                        && let (Some(lat), Some(lon)) = (sc.gps_lat, sc.gps_lon)
+                    {
+                        let _ = catalog.update_asset_gps(&rec.sha256, lat, lon);
+                    }
                     let mut ops = Vec::new();
                     if sc.favorited {
                         ops.push(SyncOp {
@@ -429,6 +436,8 @@ pub fn index_b2_prefix(
                 aperture: None,
                 shutter: None,
                 iso: None,
+                gps_lat: None,
+                gps_lon: None,
                 recipe_film: None,
                 recipe: None,
                 stack_id: Some(stack_id_for(source, &month_key, &stem)),
