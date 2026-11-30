@@ -4,28 +4,18 @@
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-    <!-- Outer Alabaster Monolith frame (52x44 centered at 54,54 -> 28..80, 32..76) -->
-    <path
-        android:fillColor="#FFFFFF"
-        android:pathData="M36,32 L72,32 Q80,32 80,40 L80,68 Q80,76 72,76 L36,76 Q28,76 28,68 L28,40 Q28,32 36,32 Z"
-        android:strokeWidth="1.6"
-        android:strokeColor="#DCE0E6" />
-    <!-- Inner dark monolith viewfinder plate -->
-    <path
-        android:fillColor="#171614"
-        android:pathData="M39,38 L69,38 Q74,38 74,43 L74,65 Q74,70 69,70 L39,70 Q34,70 34,65 L34,43 Q34,38 39,38 Z" />
-    <!-- Crisp carved viewfinder aperture ring -->
-    <path
-        android:fillColor="#00000000"
-        android:pathData="M54,45.5 A8.5,8.5 0 1,0 54,62.5 A8.5,8.5 0 1,0 54,45.5 Z"
-        android:strokeWidth="2.2"
-        android:strokeColor="#FBFAF6" />
-    <!-- Inner shutter dot -->
-    <path
-        android:fillColor="#FBFAF6"
-        android:pathData="M54,51.6 A2.4,2.4 0 1,0 54,56.4 A2.4,2.4 0 1,0 54,51.6 Z" />
-    <!-- Top-right B2 / Vault green status indicator dot -->
-    <path
-        android:fillColor="#10855B"
-        android:pathData="M67.5,42.3 A2.3,2.3 0 1,0 67.5,46.9 A2.3,2.3 0 1,0 67.5,42.3 Z" />
+    <path android:fillColor="#F4E9CF" android:pathData="M37.41,38.39 L62.17,34.69 C63.86,34.44 65.43,35.6 65.68,37.29 L69.82,64.97 C70.07,66.66 68.91,68.23 67.22,68.49 L42.46,72.19 C40.77,72.44 39.2,71.27 38.94,69.58 L34.81,41.91 C34.55,40.22 35.72,38.64 37.41,38.39 Z" />
+    <path android:fillColor="#1B1510" android:pathData="M43.45,38.67 L68.2,38.67 C69.91,38.67 71.3,40.06 71.3,41.77 L71.3,69.05 C71.3,70.76 69.91,72.14 68.2,72.14 L43.45,72.14 C41.74,72.14 40.36,70.76 40.36,69.05 L40.36,41.77 C40.36,40.06 41.74,38.67 43.45,38.67 Z" />
+    <group>
+        <clip-path android:pathData="M43.45,38.67 L68.2,38.67 C69.91,38.67 71.3,40.06 71.3,41.77 L71.3,69.05 C71.3,70.76 69.91,72.14 68.2,72.14 L43.45,72.14 C41.74,72.14 40.36,70.76 40.36,69.05 L40.36,41.77 C40.36,40.06 41.74,38.67 43.45,38.67 Z" />
+        <path android:fillColor="#F4E9CF" android:pathData="M60.75,44.72 C62.85,44.72 64.55,46.42 64.55,48.52 C64.55,50.61 62.85,52.31 60.75,52.31 C58.65,52.31 56.95,50.61 56.95,48.52 C56.95,46.42 58.65,44.72 60.75,44.72 Z" />
+    </group>
+    <group>
+        <clip-path android:pathData="M43.45,38.67 L68.2,38.67 C69.91,38.67 71.3,40.06 71.3,41.77 L71.3,69.05 C71.3,70.76 69.91,72.14 68.2,72.14 L43.45,72.14 C41.74,72.14 40.36,70.76 40.36,69.05 L40.36,41.77 C40.36,40.06 41.74,38.67 43.45,38.67 Z" />
+        <path android:fillColor="#F4E9CF" android:pathData="M38.39,63.56 Q48.09,54.98 56.25,60.89 Q63.28,65.95 73.55,59.34 L73.55,74.25 L38.39,74.25 Z" />
+    </group>
+    <group>
+        <clip-path android:pathData="M43.45,38.67 L68.2,38.67 C69.91,38.67 71.3,40.06 71.3,41.77 L71.3,69.05 C71.3,70.76 69.91,72.14 68.2,72.14 L43.45,72.14 C41.74,72.14 40.36,70.76 40.36,69.05 L40.36,41.77 C40.36,40.06 41.74,38.67 43.45,38.67 Z" />
+        <path android:fillColor="#1B1510" android:pathData="M38.39,68.48 Q51.33,63.42 62.16,67.36 Q68.48,69.61 73.55,66.66 L73.55,74.25 L38.39,74.25 Z" />
+    </group>
 </vector>
