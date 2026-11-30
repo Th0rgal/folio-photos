@@ -35,11 +35,12 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.Cloud
+import androidx.compose.material.icons.rounded.Collections
 import androidx.compose.material.icons.rounded.CloudOff
 import androidx.compose.material.icons.rounded.FavoriteBorder
 import androidx.compose.material.icons.rounded.PhotoCamera
 import androidx.compose.material.icons.rounded.PhotoLibrary
+import androidx.compose.material.icons.rounded.Screenshot
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Smartphone
 import androidx.compose.material.icons.rounded.Tune
@@ -130,7 +131,8 @@ fun LibraryScreen(
                     LibraryFilter.FUJI -> a.source == PhotoSource.FUJI
                     LibraryFilter.CANON -> a.source == PhotoSource.CANON
                     LibraryFilter.PHONE -> a.source == PhotoSource.PHONE
-                    LibraryFilter.CLOUD -> a.source == PhotoSource.ICLOUD || a.source == PhotoSource.GOOGLE
+                    LibraryFilter.SCREENSHOT -> a.source == PhotoSource.SCREENSHOT
+                    LibraryFilter.OTHER -> a.source == PhotoSource.OTHER
                 }
             }
             val recMatch = if (activeFilter == LibraryFilter.FUJI && activeRecipe != null) {
@@ -217,7 +219,8 @@ fun LibraryScreen(
             LibraryFilter.FUJI to assets.count { it.source == PhotoSource.FUJI },
             LibraryFilter.CANON to assets.count { it.source == PhotoSource.CANON },
             LibraryFilter.PHONE to assets.count { it.source == PhotoSource.PHONE },
-            LibraryFilter.CLOUD to assets.count { it.source == PhotoSource.ICLOUD || it.source == PhotoSource.GOOGLE },
+            LibraryFilter.SCREENSHOT to assets.count { it.source == PhotoSource.SCREENSHOT },
+            LibraryFilter.OTHER to assets.count { it.source == PhotoSource.OTHER },
         )
     }
 
@@ -366,7 +369,7 @@ fun LibraryScreen(
             }
         }
 
-        // 5 calm source filter pills with icons: All · Fuji · Canon · Phone · Cloud (+ Fuji-only recipe strip)
+        // Calm capture-source filter pills: All · Fuji · Canon · Phone · Screenshots · Other (+ Fuji-only recipe strip)
         if (!favoritesMode) {
             Row(
                 modifier = Modifier
@@ -381,7 +384,8 @@ fun LibraryScreen(
                         LibraryFilter.FUJI -> Icons.Rounded.PhotoCamera
                         LibraryFilter.CANON -> Icons.Rounded.CameraAlt
                         LibraryFilter.PHONE -> Icons.Rounded.Smartphone
-                        LibraryFilter.CLOUD -> Icons.Rounded.Cloud
+                        LibraryFilter.SCREENSHOT -> Icons.Rounded.Screenshot
+                        LibraryFilter.OTHER -> Icons.Rounded.Collections
                     }
                     SourceFilterPill(
                         label = filter.label,

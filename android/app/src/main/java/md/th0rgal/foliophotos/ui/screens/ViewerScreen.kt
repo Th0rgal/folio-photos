@@ -1070,10 +1070,10 @@ private fun FrostedInfoAndRecipeCard(
 
             HorizontalDivider(color = Color(0xFFEAE5DC).copy(alpha = 0.14f), thickness = 0.75.dp)
 
-            // EXIF Metadata
+            // Capture & EXIF Metadata (strictly separate from cloud storage)
             Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
                 Text(
-                    text = "EXIF METADATA",
+                    text = "CAPTURE & EXIF",
                     style = folioMonoStyle(
                         size = 9.5.sp,
                         weight = FontWeight.Medium,
@@ -1081,11 +1081,12 @@ private fun FrostedInfoAndRecipeCard(
                         letterSpacing = 1.sp,
                     ),
                 )
+                FrostedMetadataRow("Source", asset.source.label)
                 FrostedMetadataRow("Captured", formatCaptureDate(asset.capturedAt))
-                FrostedMetadataRow(
-                    "Camera",
-                    listOfNotNull(asset.cameraMake, asset.cameraModel).joinToString(" ").ifBlank { asset.source.label },
-                )
+                val cameraLabel = listOfNotNull(asset.cameraMake, asset.cameraModel).joinToString(" ").trim()
+                if (cameraLabel.isNotBlank()) {
+                    FrostedMetadataRow("Camera", cameraLabel)
+                }
                 val exifLine = formatExifLine(asset)
                 if (exifLine.isNotBlank()) FrostedMetadataRow("Exposure", exifLine)
                 if (asset.width > 0 && asset.height > 0) {
@@ -1104,10 +1105,10 @@ private fun FrostedInfoAndRecipeCard(
 
             HorizontalDivider(color = Color(0xFFEAE5DC).copy(alpha = 0.14f), thickness = 0.75.dp)
 
-            // Backblaze B2 Provenance & Offline Vault
+            // Cloud Storage (Backblaze B2) & Offline Vault
             Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
                 Text(
-                    text = "BACKBLAZE B2 & VAULT",
+                    text = "CLOUD STORAGE (BACKBLAZE B2)",
                     style = folioMonoStyle(
                         size = 9.5.sp,
                         weight = FontWeight.Medium,
@@ -1115,19 +1116,19 @@ private fun FrostedInfoAndRecipeCard(
                         letterSpacing = 1.sp,
                     ),
                 )
-                FrostedMetadataRow("Source", asset.source.label)
-                FrostedMetadataRow("B2 Archive", if (asset.archivedB2) "Verified in B2" else "Pending upload")
+                FrostedMetadataRow("Cloud Backup", if (asset.archivedB2) "Stored in Backblaze B2" else "Queued for Backblaze B2")
                 if (asset.b2OriginalKey.isNotBlank()) {
                     FrostedMetadataRow("B2 Key", asset.b2OriginalKey)
                 }
                 FrostedMetadataRow("SHA-256", asset.sha256.take(20) + "…")
                 FrostedMetadataRow(
-                    "Offline Vault",
+                    "Device Copy",
                     when {
-                        asset.isPinnedOffline && asset.pinnedTier == "t2" -> "Pinned Tier-2 Original"
-                        asset.isPinnedOffline -> "Pinned Tier-1 (2048px)"
+                        asset.isPinnedOffline && asset.pinnedTier == "t2" -> "Pinned Original"
+                        asset.isPinnedOffline -> "Pinned 2048px"
+                        asset.localPath?.startsWith("content://") == true -> "On this phone"
                         asset.favorite -> "Queued for offline pin"
-                        else -> "Not pinned"
+                        else -> "Cloud only"
                     },
                 )
             }

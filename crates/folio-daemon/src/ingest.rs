@@ -7,8 +7,8 @@ use folio_core::exif::{
     month_key_from_epoch, parse_apple_aae_sidecar, parse_exif, parse_google_takeout_sidecar,
 };
 use folio_core::identity::{
-    b2_original_key, b2_tier0_key, b2_tier1_key, is_raw_ext, is_supported_photo_ext, sha256_bytes,
-    stack_id_for,
+    b2_original_key, b2_tier0_key, b2_tier1_key, classify_photo_source, is_raw_ext,
+    is_supported_photo_ext, sha256_bytes, stack_id_for,
 };
 use folio_core::media::build_derivatives;
 use folio_core::{AssetRecord, Catalog, PhotoSource};
@@ -59,6 +59,15 @@ pub fn ingest_photo_bytes(
         .to_ascii_lowercase();
 
     let exif = parse_exif(bytes);
+    let path_str = local_path.map(|p| p.to_string_lossy().to_string());
+    let resolved_source = classify_photo_source(
+        exif.camera_make.as_deref(),
+        exif.camera_model.as_deref(),
+        existing_b2_key.or(path_str.as_deref()),
+        filename,
+        &ext,
+        Some(source),
+    );
     let captured_at = exif
         .captured_at
         .or(fallback_captured_at)
@@ -107,9 +116,9 @@ pub fn ingest_photo_bytes(
         sha256: sha,
         stem: stem.clone(),
         ext: ext.clone(),
-        source,
+        source: resolved_source,
         b2_original_key: b2_key,
-        local_path: local_path.map(|p| p.to_string_lossy().to_string()),
+        local_path: path_str,
         size_bytes: bytes.len() as u64,
         width,
         height,
@@ -125,7 +134,7 @@ pub fn ingest_photo_bytes(
         gps_lon: exif.gps_lon,
         recipe_film: exif.recipe.as_ref().map(|r| r.film.clone()),
         recipe: exif.recipe,
-        stack_id: Some(stack_id_for(source, &month_key, &stem)),
+        stack_id: Some(stack_id_for(resolved_source, &month_key, &stem)),
         has_raw_pair: is_raw_ext(&ext),
         tier0_ready,
         tier1_ready,
@@ -284,7 +293,7 @@ pub fn ingest_takeout(
             &bytes,
             fname,
             Some(&path),
-            PhotoSource::Google,
+            PhotoSource::Other,
             b2,
             None,
             fallback_ts,
@@ -351,9 +360,10 @@ pub const DEFAULT_B2_PHOTO_PREFIXES: &[(&str, PhotoSource)] = &[
     ("pictures/canon", PhotoSource::Canon),
     ("canon", PhotoSource::Canon),
     ("pictures/phone", PhotoSource::Phone),
-    ("pictures/icloud", PhotoSource::ICloud),
-    ("pictures/google", PhotoSource::Google),
-    ("photos/originals", PhotoSource::Local),
+    ("pictures/screenshots", PhotoSource::Screenshot),
+    ("pictures/icloud", PhotoSource::Other),
+    ("pictures/google", PhotoSource::Other),
+    ("photos/originals", PhotoSource::Other),
 ];
 
 /// Resolve configured B2 photo prefixes (respecting optional `FOLIO_B2_PREFIXES` env override
@@ -369,7 +379,7 @@ pub fn configured_b2_photo_prefixes() -> Vec<(String, PhotoSource)> {
                 }
                 let (pref, src) = match trimmed.split_once(':') {
                     Some((p, s)) => (p.trim(), PhotoSource::from_str_loose(s)),
-                    None => (trimmed, infer_source_from_b2_key(trimmed, PhotoSource::Local)),
+                    None => (trimmed, infer_source_from_b2_key(trimmed, PhotoSource::Other)),
                 };
                 if pref.is_empty() {
                     None
@@ -389,23 +399,15 @@ pub fn configured_b2_photo_prefixes() -> Vec<(String, PhotoSource)> {
 }
 
 fn infer_source_from_b2_key(full_key: &str, fallback: PhotoSource) -> PhotoSource {
-    if fallback != PhotoSource::Local {
-        return fallback;
-    }
-    let lower = full_key.to_ascii_lowercase();
-    if lower.contains("/fuji/") || lower.starts_with("fuji/") || lower.contains("dscf") {
-        PhotoSource::Fuji
-    } else if lower.contains("/canon/") || lower.starts_with("canon/") || lower.ends_with(".cr3") || lower.ends_with(".cr2") {
-        PhotoSource::Canon
-    } else if lower.contains("/phone/") || lower.contains("dcim") || lower.contains("pxl_") {
-        PhotoSource::Phone
-    } else if lower.contains("/icloud/") {
-        PhotoSource::ICloud
-    } else if lower.contains("/google/") {
-        PhotoSource::Google
-    } else {
-        fallback
-    }
+    let fname = Path::new(full_key)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(full_key);
+    let ext = Path::new(fname)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("");
+    classify_photo_source(None, None, Some(full_key), fname, ext, Some(fallback))
 }
 
 /// Non-destructively index all configured Backblaze B2 photo prefixes (`pictures/fuji`,

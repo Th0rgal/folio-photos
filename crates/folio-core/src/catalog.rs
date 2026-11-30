@@ -223,7 +223,71 @@ impl Catalog {
         // Additive migrations for existing catalogs created before GPS columns were added.
         let _ = conn.execute("ALTER TABLE assets ADD COLUMN gps_lat REAL", []);
         let _ = conn.execute("ALTER TABLE assets ADD COLUMN gps_lon REAL", []);
-        Ok(Self { conn })
+        let cat = Self { conn };
+        cat.reclassify_legacy_sources()?;
+        Ok(cat)
+    }
+
+    /// Idempotent migration that upgrades legacy storage-mixed sources (`icloud`, `google`, `local`)
+    /// and previously misclassified phone rows (e.g. Fuji/Canon shots or screenshots stored on phone)
+    /// to their true capture origin (`fuji`, `canon`, `phone`, `screenshot`, `other`).
+    fn reclassify_legacy_sources(&self) -> Result<(), CatalogError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT sha256, source, stem, ext, b2_original_key, local_path, camera_make, camera_model
+             FROM assets",
+        )?;
+        let rows: Vec<(String, String, String, String, String, Option<String>, Option<String>, Option<String>)> = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+
+        for (sha, raw_src, stem, ext, b2_key, local_path, make, model) in rows {
+            let current = PhotoSource::from_str_loose(&raw_src);
+            let hint = if matches!(
+                raw_src.trim().to_ascii_lowercase().as_str(),
+                "icloud" | "google" | "local" | "other" | "phone"
+            ) {
+                if raw_src.eq_ignore_ascii_case("phone") {
+                    Some(PhotoSource::Phone)
+                } else {
+                    None
+                }
+            } else {
+                Some(current)
+            };
+            let path_hint = if !b2_key.is_empty() {
+                Some(b2_key.as_str())
+            } else {
+                local_path.as_deref()
+            };
+            let filename = format!("{stem}.{ext}");
+            let classified = crate::identity::classify_photo_source(
+                make.as_deref(),
+                model.as_deref(),
+                path_hint,
+                &filename,
+                &ext,
+                hint,
+            );
+            if classified.as_str() != raw_src {
+                self.conn.execute(
+                    "UPDATE assets SET source = ?2 WHERE sha256 = ?1",
+                    params![sha, classified.as_str()],
+                )?;
+            }
+        }
+        Ok(())
     }
 
     pub fn update_asset_dimensions(
@@ -269,6 +333,11 @@ impl Catalog {
                ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26
              )
              ON CONFLICT(sha256) DO UPDATE SET
+               source = CASE
+                 WHEN excluded.source != 'other' AND (assets.source IN ('other', 'local', 'icloud', 'google') OR excluded.source IN ('fuji', 'canon', 'screenshot'))
+                   THEN excluded.source
+                 ELSE assets.source
+               END,
                local_path = COALESCE(excluded.local_path, assets.local_path),
                b2_original_key = CASE WHEN excluded.b2_original_key != '' THEN excluded.b2_original_key ELSE assets.b2_original_key END,
                size_bytes = CASE WHEN excluded.size_bytes > 0 THEN excluded.size_bytes ELSE assets.size_bytes END,
@@ -502,8 +571,29 @@ impl Catalog {
             .as_ref()
             .map(serde_json::to_string)
             .transpose()?;
+        let refined_source: Option<String> = self
+            .get_asset(sha256)?
+            .map(|existing| {
+                let path_hint = if !existing.b2_original_key.is_empty() {
+                    Some(existing.b2_original_key.as_str())
+                } else {
+                    existing.local_path.as_deref()
+                };
+                let filename = format!("{}.{}", existing.stem, existing.ext);
+                crate::identity::classify_photo_source(
+                    meta.camera_make.as_deref().or(existing.camera_make.as_deref()),
+                    meta.camera_model.as_deref().or(existing.camera_model.as_deref()),
+                    path_hint,
+                    &filename,
+                    &existing.ext,
+                    Some(existing.source),
+                )
+                .as_str()
+                .to_string()
+            });
         self.conn.execute(
             "UPDATE assets SET
+               source = COALESCE(?18, source),
                width = CASE WHEN ?2 > 0 THEN ?2 ELSE width END,
                height = CASE WHEN ?3 > 0 THEN ?3 ELSE height END,
                captured_at = COALESCE(?4, captured_at),
@@ -539,6 +629,7 @@ impl Catalog {
                 recipe_json,
                 tier0_ready as i64,
                 tier1_ready as i64,
+                refined_source,
             ],
         )?;
         Ok(())

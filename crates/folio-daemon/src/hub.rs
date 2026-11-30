@@ -444,7 +444,7 @@ async fn upload_photo(
         .source
         .as_deref()
         .map(PhotoSource::from_str_loose)
-        .unwrap_or(PhotoSource::Phone);
+        .unwrap_or(PhotoSource::Other);
     let filename = q.filename.unwrap_or_else(|| "upload.jpg".to_string());
     let st_clone = st.clone();
     let (record, is_new) = tokio::task::spawn_blocking(move || {

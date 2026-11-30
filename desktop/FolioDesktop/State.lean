@@ -7,32 +7,37 @@ namespace FolioDesktop
 inductive SourceFilter where
   | all
   | fuji
-  | phone
-  | icloud
-  | google
   | canon
+  | phone
+  | screenshot
+  | other
   deriving DecidableEq, Repr, Inhabited
 
 def SourceFilter.toRpcString : SourceFilter → String
   | .all => "all"
   | .fuji => "fuji"
-  | .phone => "phone"
-  | .icloud => "icloud"
-  | .google => "google"
   | .canon => "canon"
+  | .phone => "phone"
+  | .screenshot => "screenshot"
+  | .other => "other"
 
 def SourceFilter.label : SourceFilter → String
   | .all => "All"
   | .fuji => "Fuji"
-  | .phone => "Phone"
-  | .icloud => "iCloud"
-  | .google => "Google"
   | .canon => "Canon"
+  | .phone => "Phone"
+  | .screenshot => "Screenshots"
+  | .other => "Other"
 
 def SourceFilter.matchesSource (f : SourceFilter) (src : String) : Bool :=
+  let s := src.toLower
   match f with
   | .all => true
-  | other => src.toLower == other.toRpcString
+  | .other => s == "other" || s == "local" || s == "icloud" || s == "google"
+  | .fuji => s == "fuji"
+  | .canon => s == "canon"
+  | .phone => s == "phone"
+  | .screenshot => s == "screenshot"
 
 inductive NavSection where
   | allPhotos

@@ -49,17 +49,17 @@ def idNavSync : EntityId := 13
 -- Source filters (both sidebar & top toolbar)
 def idSrcAll : EntityId := 20
 def idSrcFuji : EntityId := 21
-def idSrcPhone : EntityId := 22
-def idSrcICloud : EntityId := 23
-def idSrcGoogle : EntityId := 24
-def idSrcCanon : EntityId := 25
+def idSrcCanon : EntityId := 22
+def idSrcPhone : EntityId := 23
+def idSrcScreenshot : EntityId := 24
+def idSrcOther : EntityId := 25
 
 def idSideSrcAll : EntityId := 30
 def idSideSrcFuji : EntityId := 31
-def idSideSrcPhone : EntityId := 32
-def idSideSrcICloud : EntityId := 33
-def idSideSrcGoogle : EntityId := 34
-def idSideSrcCanon : EntityId := 35
+def idSideSrcCanon : EntityId := 32
+def idSideSrcPhone : EntityId := 33
+def idSideSrcScreenshot : EntityId := 34
+def idSideSrcOther : EntityId := 35
 
 -- Toolbar buttons
 def idBtnPalette : EntityId := 40
@@ -135,10 +135,10 @@ def paletteActions : List (String × String) :=
   , ("Toggle Focus Mode (Hide Sidebar)", "Ctrl+Shift+B")
   , ("Toggle Dark / Warm Paper Theme", "T")
   , ("Filter Source: Fujifilm", "F")
-  , ("Filter Source: Phone", "")
-  , ("Filter Source: iCloud", "")
-  , ("Filter Source: Google Photos", "")
   , ("Filter Source: Canon", "")
+  , ("Filter Source: Phone", "")
+  , ("Filter Source: Screenshots", "")
+  , ("Filter Source: Other", "")
   , ("Clear All Filters", "Esc")
   , ("Sync Now with Hub & B2", "R")
   ]
@@ -227,16 +227,29 @@ def folioIconPaths (name : String) : List (List (Int × Int)) :=
   | "zoom" =>
     [[(98, 28), (132, 28), (132, 62)], [(132, 28), (94, 66)],
      [(62, 132), (28, 132), (28, 98)], [(28, 132), (66, 94)]]
+  | "screenshot" =>
+    -- Clean four-corner capture viewfinder frame
+    [[(28, 56), (28, 28), (56, 28)],
+     [(104, 28), (132, 28), (132, 56)],
+     [(132, 104), (132, 132), (104, 132)],
+     [(56, 132), (28, 132), (28, 104)],
+     [(58, 58), (102, 58), (102, 102), (58, 102), (58, 58)]]
+  | "other" =>
+    -- Clean 2x2 collection squares
+    [[(28, 28), (72, 28), (72, 72), (28, 72), (28, 28)],
+     [(88, 28), (132, 28), (132, 72), (88, 72), (88, 28)],
+     [(28, 88), (72, 88), (72, 132), (28, 132), (28, 88)],
+     [(88, 88), (132, 88), (132, 132), (88, 132), (88, 88)]]
   | _ =>
     [[(32, 32), (128, 32), (128, 128), (32, 128), (32, 32)]]
 
 private def sourceIconName : SourceFilter → String
-  | .all    => "images"
-  | .fuji   => "camera"
-  | .phone  => "phone"
-  | .icloud => "cloud"
-  | .google => "globe"
-  | .canon  => "camera"
+  | .all        => "images"
+  | .fuji       => "camera"
+  | .canon      => "camera"
+  | .phone      => "phone"
+  | .screenshot => "screenshot"
+  | .other      => "other"
 
 -- =============================================================================
 -- Scene Builder Helpers
@@ -708,10 +721,10 @@ def buildFrame (rt : Runtime.RuntimeState FolioState) (fonts : ExtraFonts)
           let b2Dot := if t.archivedB2 then pal.good else pal.amber
           b := pushQuad b innerX (cy - 7) 6 6 b2Dot 3
           let archTxt :=
-            if t.archivedB2 && t.pinnedOffline then "Archived B2 · Pinned offline"
-            else if t.archivedB2 then "Archived in Backblaze B2"
-            else if t.pinnedOffline then "Local · Pinned offline"
-            else "Local archive"
+            if t.archivedB2 && t.pinnedOffline then "Backblaze B2 · Pinned offline"
+            else if t.archivedB2 then "Stored in Backblaze B2"
+            else if t.pinnedOffline then "Queued for B2 · Pinned offline"
+            else "Queued for Backblaze B2"
           b ← drawText b rt.monoFont 9 (innerX + 12) cy 0x8E8E96FF archTxt
           if hasTags && cy + 18 < cardY + cardH then
             cy := cy + 16
@@ -992,10 +1005,10 @@ def buildFrame (rt : Runtime.RuntimeState FolioState) (fonts : ExtraFonts)
     sy := sy + 10
     let sources : List (EntityId × SourceFilter × String) :=
       [ (idSideSrcFuji, .fuji, "Fuji")
-      , (idSideSrcPhone, .phone, "Phone")
-      , (idSideSrcICloud, .icloud, "iCloud")
-      , (idSideSrcGoogle, .google, "Google")
       , (idSideSrcCanon, .canon, "Canon")
+      , (idSideSrcPhone, .phone, "Phone")
+      , (idSideSrcScreenshot, .screenshot, "Screenshots")
+      , (idSideSrcOther, .other, "Other")
       ]
     for (sid, sf, lbl) in sources do
       let cnt := (st.tiles.filter (fun t => sf.matchesSource t.source)).length
@@ -1078,10 +1091,10 @@ def buildFrame (rt : Runtime.RuntimeState FolioState) (fonts : ExtraFonts)
   let toolbarSources : List (EntityId × SourceFilter × Int) :=
     [ (idSrcAll, .all, 42)
     , (idSrcFuji, .fuji, 48)
-    , (idSrcPhone, .phone, 58)
-    , (idSrcICloud, .icloud, 60)
-    , (idSrcGoogle, .google, 62)
     , (idSrcCanon, .canon, 58)
+    , (idSrcPhone, .phone, 58)
+    , (idSrcScreenshot, .screenshot, 92)
+    , (idSrcOther, .other, 56)
     ]
   let rightReserve : Int := 124
   for (sid, sf, pw) in toolbarSources do

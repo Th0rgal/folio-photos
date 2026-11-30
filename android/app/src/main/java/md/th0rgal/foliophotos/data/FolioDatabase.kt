@@ -177,6 +177,14 @@ class FolioDatabase(context: Context) : SQLiteOpenHelper(
                 ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
             )
             ON CONFLICT(sha256) DO UPDATE SET
+                source = CASE
+                    WHEN excluded.source != 'other' AND (
+                        assets.source IN ('other', 'local', 'icloud', 'google')
+                        OR excluded.source IN ('fuji', 'canon', 'screenshot')
+                    ) THEN excluded.source
+                    WHEN assets.source IN ('local', 'icloud', 'google') THEN excluded.source
+                    ELSE assets.source
+                END,
                 local_path = COALESCE(excluded.local_path, assets.local_path),
                 b2_original_key = CASE WHEN excluded.b2_original_key != '' THEN excluded.b2_original_key ELSE assets.b2_original_key END,
                 size_bytes = CASE WHEN excluded.size_bytes > 0 THEN excluded.size_bytes ELSE assets.size_bytes END,
@@ -487,11 +495,59 @@ class FolioDatabase(context: Context) : SQLiteOpenHelper(
     }
 
     @Synchronized
+    fun clearLocalMediaCache() {
+        writableDatabase.delete("local_media_map", null, null)
+    }
+
+    @Synchronized
+    fun updateLocalAssetClassification(
+        sha256: String,
+        source: PhotoSource,
+        cameraMake: String?,
+        cameraModel: String?,
+        focalLengthMm: Float?,
+        aperture: Float?,
+        shutter: String?,
+        iso: Int?,
+        capturedAt: Long,
+        monthKey: String,
+    ) {
+        writableDatabase.execSQL(
+            """
+            UPDATE assets SET
+                source = ?,
+                camera_make = ?,
+                camera_model = ?,
+                focal_length_mm = COALESCE(?, focal_length_mm),
+                aperture = COALESCE(?, aperture),
+                shutter = COALESCE(?, shutter),
+                iso = COALESCE(?, iso),
+                captured_at = CASE WHEN ? > 0 THEN ? ELSE captured_at END,
+                month_key = CASE WHEN ? != '1970-01' THEN ? ELSE month_key END
+            WHERE sha256 = ?
+            """.trimIndent(),
+            arrayOf<Any?>(
+                source.wireName,
+                cameraMake,
+                cameraModel,
+                focalLengthMm,
+                aperture,
+                shutter,
+                iso,
+                capturedAt,
+                capturedAt,
+                monthKey,
+                monthKey,
+                sha256,
+            ),
+        )
+    }
+
+    @Synchronized
     fun listUnbackedUpLocalAssets(limit: Int = 80): List<PhotoAsset> {
         val sql = """
             $ASSET_SELECT_SQL
-            WHERE a.source = 'phone'
-              AND a.local_path IS NOT NULL
+            WHERE a.local_path LIKE 'content://%'
               AND a.archived_b2 = 0
               AND a.sha256 NOT IN (SELECT sha256 FROM dcim_uploads)
               AND COALESCE(e.hidden, 0) = 0
@@ -556,7 +612,7 @@ class FolioDatabase(context: Context) : SQLiteOpenHelper(
         val dcimCount = querySingleInt(db, "SELECT COUNT(*) FROM dcim_uploads", null)
         val localPhoneCount = querySingleInt(
             db,
-            "SELECT COUNT(*) FROM assets WHERE source = 'phone' AND local_path IS NOT NULL",
+            "SELECT COUNT(*) FROM assets WHERE local_path LIKE 'content://%'",
             null,
         )
         val lastHlc = querySingleString(db, "SELECT COALESCE(MAX(hlc), '') FROM crdt_ops", null).orEmpty()

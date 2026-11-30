@@ -8,22 +8,156 @@ import java.util.Locale
 import java.util.TimeZone
 import java.util.TreeMap
 
+/**
+ * Capture origin / source category of an asset.
+ *
+ * Strictly separated from cloud storage location: all assets are archived to Backblaze B2
+ * (tracked independently by `archivedB2` and `b2OriginalKey`).
+ */
 enum class PhotoSource(val wireName: String, val label: String) {
     FUJI("fuji", "FUJI"),
-    PHONE("phone", "PHONE"),
-    ICLOUD("icloud", "ICLOUD"),
-    GOOGLE("google", "GOOGLE"),
     CANON("canon", "CANON"),
-    LOCAL("local", "LOCAL");
+    PHONE("phone", "PHONE"),
+    SCREENSHOT("screenshot", "SCREENSHOT"),
+    OTHER("other", "OTHER");
 
     companion object {
+        private val PHONE_TOKENS = listOf(
+            "motorola",
+            "moto ",
+            "razr",
+            "apple",
+            "iphone",
+            "ipad",
+            "google",
+            "pixel",
+            "samsung",
+            "sm-",
+            "oneplus",
+            "xiaomi",
+            "redmi",
+            "poco",
+            "nothing",
+            "huawei",
+            "honor",
+            "oppo",
+            "vivo",
+            "realme",
+            "fairphone",
+            "xperia",
+        )
+
+        private val OTHER_CAMERA_TOKENS = listOf(
+            "sony",
+            "nikon",
+            "leica",
+            "ricoh",
+            "olympus",
+            "om digital",
+            "panasonic",
+            "lumix",
+            "hasselblad",
+            "pentax",
+            "sigma",
+        )
+
         fun fromWire(raw: String?): PhotoSource = when (raw?.trim()?.lowercase(Locale.US)) {
             "fuji", "fujifilm" -> FUJI
-            "phone", "razr", "android", "dcim" -> PHONE
-            "icloud", "apple" -> ICLOUD
-            "google", "gphotos", "takeout" -> GOOGLE
             "canon" -> CANON
-            else -> LOCAL
+            "phone", "razr", "android", "dcim", "iphone" -> PHONE
+            "screenshot", "screenshots", "screen" -> SCREENSHOT
+            else -> OTHER
+        }
+
+        /**
+         * Authoritative capture-source classifier matching Rust `folio_core::identity::classify_photo_source`.
+         * Prefers real EXIF camera make/model over path/caller hints so Fuji or Canon shots saved
+         * on the phone are classified as `FUJI`/`CANON` instead of `PHONE`.
+         */
+        fun classify(
+            cameraMake: String?,
+            cameraModel: String?,
+            relativePath: String?,
+            displayName: String,
+            ext: String,
+            fallbackHint: PhotoSource? = null,
+        ): PhotoSource {
+            val make = cameraMake?.trim()?.lowercase(Locale.US).orEmpty()
+            val model = cameraModel?.trim()?.lowercase(Locale.US).orEmpty()
+            val cam = "$make $model".trim()
+            if (cam.isNotEmpty()) {
+                if (cam.contains("fuji")) return FUJI
+                if (cam.contains("canon")) return CANON
+                if (PHONE_TOKENS.any { cam.contains(it) }) return PHONE
+                if (!cam.contains("xperia") && OTHER_CAMERA_TOKENS.any { cam.contains(it) }) return OTHER
+            }
+
+            val cleanExt = ext.trim().trimStart('.').lowercase(Locale.US)
+            if (cleanExt == "raf") return FUJI
+            if (cleanExt == "cr3" || cleanExt == "cr2" || cleanExt == "crw") return CANON
+
+            val pathLower = relativePath.orEmpty().replace('\\', '/').lowercase(Locale.US)
+            val dotIdx = displayName.lastIndexOf('.')
+            val stemLower = (if (dotIdx > 0) displayName.substring(0, dotIdx) else displayName)
+                .trim()
+                .lowercase(Locale.US)
+
+            if (pathLower.contains("screenshot") ||
+                pathLower.contains("screen_shot") ||
+                pathLower.contains("screen shot") ||
+                stemLower.startsWith("screenshot") ||
+                stemLower.startsWith("screen_shot") ||
+                stemLower.startsWith("screen shot") ||
+                stemLower.startsWith("capture_") ||
+                stemLower.startsWith("grim_") ||
+                stemLower.startsWith("hyprshot")
+            ) {
+                return SCREENSHOT
+            }
+
+            if (hasPathToken(pathLower, "fuji") ||
+                pathLower.contains("fujifilm") ||
+                pathLower.contains("fujix") ||
+                pathLower.contains("xapp") ||
+                isFujiStem(stemLower)
+            ) {
+                return FUJI
+            }
+            if (hasPathToken(pathLower, "canon") || pathLower.contains("100canon")) {
+                return CANON
+            }
+            if (pathLower.contains("dcim/camera") ||
+                pathLower.contains("dcim/opencamera") ||
+                hasPathToken(pathLower, "phone") ||
+                stemLower.startsWith("pxl_") ||
+                stemLower.startsWith("mvimg_") ||
+                isPhoneDatedStem(stemLower)
+            ) {
+                return PHONE
+            }
+
+            if (fallbackHint != null && fallbackHint != OTHER) {
+                return fallbackHint
+            }
+            return OTHER
+        }
+
+        private fun hasPathToken(pathLower: String, token: String): Boolean =
+            pathLower.split('/', '_', '-', ' ').any { it == token }
+
+        private fun isFujiStem(stemLower: String): Boolean {
+            val rest = when {
+                stemLower.startsWith("dscf") -> stemLower.removePrefix("dscf")
+                stemLower.startsWith("_dsf") -> stemLower.removePrefix("_dsf")
+                else -> return false
+            }
+            return rest.firstOrNull()?.isDigit() == true
+        }
+
+        private fun isPhoneDatedStem(stemLower: String): Boolean {
+            if (!stemLower.startsWith("img_20")) return false
+            val rest = stemLower.removePrefix("img_20")
+            return rest.length >= 6 && rest.take(6).all { it.isDigit() }
         }
     }
 }
@@ -33,7 +167,8 @@ enum class LibraryFilter(val label: String) {
     FUJI("Fuji"),
     CANON("Canon"),
     PHONE("Phone"),
-    CLOUD("Cloud"),
+    SCREENSHOT("Screenshots"),
+    OTHER("Other"),
 }
 
 enum class FolioTab(val label: String) {

@@ -105,6 +105,11 @@ class FolioRepository private constructor(private val appContext: Context) {
         if (!isScanningCameraRoll.compareAndSet(false, true)) return@withContext 0
 
         try {
+            val needsReclassify = db.getSyncValue(KEY_SOURCE_CLASSIFIER_V2) != "1"
+            if (needsReclassify) {
+                db.clearLocalMediaCache()
+            }
+
             val resolver = appContext.contentResolver
             val projection = arrayOf(
                 MediaStore.Images.Media._ID,
@@ -138,6 +143,7 @@ class FolioRepository private constructor(private val appContext: Context) {
             )?.use { cursor ->
                 val idCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media._ID)
                 val nameCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.DISPLAY_NAME)
+                val relPathCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.RELATIVE_PATH)
                 val sizeCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.SIZE)
                 val widthCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.WIDTH)
                 val heightCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.HEIGHT)
@@ -173,6 +179,7 @@ class FolioRepository private constructor(private val appContext: Context) {
                         ?: continue
 
                     val displayName = cursor.getString(nameCol)?.takeIf { it.isNotBlank() } ?: "IMG_$id.jpg"
+                    val relativePath = cursor.getString(relPathCol).orEmpty()
                     val dotIdx = displayName.lastIndexOf('.')
                     val stem = if (dotIdx > 0) displayName.substring(0, dotIdx) else displayName
                     val ext = if (dotIdx > 0 && dotIdx < displayName.lastIndex) {
@@ -190,9 +197,11 @@ class FolioRepository private constructor(private val appContext: Context) {
                         height = tmp
                     }
 
+                    val exif = readLocalExif(uri)
                     val dateTakenMs = cursor.getLong(takenCol)
                     val dateAddedSec = cursor.getLong(addedCol)
                     val capturedAtSec = when {
+                        exif.capturedAtSec != null && exif.capturedAtSec > 0L -> exif.capturedAtSec
                         dateTakenMs > 0L -> dateTakenMs / 1000L
                         dateAddedSec > 0L -> dateAddedSec
                         dateMod > 0L -> dateMod
@@ -200,28 +209,65 @@ class FolioRepository private constructor(private val appContext: Context) {
                     }
                     val monthKey = formatMonthKey(capturedAtSec)
 
+                    val classifiedSource = PhotoSource.classify(
+                        cameraMake = exif.cameraMake,
+                        cameraModel = exif.cameraModel,
+                        relativePath = relativePath,
+                        displayName = displayName,
+                        ext = ext,
+                        fallbackHint = null,
+                    )
+                    // Never fabricate the phone's Build.MODEL onto Fuji/Canon/Screenshot/Other files.
+                    val resolvedMake = exif.cameraMake
+                    val resolvedModel = exif.cameraModel
+
                     val existing = db.getAsset(sha)
                     val asset = if (existing != null) {
+                        if (needsReclassify) {
+                            db.updateLocalAssetClassification(
+                                sha256 = sha,
+                                source = classifiedSource,
+                                cameraMake = resolvedMake,
+                                cameraModel = resolvedModel,
+                                focalLengthMm = exif.focalLengthMm,
+                                aperture = exif.aperture,
+                                shutter = exif.shutter,
+                                iso = exif.iso,
+                                capturedAt = capturedAtSec,
+                                monthKey = monthKey,
+                            )
+                        }
                         existing.copy(
+                            source = if (needsReclassify) classifiedSource else existing.source,
                             localPath = uriStr,
                             width = if (existing.width > 0) existing.width else width,
                             height = if (existing.height > 0) existing.height else height,
                             sizeBytes = if (existing.sizeBytes > 0L) existing.sizeBytes else size,
+                            cameraMake = if (needsReclassify) resolvedMake else (existing.cameraMake ?: resolvedMake),
+                            cameraModel = if (needsReclassify) resolvedModel else (existing.cameraModel ?: resolvedModel),
+                            focalLengthMm = existing.focalLengthMm ?: exif.focalLengthMm,
+                            aperture = existing.aperture ?: exif.aperture,
+                            shutter = existing.shutter ?: exif.shutter,
+                            iso = existing.iso ?: exif.iso,
                         )
                     } else {
                         PhotoAsset(
                             sha256 = sha,
                             stem = stem,
                             ext = ext,
-                            source = PhotoSource.PHONE,
+                            source = classifiedSource,
                             localPath = uriStr,
                             sizeBytes = size,
                             width = width,
                             height = height,
                             capturedAt = capturedAtSec,
                             monthKey = monthKey,
-                            cameraMake = Build.MANUFACTURER?.takeIf { it.isNotBlank() },
-                            cameraModel = Build.MODEL?.takeIf { it.isNotBlank() },
+                            cameraMake = resolvedMake,
+                            cameraModel = resolvedModel,
+                            focalLengthMm = exif.focalLengthMm,
+                            aperture = exif.aperture,
+                            shutter = exif.shutter,
+                            iso = exif.iso,
                         )
                     }
 
@@ -250,6 +296,10 @@ class FolioRepository private constructor(private val appContext: Context) {
                 pendingBatch.clear()
                 reloadLocalState()
             }
+            if (needsReclassify) {
+                db.setSyncValue(KEY_SOURCE_CLASSIFIER_V2, "1")
+                reloadLocalState()
+            }
             newlyIndexed
         } catch (_: SecurityException) {
             0
@@ -258,6 +308,65 @@ class FolioRepository private constructor(private val appContext: Context) {
         } finally {
             isScanningCameraRoll.set(false)
         }
+    }
+
+    private data class LocalExifInfo(
+        val cameraMake: String? = null,
+        val cameraModel: String? = null,
+        val focalLengthMm: Float? = null,
+        val aperture: Float? = null,
+        val shutter: String? = null,
+        val iso: Int? = null,
+        val capturedAtSec: Long? = null,
+    )
+
+    private fun readLocalExif(uri: Uri): LocalExifInfo = runCatching {
+        appContext.contentResolver.openInputStream(uri)?.use { input ->
+            val exif = ExifInterface(input)
+            val make = exif.getAttribute(ExifInterface.TAG_MAKE)?.trim()?.takeIf { it.isNotEmpty() }
+            val model = exif.getAttribute(ExifInterface.TAG_MODEL)?.trim()?.takeIf { it.isNotEmpty() }
+            val focal = exif.getAttributeDouble(ExifInterface.TAG_FOCAL_LENGTH, -1.0)
+                .takeIf { it > 0.0 }?.toFloat()
+            val fNum = exif.getAttributeDouble(ExifInterface.TAG_F_NUMBER, -1.0)
+                .takeIf { it > 0.0 }?.toFloat()
+            val expSec = exif.getAttributeDouble(ExifInterface.TAG_EXPOSURE_TIME, -1.0)
+                .takeIf { it > 0.0 }
+            val shutterStr = expSec?.let { formatExposureTime(it) }
+            @Suppress("DEPRECATION")
+            val iso = (exif.getAttribute("PhotographicSensitivity")
+                ?: exif.getAttribute(ExifInterface.TAG_ISO_SPEED_RATINGS))
+                ?.trim()?.split(' ', ',')?.firstOrNull()?.toIntOrNull()
+                ?.takeIf { it > 0 }
+            val dtStr = exif.getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL)
+                ?: exif.getAttribute(ExifInterface.TAG_DATETIME)
+            val dtEpoch = parseExifDateEpoch(dtStr)
+            LocalExifInfo(
+                cameraMake = make,
+                cameraModel = model,
+                focalLengthMm = focal,
+                aperture = fNum,
+                shutter = shutterStr,
+                iso = iso,
+                capturedAtSec = dtEpoch,
+            )
+        } ?: LocalExifInfo()
+    }.getOrDefault(LocalExifInfo())
+
+    private fun formatExposureTime(sec: Double): String = when {
+        sec >= 1.0 -> String.format(Locale.US, "%.1fs", sec).removeSuffix(".0s") +
+            if (String.format(Locale.US, "%.1fs", sec).endsWith(".0s")) "s" else ""
+        sec > 0.0 -> "1/${Math.round(1.0 / sec).coerceAtLeast(1)}s"
+        else -> ""
+    }.ifEmpty { "" }
+
+    private fun parseExifDateEpoch(raw: String?): Long? {
+        val clean = raw?.trim()?.takeIf { it.length >= 19 } ?: return null
+        return runCatching {
+            val fmt = SimpleDateFormat("yyyy:MM:dd HH:mm:ss", Locale.US).apply {
+                timeZone = TimeZone.getDefault()
+            }
+            fmt.parse(clean.substring(0, 19))?.time?.div(1000L)
+        }.getOrNull()
     }
 
     private fun sha256UriStream(uri: Uri): String? = runCatching {
@@ -895,6 +1004,7 @@ class FolioRepository private constructor(private val appContext: Context) {
     companion object {
         private const val PERIODIC_DCIM_WORK = "folio_dcim_periodic_backup"
         private const val ONESHOT_DCIM_WORK = "folio_dcim_oneshot_backup"
+        private const val KEY_SOURCE_CLASSIFIER_V2 = "migration.source_classifier_v2"
 
         @Volatile
         private var instance: FolioRepository? = null

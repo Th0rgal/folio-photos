@@ -690,14 +690,14 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
       onlyUi (reduce st (.setSourceFilter .all))
     else if eid == Ui.idSrcFuji || eid == Ui.idSideSrcFuji then
       onlyUi (reduce st (.setSourceFilter (if st.sourceFilter == .fuji && eid == Ui.idSideSrcFuji then .all else .fuji)))
-    else if eid == Ui.idSrcPhone || eid == Ui.idSideSrcPhone then
-      onlyUi (reduce st (.setSourceFilter (if st.sourceFilter == .phone && eid == Ui.idSideSrcPhone then .all else .phone)))
-    else if eid == Ui.idSrcICloud || eid == Ui.idSideSrcICloud then
-      onlyUi (reduce st (.setSourceFilter (if st.sourceFilter == .icloud && eid == Ui.idSideSrcICloud then .all else .icloud)))
-    else if eid == Ui.idSrcGoogle || eid == Ui.idSideSrcGoogle then
-      onlyUi (reduce st (.setSourceFilter (if st.sourceFilter == .google && eid == Ui.idSideSrcGoogle then .all else .google)))
     else if eid == Ui.idSrcCanon || eid == Ui.idSideSrcCanon then
       onlyUi (reduce st (.setSourceFilter (if st.sourceFilter == .canon && eid == Ui.idSideSrcCanon then .all else .canon)))
+    else if eid == Ui.idSrcPhone || eid == Ui.idSideSrcPhone then
+      onlyUi (reduce st (.setSourceFilter (if st.sourceFilter == .phone && eid == Ui.idSideSrcPhone then .all else .phone)))
+    else if eid == Ui.idSrcScreenshot || eid == Ui.idSideSrcScreenshot then
+      onlyUi (reduce st (.setSourceFilter (if st.sourceFilter == .screenshot && eid == Ui.idSideSrcScreenshot then .all else .screenshot)))
+    else if eid == Ui.idSrcOther || eid == Ui.idSideSrcOther then
+      onlyUi (reduce st (.setSourceFilter (if st.sourceFilter == .other && eid == Ui.idSideSrcOther then .all else .other)))
     -- Top toolbar controls
     else if eid == Ui.idBtnPalette then
       onlyUi (reduce st .togglePalette)
@@ -791,10 +791,10 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
       | 4 => onlyUi (reduce s0 .toggleSidebar)
       | 5 => onlyUi (reduce s0 .toggleTheme)
       | 6 => onlyUi (reduce s0 (.setSourceFilter .fuji))
-      | 7 => onlyUi (reduce s0 (.setSourceFilter .phone))
-      | 8 => onlyUi (reduce s0 (.setSourceFilter .icloud))
-      | 9 => onlyUi (reduce s0 (.setSourceFilter .google))
-      | 10 => onlyUi (reduce s0 (.setSourceFilter .canon))
+      | 7 => onlyUi (reduce s0 (.setSourceFilter .canon))
+      | 8 => onlyUi (reduce s0 (.setSourceFilter .phone))
+      | 9 => onlyUi (reduce s0 (.setSourceFilter .screenshot))
+      | 10 => onlyUi (reduce s0 (.setSourceFilter .other))
       | 11 => onlyUi { s0 with sourceFilter := .all, activeTag := "", activeRecipe := "", searchQuery := "", navSection := .allPhotos }
       | 12 => withCmd s0 .syncNow
       | _ => onlyUi s0
@@ -1172,7 +1172,7 @@ def runSelfTest : IO UInt32 := do
     IO.eprintln s!"FAIL: expected default navSection=.favorites"
     return 1
   let sFujiRec := reduce (reduce s0 (.setSourceFilter .fuji)) (.setRecipeFilter "Classic Chrome")
-  let sAfterSrc := reduce sFujiRec (.setSourceFilter .icloud)
+  let sAfterSrc := reduce sFujiRec (.setSourceFilter .phone)
   if !sAfterSrc.activeRecipe.isEmpty || sAfterSrc.navSection == .recipes then
     IO.eprintln "FAIL: switching source away from Fuji did not clear activeRecipe"
     return 1

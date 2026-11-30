@@ -642,7 +642,7 @@ def curatedDemoTiles : List PhotoTile :=
       hasRawPair := true, archivedB2 := true, favorite := false, pinnedOffline := false
       tags := ["coast", "landscape"] }
   , { sha256 := "a1f49c01e8b24d77a01234567890abcdef0123456789abcdef01234567890005"
-      stem := "IMG_7824", ext := "heic", source := "icloud"
+      stem := "IMG_7824", ext := "heic", source := "phone"
       b2OriginalKey := "photos/originals/2026/2026-11/20261109_091422_a1f49c05.heic"
       sizeBytes := 4180200, widthPx := 4032, heightPx := 3024, capturedAt := 1794215662, monthKey := "2026-11"
       cameraMake := "Apple", cameraModel := "iPhone 16 Pro"
@@ -672,10 +672,10 @@ def curatedDemoTiles : List PhotoTile :=
       hasRawPair := true, archivedB2 := true, favorite := false, pinnedOffline := false
       tags := ["portraits", "architecture"] }
   , { sha256 := "a1f49c01e8b24d77a01234567890abcdef0123456789abcdef01234567890008"
-      stem := "GP_20261012_AUTUMN", ext := "jpg", source := "google"
-      b2OriginalKey := "photos/originals/2026/2026-10/20261012_163011_a1f49c08.jpg"
-      sizeBytes := 3890120, widthPx := 4000, heightPx := 3000, capturedAt := 1791822611, monthKey := "2026-10"
-      cameraMake := "Google", cameraModel := "Pixel Archive"
+      stem := "Screenshot_20261012", ext := "png", source := "screenshot"
+      b2OriginalKey := "photos/originals/2026/2026-10/20261012_163011_a1f49c08.png"
+      sizeBytes := 1290120, widthPx := 2400, heightPx := 1500, capturedAt := 1791822611, monthKey := "2026-10"
+      cameraMake := "", cameraModel := ""
       focalLength := "26mm", aperture := "f/1.9", shutter := "1/320s", iso := 125
       gpsLatMicro := some 35011600, gpsLonMicro := some 135768100, locationLabel := "Kyoto, Japan"
       archivedB2 := true, favorite := false, pinnedOffline := false

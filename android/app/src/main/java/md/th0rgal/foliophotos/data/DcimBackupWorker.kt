@@ -49,7 +49,7 @@ class DcimBackupWorker(
                 hubUrl = settings.hubUrl,
                 bytes = bytes,
                 filename = asset.filename,
-                source = "phone",
+                source = asset.source.wireName,
             )
             if (uploadedAsset != null) {
                 val mediaId = asset.localPath

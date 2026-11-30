@@ -97,7 +97,7 @@ mod tests {
             &hub_cat,
             &hub_store,
             &icloud_dir,
-            PhotoSource::ICloud,
+            PhotoSource::Phone,
             Some(&b2),
             "dgx-spark",
             false,

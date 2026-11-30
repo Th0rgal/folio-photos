@@ -564,7 +564,7 @@ async fn dispatch(req: RpcRequest, ctx: &DaemonCtx) -> RpcResponse {
                 .get("source")
                 .and_then(|v| v.as_str())
                 .map(PhotoSource::from_str_loose)
-                .unwrap_or(PhotoSource::Local);
+                .unwrap_or(PhotoSource::Other);
             let dry_run = req
                 .params
                 .get("dry_run")
