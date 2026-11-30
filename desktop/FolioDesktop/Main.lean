@@ -49,124 +49,36 @@ private def sdHeartNorm (u v : Float) : Float :=
     let sgn := if hx - hy >= 0.0 then 1.0 else -1.0
     Float.sqrt mn * sgn
 
-private def heartDomeZ (u v : Float) : Float :=
-  let d := sdHeartNorm u v
-  if d >= 0.0 then 0.0
-  else
-    -- Smooth pillowed dome blending SDF depth with radial spherical fullness so the center is lush & glassy
-    let t := clamp01 ((-d) / 0.34)
-    let inv := 1.0 - t
-    let sdfDome := Float.sqrt (clamp01 (1.0 - inv * inv))
-    let r2 := u * u * 0.65 + (v + 0.06) * (v + 0.06) * 0.72
-    let sphDome := Float.sqrt (clamp01 (1.0 - r2))
-    sdfDome * 0.62 + sphDome * 0.38
-
-/-- Synthesize a supersampled `96×96` premultiplied RGBA8 3D ruby-red glass heart with
-smooth pillowed glass volume, translucent internal glow, Fresnel rim, crisp curved upper-left
-specular reflection, and soft crimson ambient halo. -/
+/-- Synthesize a clean, Apple Photos SF-Symbols–inspired `96×96` premultiplied RGBA8 crimson heart:
+crisp anti-aliased silhouette with a subtle vertical red gradient and zero heavy 3D gloss. -/
 private def makeGlassHeartBuffer (sz : Nat := 96) : Text.ImageBuffer := Id.run do
   let mut bytes := ByteArray.emptyWithCapacity (sz * sz * 4)
   let invHalf : Float := 2.0 / sz.toFloat
-  let eps : Float := 0.022
-  -- Key light direction (upper-left-front), normalized
-  let lx : Float := -0.45
-  let ly : Float := -0.58
-  let lz : Float := 0.679
-  -- Half vector H = normalize(L + V) with V = (0, 0, 1)
-  let hxL : Float := -0.244
-  let hyL : Float := -0.315
-  let hzL : Float := 0.917
   for py in [0:sz] do
     let v := (py.toFloat + 0.5) * invHalf - 1.0
     for px in [0:sz] do
       let u := (px.toFloat + 0.5) * invHalf - 1.0
       let d := sdHeartNorm u v
-      -- Soft crimson outer ambient glow
-      let glowA : Float :=
-        if d > -0.02 && d < 0.28 then
-          let gd := if d < 0.0 then 0.0 else d
-          0.32 * Float.exp (-gd * 11.0)
-        else 0.0
-      let cov := clamp01 ((0.014 - d) / 0.028)
+      let cov := clamp01 ((0.012 - d) / 0.024)
       if cov <= 0.001 then
-        if glowA <= 0.002 then
-          bytes := bytes.push 0 |>.push 0 |>.push 0 |>.push 0
-        else
-          let r := min 255 ((238.0 * glowA + 0.5).toUInt32.toNat)
-          let g := min 255 ((30.0 * glowA + 0.5).toUInt32.toNat)
-          let b := min 255 ((60.0 * glowA + 0.5).toUInt32.toNat)
-          let a := min 255 ((255.0 * glowA + 0.5).toUInt32.toNat)
-          bytes := bytes.push r.toUInt8 |>.push g.toUInt8 |>.push b.toUInt8 |>.push a.toUInt8
+        bytes := bytes.push 0 |>.push 0 |>.push 0 |>.push 0
       else
-        -- Smooth 3D pillowed surface normal from dome height gradient
-        let dzdx := (heartDomeZ (u + eps) v - heartDomeZ (u - eps) v) / (2.0 * eps)
-        let dzdy := (heartDomeZ u (v + eps) - heartDomeZ u (v - eps)) / (2.0 * eps)
-        let nLen := Float.sqrt (dzdx * dzdx + dzdy * dzdy + 1.0)
-        let nx := -dzdx / nLen
-        let ny := -dzdy / nLen
-        let nz := 1.0 / nLen
-
-        let ndotl := clamp01 (nx * lx + ny * ly + nz * lz)
-        let ndoth := clamp01 (nx * hxL + ny * hyL + nz * hzL)
-        let specPow := Float.pow ndoth 28.0
-        let fresnel := Float.pow (clamp01 (1.0 - nz)) 2.4
-
-        -- Deep cherry-to-ruby translucent glass body gradient
-        let gradY := clamp01 ((v + 0.72) / 1.48)
-        let baseR := 240.0 * (1.0 - gradY) + 162.0 * gradY
-        let baseG := 30.0 * (1.0 - gradY) + 10.0 * gradY
-        let baseB := 58.0 * (1.0 - gradY) + 32.0 * gradY
-
-        -- Smooth volumetric diffuse shading
-        let lit := 0.56 + 0.54 * ndotl
-        let mut rF := baseR * lit
-        let mut gF := baseG * lit
-        let mut bF := baseB * lit
-
-        -- Internal warm ruby subsurface refraction in lower-right belly (classic blown-glass look)
-        let cDist := Float.sqrt ((u - 0.14) * (u - 0.14) + (v - 0.22) * (v - 0.22))
-        let caustic := clamp01 (1.0 - cDist / 0.56) * clamp01 ((-d) / 0.12)
-        rF := rF + 68.0 * caustic
-        gF := gF + 22.0 * caustic
-        bF := bF + 32.0 * caustic
-
-        -- Translucent glass Fresnel rim highlight (strongest along outer bevel)
-        rF := rF + 84.0 * fresnel
-        gF := gF + 44.0 * fresnel
-        bF := bF + 58.0 * fresnel
-
-        -- Soft Blinn-Phong broad sheen
-        rF := rF + 110.0 * specPow
-        gF := gF + 92.0 * specPow
-        bF := bF + 100.0 * specPow
-
-        -- Single iconic curved glass specular reflection on upper-left lobe
-        let su := u + 0.34
-        let sv := v + 0.32
-        -- Rotate -35° along upper-left lobe curvature (cos ≈ 0.819, sin ≈ 0.574)
-        let ru := su * 0.819 - sv * 0.574
-        let rv := su * 0.574 + sv * 0.819
-        let gloss1 := Float.exp (-((ru * ru) / 0.032 + (rv * rv) / 0.0085))
-        -- Subtle thin glass rim glint on lower-right edge
-        let gl2 := clamp01 ((u * 0.5 + v * 0.5 - 0.10) * 1.8) * fresnel * 0.42
-        let gloss := clamp01 (gloss1 * 0.72 + gl2)
-        rF := rF * (1.0 - gloss) + 255.0 * gloss
-        gF := gF * (1.0 - gloss) + 244.0 * gloss
-        bF := bF * (1.0 - gloss) + 248.0 * gloss
-
-        -- Composite crisp glass body over soft outer glow (premultiplied RGBA)
-        let outA := clamp01 (cov + glowA * (1.0 - cov))
-        let premR := clamp01 ((rF / 255.0) * cov + (238.0 / 255.0) * glowA * (1.0 - cov))
-        let premG := clamp01 ((gF / 255.0) * cov + (30.0 / 255.0) * glowA * (1.0 - cov))
-        let premB := clamp01 ((bF / 255.0) * cov + (60.0 / 255.0) * glowA * (1.0 - cov))
+        -- Clean Apple Crimson vertical gradient (#FF3B5C top → #DF2446 bottom)
+        let gradY := clamp01 ((v + 0.65) / 1.35)
+        let rF := 255.0 * (1.0 - gradY) + 223.0 * gradY
+        let gF := 59.0 * (1.0 - gradY) + 36.0 * gradY
+        let bF := 92.0 * (1.0 - gradY) + 70.0 * gradY
+        let premR := clamp01 ((rF / 255.0) * cov)
+        let premG := clamp01 ((gF / 255.0) * cov)
+        let premB := clamp01 ((bF / 255.0) * cov)
         bytes := bytes.push ((premR * 255.0 + 0.5).toUInt32.toUInt8)
           |>.push ((premG * 255.0 + 0.5).toUInt32.toUInt8)
           |>.push ((premB * 255.0 + 0.5).toUInt32.toUInt8)
-          |>.push ((outA * 255.0 + 0.5).toUInt32.toUInt8)
+          |>.push ((cov * 255.0 + 0.5).toUInt32.toUInt8)
   return { width := sz, height := sz, rgba := bytes, hasAlpha := true }
 
-/-- Synthesize a supersampled `96×96` premultiplied RGBA8 subtle translucent glass-outline heart
-for the unselected favorite state, sharing the exact smooth IQ heart silhouette of `makeGlassHeartBuffer`. -/
+/-- Synthesize a crisp `96×96` premultiplied RGBA8 Apple SF-Symbols–style outline heart
+for the unfavorited state, sharing the exact smooth heart silhouette of `makeGlassHeartBuffer`. -/
 private def makeOutlineHeartBuffer (sz : Nat := 96) : Text.ImageBuffer := Id.run do
   let mut bytes := ByteArray.emptyWithCapacity (sz * sz * 4)
   let invHalf : Float := 2.0 / sz.toFloat
@@ -175,15 +87,13 @@ private def makeOutlineHeartBuffer (sz : Nat := 96) : Text.ImageBuffer := Id.run
     for px in [0:sz] do
       let u := (px.toFloat + 0.5) * invHalf - 1.0
       let d := sdHeartNorm u v
-      -- Smooth crisp inner-aligned stroke (`d ∈ [-0.072, 0.0]`) + ultra-subtle frosted interior tint
-      let ringDist := Float.abs (d + 0.036)
-      let strokeCov := clamp01 ((0.038 - ringDist) / 0.024)
-      let fillCov := clamp01 ((0.01 - d) / 0.025) * 0.07
-      let alpha := clamp01 (strokeCov * 0.54 + fillCov)
+      let ringDist := Float.abs (d + 0.042)
+      let strokeCov := clamp01 ((0.040 - ringDist) / 0.022)
+      let alpha := clamp01 (strokeCov * 0.80)
       if alpha <= 0.002 then
         bytes := bytes.push 0 |>.push 0 |>.push 0 |>.push 0
       else
-        let c := min 255 ((244.0 * alpha + 0.5).toUInt32.toNat)
+        let c := min 255 ((245.0 * alpha + 0.5).toUInt32.toNat)
         let a := min 255 ((255.0 * alpha + 0.5).toUInt32.toNat)
         bytes := bytes.push c.toUInt8 |>.push c.toUInt8 |>.push c.toUInt8 |>.push a.toUInt8
   return { width := sz, height := sz, rgba := bytes, hasAlpha := true }

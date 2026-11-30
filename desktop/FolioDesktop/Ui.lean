@@ -320,7 +320,10 @@ private def drawVectorIconInBox (b : Builder) (name : String) (x y w h : Int)
     (sizeLogical : Nat) (col : Color) (strokeTenths : Nat := 14) : Builder :=
   let box := devRect b.sc x y w h
   let iconPx := max 8 (pxN b.sc sizeLogical)
-  let (ac', entry) := b.ac.getOrRasterizeIcon (folioIconPaths name) iconPx strokeTenths iconPx
+  -- `strokeTenths` is in tenths of a 16px logical stroke (e.g. 14 = 1.4px);
+  -- convert to tenths of the 160-unit icon viewbox radius for crisp SF-Symbols weight.
+  let stViewbox := max 44 (min 84 (strokeTenths * 4))
+  let (ac', entry) := b.ac.getOrRasterizeIcon (folioIconPaths name) iconPx iconPx stViewbox
   let ix := box.x + (box.w - (iconPx : Int)) / 2
   let iy := box.y + (box.h - (iconPx : Int)) / 2
   let dst : Rect := { x := ix, y := iy, w := iconPx, h := iconPx }
@@ -752,32 +755,39 @@ def buildFrame (rt : Runtime.RuntimeState FolioState) (fonts : ExtraFonts)
               (hov == some idViewerNext) glassBg glassHov glassBorder drFg 16 19 15 true
 
       -- -----------------------------------------------------------------------
-      -- Bottom-Center: Crop Bar OR (Filmstrip + Symmetric Dock with Centered 3D Glass Heart)
+      -- Bottom-Center: Apple Photos–style Edit Toolbar OR Minimal Action Dock
       -- -----------------------------------------------------------------------
       if st.cropActive then
-        let barW : Int := 404
+        -- Unified Apple Photos Edit Bar: [ ↺ ] [ ↻ ] | [ Free ] [ 3:2 ] [ 4:5 ] [ 1:1 ] | [ Reset ] [ Done ]
+        let barW : Int := 488
         let barH : Int := 44
         let barX := (stageW - barW) / 2
         let barY := vh - barH - 18
         b := pushDarkroomGlass b barX barY barW barH 0x131214DC glassBorder 22
-        b ← drawPill b rt.monoFont idCropFree (barX + 12) (barY + 8) 52 28 "Free"
+        b := drawVectorIconButton b idViewerRotateCcw (barX + 10) (barY + 6) 32 32 "rotate-ccw"
+              (hov == some idViewerRotateCcw) 0 glassHov 0 drFg 15 16 14
+        b := drawVectorIconButton b idViewerRotateCw (barX + 44) (barY + 6) 32 32 "rotate-cw"
+              (hov == some idViewerRotateCw) 0 glassHov 0 drFg 15 16 14
+        b := pushQuad b (barX + 84) (barY + 12) 1 20 0xFFFFFF1C 0
+        b ← drawPill b rt.monoFont idCropFree (barX + 94) (barY + 8) 50 28 "Free"
               (st.cropPreset == .free) (hov == some idCropFree) drBtnBg glassActBg drBtnHov glassBorder drMuted pal.accent 11 14
-        b ← drawPill b rt.monoFont idCrop3x2 (barX + 70) (barY + 8) 46 28 "3:2"
+        b ← drawPill b rt.monoFont idCrop3x2 (barX + 150) (barY + 8) 44 28 "3:2"
               (st.cropPreset == .ratio3x2) (hov == some idCrop3x2) drBtnBg glassActBg drBtnHov glassBorder drMuted pal.accent 11 14
-        b ← drawPill b rt.monoFont idCrop4x5 (barX + 122) (barY + 8) 46 28 "4:5"
+        b ← drawPill b rt.monoFont idCrop4x5 (barX + 200) (barY + 8) 44 28 "4:5"
               (st.cropPreset == .ratio4x5) (hov == some idCrop4x5) drBtnBg glassActBg drBtnHov glassBorder drMuted pal.accent 11 14
-        b ← drawPill b rt.monoFont idCrop1x1 (barX + 174) (barY + 8) 46 28 "1:1"
+        b ← drawPill b rt.monoFont idCrop1x1 (barX + 250) (barY + 8) 44 28 "1:1"
               (st.cropPreset == .ratio1x1) (hov == some idCrop1x1) drBtnBg glassActBg drBtnHov glassBorder drMuted pal.accent 11 14
-        b ← drawButton b rt.primaryFont idCropReset (barX + 234) (barY + 8) 68 28 "Reset"
+        b := pushQuad b (barX + 304) (barY + 12) 1 20 0xFFFFFF1C 0
+        b ← drawButton b rt.primaryFont idCropReset (barX + 314) (barY + 8) 68 28 "Reset"
               (hov == some idCropReset) drBtnBg drBtnHov glassBorder drMuted 11 14
-        b ← drawButton b rt.semiboldFont idCropSave (barX + 310) (barY + 8) 80 28 "Save"
-              (hov == some idCropSave) pal.good 0x22B482FF 0 0xFFFFFFFF 11 14
+        b ← drawButton b rt.semiboldFont idCropSave (barX + 390) (barY + 8) 86 28 "Done"
+              (hov == some idCropSave) pal.accent 0x3D9EFF 0 0xFFFFFFFF 11 14
       else
-        let dockW : Int := 320
-        let dockH : Int := 46
+        let dockW : Int := 268
+        let dockH : Int := 44
         let dockX := (stageW - dockW) / 2
         let dockY := vh - dockH - 18
-        let btnY := dockY + 6
+        let btnY := dockY + 5
 
         -- Aspect-preserving floating Filmstrip Scrubber right above the action dock
         if let some curIdx := curIdxOpt then
@@ -825,50 +835,50 @@ def buildFrame (rt : Runtime.RuntimeState FolioState) (fonts : ExtraFonts)
                   filmstripHitShas := filmstripHitShas.push ft.sha256
                 fx := fx + fw + gap
 
-        -- Symmetric floating frosted action dock (`320×46`):
-        -- [ ↺ ] [ ↻ ] [ Crop ]  |  [  ♥  ]  |  [ Tag ] [ Copy ] [ Zoom ]
-        b := pushDarkroomGlass b dockX dockY dockW dockH glassBg glassBorder 23
+        -- Minimal Apple Photos frosted action capsule (`268×44`):
+        -- [ 🎚 Edit ]  |  [ ♡ ]  |  [ Tag ] [ Copy ] [ Zoom ]
+        b := pushDarkroomGlass b dockX dockY dockW dockH glassBg glassBorder 22
 
-        -- Left group (x: dockX+12 .. dockX+126)
-        b := drawVectorIconButton b idViewerRotateCcw (dockX + 12) btnY 34 34 "rotate-ccw"
-              (hov == some idViewerRotateCcw) 0 glassHov 0 drFg 15 17 14
-        b := drawVectorIconButton b idViewerRotateCw (dockX + 52) btnY 34 34 "rotate-cw"
-              (hov == some idViewerRotateCw) 0 glassHov 0 drFg 15 17 14
-        b := drawVectorIconButton b idViewerCrop (dockX + 92) btnY 34 34 "crop"
-              (hov == some idViewerCrop) (if st.cropActive then glassActBg else 0) glassHov
-              0 (if st.cropActive then pal.accent else drFg) 15 17 14
+        -- Left: Clean Apple Photos "Edit" toggle pill (opens Rotate + Crop toolbar)
+        let editHov := hov == some idViewerCrop
+        let editX := dockX + 8
+        let editW : Int := 76
+        if editHov then
+          b := pushQuad b editX btnY editW 34 glassHov 17
+        b := pushHit b idViewerCrop editX btnY editW 34
+        b := drawVectorIconInBox b "sliders" (editX + 10) btnY 16 34 15 drFg 14
+        b ← drawText b rt.semiboldFont 12 (editX + 32) (btnY + 21) drFg "Edit"
 
-        -- Subtle vertical divider left of heart
-        b := pushQuad b (dockX + 132) (dockY + 13) 1 20 0xFFFFFF1C 0
+        -- Subtle vertical divider
+        b := pushQuad b (dockX + 92) (dockY + 12) 1 20 0xFFFFFF1C 0
 
-        -- DEAD-CENTER FAVORITE HEART (Item 8):
-        -- Subtle smooth translucent outline when unselected; realistic 3D ruby-red glass heart when selected!
+        -- Clean Apple SF-style Heart (subtle outline when unselected, crisp crimson when favorited)
         let isFav := curTile.map (·.favorite) |>.getD false
         let favHov := hov == some idViewerFavorite
-        let heartBoxX := dockX + 138
-        let heartBoxY := dockY + 1
-        let heartBoxW : Int := 44
-        let heartBoxH : Int := 44
+        let heartBoxX := dockX + 98
+        let heartBoxY := dockY + 4
+        let heartBoxW : Int := 36
+        let heartBoxH : Int := 36
         if favHov then
-          b := pushQuad b (heartBoxX + 4) (heartBoxY + 4) 36 36 (if isFav then 0xE5395524 else 0xFFFFFF16) 18
+          b := pushQuad b heartBoxX heartBoxY heartBoxW heartBoxH (if isFav then 0xFF3B5C22 else 0xFFFFFF16) 18
         b := pushHit b idViewerFavorite heartBoxX heartBoxY heartBoxW heartBoxH
-        let hSz : Int := if isFav then 30 else 24
+        let hSz : Int := 20
         let hx := heartBoxX + (heartBoxW - hSz) / 2
         let hy := heartBoxY + (heartBoxH - hSz) / 2
         let hSlot := if isFav then slotGlassHeart else slotOutlineHeart
         b := { b with prims := b.prims.push (.image hSlot ⟨0, 0, 0, 0⟩ (devRect sc hx hy hSz hSz) 0) }
 
-        -- Subtle vertical divider right of heart
-        b := pushQuad b (dockX + 187) (dockY + 13) 1 20 0xFFFFFF1C 0
+        -- Subtle vertical divider
+        b := pushQuad b (dockX + 140) (dockY + 12) 1 20 0xFFFFFF1C 0
 
-        -- Right group (x: dockX+194 .. dockX+308) — exact mirror of left group!
-        b := drawVectorIconButton b idViewerTag (dockX + 194) btnY 34 34 "tag"
+        -- Right: Crisp Tag, Copy, Zoom controls
+        b := drawVectorIconButton b idViewerTag (dockX + 148) btnY 34 34 "tag"
               (hov == some idViewerTag) (if st.tagPromptOpen then glassActBg else 0) glassHov
               0 (if st.tagPromptOpen then pal.accent else drFg) 15 17 14
-        b := drawVectorIconButton b idViewerCopy (dockX + 234) btnY 34 34 "copy"
+        b := drawVectorIconButton b idViewerCopy (dockX + 186) btnY 34 34 "copy"
               (hov == some idViewerCopy) 0 glassHov 0 drFg 15 17 14
         let zoomBtnId := if st.viewerZoomPct > minZoomPct then idViewerZoomReset else idViewerZoomIn
-        b := drawVectorIconButton b zoomBtnId (dockX + 274) btnY 34 34 "zoom"
+        b := drawVectorIconButton b zoomBtnId (dockX + 224) btnY 34 34 "zoom"
               (hov == some zoomBtnId)
               (if st.viewerZoomPct > minZoomPct then glassActBg else 0) glassHov
               0 (if st.viewerZoomPct > minZoomPct then pal.accent else drFg) 15 17 14
