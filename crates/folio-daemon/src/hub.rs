@@ -1,6 +1,8 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, State};
@@ -9,12 +11,16 @@ use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use folio_core::crdt::SyncOp;
+use folio_core::exif::parse_exif;
+use folio_core::identity::{b2_tier0_key, b2_tier1_key};
+use folio_core::media::build_derivatives;
 use folio_core::{Catalog, CatalogFilter, PhotoSource};
 use serde::{Deserialize, Serialize};
+use tokio::sync::Semaphore;
 
 use crate::b2::B2Client;
 use crate::cache::MediaStore;
-use crate::ingest::ingest_photo_bytes;
+use crate::ingest::{index_all_b2_prefixes, ingest_photo_bytes};
 
 #[derive(Clone)]
 pub struct HubState {
@@ -23,6 +29,28 @@ pub struct HubState {
     pub b2: Option<B2Client>,
     pub device_id: String,
     pub tmp_dir: PathBuf,
+    pub b2_indexing: Arc<AtomicBool>,
+    pub hydrate_sem: Arc<Semaphore>,
+}
+
+impl HubState {
+    pub fn new(
+        catalog: Arc<Mutex<Catalog>>,
+        store: MediaStore,
+        b2: Option<B2Client>,
+        device_id: String,
+        tmp_dir: PathBuf,
+    ) -> Self {
+        Self {
+            catalog,
+            store,
+            b2,
+            device_id,
+            tmp_dir,
+            b2_indexing: Arc::new(AtomicBool::new(false)),
+            hydrate_sem: Arc::new(Semaphore::new(4)),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -57,6 +85,7 @@ struct HealthResp {
     ok: bool,
     device_id: String,
     b2_remote: String,
+    b2_indexing: bool,
     stats: folio_core::CatalogStats,
 }
 
@@ -69,11 +98,21 @@ pub fn build_router(state: HubState) -> Router {
         .route("/v1/deriv/t1/:sha", get(get_tier1))
         .route("/v1/original/:sha", get(get_original))
         .route("/v1/upload", post(upload_photo))
+        .route("/v1/index-b2", post(trigger_index_b2))
         .layer(DefaultBodyLimit::max(128 * 1024 * 1024))
         .with_state(state)
 }
 
 pub async fn serve_hub(addr: SocketAddr, state: HubState) -> Result<(), String> {
+    if state.b2.is_some() {
+        let bg_state = state.clone();
+        tokio::spawn(async move {
+            loop {
+                run_b2_index_once(&bg_state).await;
+                tokio::time::sleep(Duration::from_secs(15 * 60)).await;
+            }
+        });
+    }
     let app = build_router(state);
     let listener = tokio::net::TcpListener::bind(addr)
         .await
@@ -82,6 +121,66 @@ pub async fn serve_hub(addr: SocketAddr, state: HubState) -> Result<(), String> 
     axum::serve(listener, app)
         .await
         .map_err(|e| format!("serve error: {e}"))
+}
+
+async fn run_b2_index_once(st: &HubState) -> Option<crate::ingest::IngestSummary> {
+    let b2 = st.b2.clone()?;
+    if st
+        .b2_indexing
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return None;
+    }
+    let catalog = st.catalog.clone();
+    let store = st.store.clone();
+    let flag = st.b2_indexing.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let out = match catalog.lock() {
+            Ok(cat) => index_all_b2_prefixes(&cat, &store, &b2, false, false).ok(),
+            Err(_) => None,
+        };
+        flag.store(false, Ordering::SeqCst);
+        out
+    })
+    .await
+    .ok()
+    .flatten();
+    if let Some(ref sum) = res {
+        tracing::info!(
+            "B2 archive index pass finished: scanned={}, ingested={}, existing={}, errors={}",
+            sum.scanned,
+            sum.ingested,
+            sum.deduplicated,
+            sum.errors
+        );
+    }
+    res
+}
+
+async fn trigger_index_b2(
+    State(st): State<HubState>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    if st.b2.is_none() {
+        return Ok(Json(serde_json::json!({
+            "ok": false,
+            "error": "FOLIO_B2_REMOTE not configured on hub",
+        })));
+    }
+    match run_b2_index_once(&st).await {
+        Some(sum) => Ok(Json(serde_json::json!({
+            "ok": true,
+            "already_running": false,
+            "scanned": sum.scanned,
+            "ingested": sum.ingested,
+            "deduplicated": sum.deduplicated,
+            "errors": sum.errors,
+        }))),
+        None => Ok(Json(serde_json::json!({
+            "ok": true,
+            "already_running": true,
+        }))),
+    }
 }
 
 async fn health(State(st): State<HubState>) -> Result<Json<HealthResp>, StatusCode> {
@@ -95,6 +194,7 @@ async fn health(State(st): State<HubState>) -> Result<Json<HealthResp>, StatusCo
             .as_ref()
             .map(|b| b.remote.clone())
             .unwrap_or_default(),
+        b2_indexing: st.b2_indexing.load(Ordering::Relaxed),
         stats,
     }))
 }
@@ -104,23 +204,32 @@ async fn list_assets(
     Query(q): Query<AssetsQuery>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     let cat = st.catalog.lock().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let limit = q.limit.unwrap_or(500).clamp(1, 5000);
+    let offset = q.offset.unwrap_or(0);
     let filter = CatalogFilter {
         source: q.source.as_deref().map(PhotoSource::from_str_loose),
         favorites_only: q.favorites_only.unwrap_or(false),
         tag: q.tag,
         recipe_film: q.recipe,
         search: q.q,
-        limit: q.limit.unwrap_or(500),
-        offset: q.offset.unwrap_or(0),
+        limit,
+        offset,
         ..Default::default()
     };
     let assets = cat
         .list_assets(&filter)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let stats = cat.stats().unwrap_or_default();
+    let total = stats.total_assets as usize;
+    let has_more = assets.len() >= limit && (offset + assets.len()) < total;
     let tags = cat.list_tags().unwrap_or_default();
     let recipes = cat.list_recipes().unwrap_or_default();
     Ok(Json(serde_json::json!({
         "assets": assets,
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+        "has_more": has_more,
         "tags": tags,
         "recipes": recipes,
     })))
@@ -160,11 +269,87 @@ async fn post_ops(
     })))
 }
 
+async fn hydrate_derivative(st: &HubState, sha: &str, want_tier1: bool) -> Option<Vec<u8>> {
+    // 1. Fast path: local cache or pre-built B2 derivative
+    let st_fast = st.clone();
+    let sha_fast = sha.to_string();
+    let existing = tokio::task::spawn_blocking(move || {
+        if want_tier1 {
+            st_fast.store.load_tier1_bytes(&sha_fast, st_fast.b2.as_ref())
+        } else {
+            st_fast.store.load_tier0_bytes(&sha_fast, st_fast.b2.as_ref())
+        }
+    })
+    .await
+    .ok()
+    .flatten();
+    if existing.is_some() {
+        return existing;
+    }
+
+    // 2. On-demand hydration from original (e.g. old B2-indexed Fuji/Canon photos)
+    let _permit = st.hydrate_sem.acquire().await.ok()?;
+    let st_hyd = st.clone();
+    let sha_hyd = sha.to_string();
+    tokio::task::spawn_blocking(move || {
+        // Re-check local cache in case a concurrent request hydrated this asset while waiting
+        if want_tier1 {
+            if let Ok(bytes) = std::fs::read(st_hyd.store.tier1_path(&sha_hyd)) {
+                return Some(bytes);
+            }
+        } else if let Ok(bytes) = std::fs::read(st_hyd.store.tier0_path(&sha_hyd)) {
+            return Some(bytes);
+        }
+
+        let asset = {
+            let cat = st_hyd.catalog.lock().ok()?;
+            cat.get_asset(&sha_hyd).ok().flatten()?
+        };
+        let orig = st_hyd
+            .store
+            .load_original_bytes(&asset, st_hyd.b2.as_ref())?;
+        let meta = parse_exif(&orig);
+        let deriv = build_derivatives(&orig).ok()?;
+        if let Ok((p0, p1)) =
+            st_hyd
+                .store
+                .store_derivatives(&sha_hyd, &deriv.tier0_webp, &deriv.tier1_jpeg)
+        {
+            if let Ok(cat) = st_hyd.catalog.lock() {
+                let _ = cat.update_asset_hydrated(
+                    &sha_hyd,
+                    deriv.orig_width,
+                    deriv.orig_height,
+                    &meta,
+                    true,
+                    true,
+                );
+            }
+            // Persist derivatives back to B2 so future devices/restarts never re-download the original
+            if let Some(b2_client) = st_hyd.b2.clone() {
+                let sha_up = sha_hyd.clone();
+                std::thread::spawn(move || {
+                    let _ = b2_client.upload_file(&p0, &b2_tier0_key(&sha_up));
+                    let _ = b2_client.upload_file(&p1, &b2_tier1_key(&sha_up));
+                });
+            }
+        }
+        Some(if want_tier1 {
+            deriv.tier1_jpeg
+        } else {
+            deriv.tier0_webp
+        })
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
 async fn get_tier0(
     State(st): State<HubState>,
     AxumPath(sha): AxumPath<String>,
 ) -> impl IntoResponse {
-    match st.store.load_tier0_bytes(&sha, st.b2.as_ref()) {
+    match hydrate_derivative(&st, &sha, false).await {
         Some(bytes) => ([(header::CONTENT_TYPE, "image/webp")], bytes).into_response(),
         None => StatusCode::NOT_FOUND.into_response(),
     }
@@ -174,7 +359,7 @@ async fn get_tier1(
     State(st): State<HubState>,
     AxumPath(sha): AxumPath<String>,
 ) -> impl IntoResponse {
-    match st.store.load_tier1_bytes(&sha, st.b2.as_ref()) {
+    match hydrate_derivative(&st, &sha, true).await {
         Some(bytes) => ([(header::CONTENT_TYPE, "image/jpeg")], bytes).into_response(),
         None => StatusCode::NOT_FOUND.into_response(),
     }
@@ -184,16 +369,20 @@ async fn get_original(
     State(st): State<HubState>,
     AxumPath(sha): AxumPath<String>,
 ) -> impl IntoResponse {
-    let asset = {
-        let Ok(cat) = st.catalog.lock() else {
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    let st_clone = st.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let asset = {
+            let cat = st_clone.catalog.lock().ok()?;
+            cat.get_asset(&sha).ok().flatten()?
         };
-        cat.get_asset(&sha).ok().flatten()
-    };
-    let Some(asset) = asset else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    match st.store.load_original_bytes(&asset, st.b2.as_ref()) {
+        st_clone
+            .store
+            .load_original_bytes(&asset, st_clone.b2.as_ref())
+    })
+    .await
+    .ok()
+    .flatten();
+    match res {
         Some(bytes) => ([(header::CONTENT_TYPE, "application/octet-stream")], bytes).into_response(),
         None => StatusCode::NOT_FOUND.into_response(),
     }
@@ -210,20 +399,28 @@ async fn upload_photo(
         .map(PhotoSource::from_str_loose)
         .unwrap_or(PhotoSource::Phone);
     let filename = q.filename.unwrap_or_else(|| "upload.jpg".to_string());
-    let cat = st.catalog.lock().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let (record, is_new) = ingest_photo_bytes(
-        &cat,
-        &st.store,
-        &body,
-        &filename,
-        None,
-        source,
-        st.b2.as_ref(),
-        None,
-        None,
-        false,
-    )
-    .map_err(|_| StatusCode::BAD_REQUEST)?;
+    let st_clone = st.clone();
+    let (record, is_new) = tokio::task::spawn_blocking(move || {
+        let cat = st_clone
+            .catalog
+            .lock()
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        ingest_photo_bytes(
+            &cat,
+            &st_clone.store,
+            &body,
+            &filename,
+            None,
+            source,
+            st_clone.b2.as_ref(),
+            None,
+            None,
+            false,
+        )
+        .map_err(|_| StatusCode::BAD_REQUEST)
+    })
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)??;
     Ok(Json(serde_json::json!({
         "ok": true,
         "is_new": is_new,
@@ -235,20 +432,34 @@ async fn upload_photo(
 mod tests {
     use super::*;
     use folio_core::crdt::{HlcClock, OpKind};
+    use image::{DynamicImage, RgbaImage};
+    use std::io::Cursor;
     use tempfile::tempdir;
+
+    fn sample_jpeg_bytes(w: u32, h: u32, tint: u8) -> Vec<u8> {
+        let mut rgba = RgbaImage::new(w, h);
+        for (x, y, px) in rgba.enumerate_pixels_mut() {
+            *px = image::Rgba([tint, (x % 256) as u8, (y % 256) as u8, 255]);
+        }
+        let mut out = Vec::new();
+        DynamicImage::ImageRgba8(rgba)
+            .write_to(&mut Cursor::new(&mut out), image::ImageFormat::Jpeg)
+            .unwrap();
+        out
+    }
 
     #[tokio::test]
     async fn hub_health_and_ops_roundtrip() {
         let dir = tempdir().unwrap();
         let cat = Catalog::open(&dir.path().join("folio.db")).unwrap();
         let store = MediaStore::new(&dir.path().join("cache"), &dir.path().join("rgba"));
-        let state = HubState {
-            catalog: Arc::new(Mutex::new(cat)),
+        let state = HubState::new(
+            Arc::new(Mutex::new(cat)),
             store,
-            b2: None,
-            device_id: "dgx-spark".into(),
-            tmp_dir: dir.path().join("tmp"),
-        };
+            None,
+            "dgx-spark".into(),
+            dir.path().join("tmp"),
+        );
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -294,5 +505,146 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(pull_resp["ops"].as_array().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn hub_indexes_b2_fuji_and_canon_and_hydrates_on_demand() {
+        let dir = tempdir().unwrap();
+        let mock_b2 = dir.path().join("mock-b2");
+        std::fs::create_dir_all(mock_b2.join("pictures/fuji/2025")).unwrap();
+        std::fs::create_dir_all(mock_b2.join("pictures/canon/2024")).unwrap();
+        std::fs::create_dir_all(mock_b2.join("canon")).unwrap();
+        std::fs::create_dir_all(mock_b2.join("pictures/old_nfts")).unwrap();
+
+        std::fs::write(
+            mock_b2.join("pictures/fuji/2025/DSCF0101.JPG"),
+            sample_jpeg_bytes(480, 320, 210),
+        )
+        .unwrap();
+        std::fs::write(
+            mock_b2.join("pictures/canon/2024/IMG_0202.JPG"),
+            sample_jpeg_bytes(320, 480, 90),
+        )
+        .unwrap();
+        std::fs::write(
+            mock_b2.join("canon/IMG_0303.JPG"),
+            sample_jpeg_bytes(400, 300, 140),
+        )
+        .unwrap();
+        // NFTs should NOT be indexed automatically!
+        std::fs::write(
+            mock_b2.join("pictures/old_nfts/nft_0001.png"),
+            sample_jpeg_bytes(200, 200, 50),
+        )
+        .unwrap();
+
+        let cat = Catalog::open(&dir.path().join("hub.db")).unwrap();
+        let store = MediaStore::new(&dir.path().join("cache"), &dir.path().join("rgba"));
+        let b2 = B2Client::new(mock_b2.to_string_lossy().to_string()).unwrap();
+        let state = HubState::new(
+            Arc::new(Mutex::new(cat)),
+            store,
+            Some(b2),
+            "dgx-spark".into(),
+            dir.path().join("tmp"),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = build_router(state);
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::new();
+        let idx: serde_json::Value = client
+            .post(format!("http://{addr}/v1/index-b2"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(idx["ok"], true);
+        assert_eq!(idx["ingested"], 3);
+
+        // Re-running index-b2 must deduplicate cleanly (0 new)
+        let idx2: serde_json::Value = client
+            .post(format!("http://{addr}/v1/index-b2"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(idx2["ingested"], 0);
+        assert_eq!(idx2["deduplicated"], 3);
+
+        let list: serde_json::Value = client
+            .get(format!("http://{addr}/v1/assets?limit=100"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let assets = list["assets"].as_array().unwrap();
+        assert_eq!(assets.len(), 3);
+        assert_eq!(list["total"], 3);
+
+        // On-demand hydration of t0 & t1 for a B2-only photo must succeed (not 404!)
+        let sha = assets[0]["sha256"].as_str().unwrap();
+        let t0_resp = client
+            .get(format!("http://{addr}/v1/deriv/t0/{sha}"))
+            .send()
+            .await
+            .unwrap();
+        assert!(t0_resp.status().is_success());
+        let t0_bytes = t0_resp.bytes().await.unwrap();
+        assert!(!t0_bytes.is_empty());
+
+        let t1_resp = client
+            .get(format!("http://{addr}/v1/deriv/t1/{sha}"))
+            .send()
+            .await
+            .unwrap();
+        assert!(t1_resp.status().is_success());
+        let t1_bytes = t1_resp.bytes().await.unwrap();
+        assert!(!t1_bytes.is_empty());
+
+        // Desktop client with ONLY hub_url (b2 = None) must sync all 3 B2 photos and render RGBA frames!
+        let desk_cat = Arc::new(Mutex::new(
+            Catalog::open(&dir.path().join("desktop.db")).unwrap(),
+        ));
+        let desk_store = MediaStore::new(
+            &dir.path().join("desk-cache"),
+            &dir.path().join("desk-rgba"),
+        )
+        .with_hub_url(Some(format!("http://{addr}")));
+        let rep = crate::sync::sync_all(
+            desk_cat.clone(),
+            &desk_store,
+            &dir.path().join("desk-vault"),
+            "m2air",
+            Some(&format!("http://{addr}")),
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(rep.synced_assets, 3);
+        let desk_assets = desk_cat
+            .lock()
+            .unwrap()
+            .list_assets(&CatalogFilter::default())
+            .unwrap();
+        assert_eq!(desk_assets.len(), 3);
+        let frame = tokio::task::spawn_blocking(move || {
+            desk_store.ensure_rgba_frame(&desk_assets[0], &Default::default(), 320, None)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(frame.width > 0 && frame.height > 0);
     }
 }

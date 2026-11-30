@@ -111,13 +111,13 @@ mod tests {
 
         // Start dgx-spark HTTP hub on ephemeral localhost port
         let hub_arc = Arc::new(Mutex::new(hub_cat));
-        let state = HubState {
-            catalog: hub_arc.clone(),
-            store: hub_store,
-            b2: Some(b2.clone()),
-            device_id: "dgx-spark".into(),
-            tmp_dir: root.path().join("hub/tmp"),
-        };
+        let state = HubState::new(
+            hub_arc.clone(),
+            hub_store,
+            Some(b2.clone()),
+            "dgx-spark".into(),
+            root.path().join("hub/tmp"),
+        );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {

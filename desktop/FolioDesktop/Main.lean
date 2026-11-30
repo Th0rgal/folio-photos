@@ -414,7 +414,7 @@ private def spawnCommand (cmd : BgCommand) (qRef : IO.Ref (Array BgUpdate))
         match ← fetchStatus with
         | .ok st =>
           pushUpdate qRef notify (.status st)
-          match ← fetchLibrary .all false "" "" "" 200 320 with
+          match ← fetchLibrary .all false "" "" "" 5000 320 with
           | .ok lib =>
             let tiles ← attachThumbsToTiles bankRef lib.tiles
             pushUpdate qRef notify (.library { lib with tiles := tiles } false)
@@ -464,7 +464,7 @@ private def spawnCommand (cmd : BgCommand) (qRef : IO.Ref (Array BgUpdate))
         pushUpdate qRef notify (.syncFinished summary)
         if let .ok st ← fetchStatus then
           pushUpdate qRef notify (.status st)
-        if let .ok lib ← fetchLibrary .all false "" "" "" 200 320 then
+        if let .ok lib ← fetchLibrary .all false "" "" "" 5000 320 then
           let tiles ← attachThumbsToTiles bankRef lib.tiles
           pushUpdate qRef notify (.library { lib with tiles := tiles } false)
       | .error err =>

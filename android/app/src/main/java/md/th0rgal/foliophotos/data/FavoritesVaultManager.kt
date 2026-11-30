@@ -146,13 +146,35 @@ class FavoritesVaultManager(
     }
 
     /**
+     * Read bytes from either a `content://` MediaStore URI or a regular filesystem path.
+     */
+    fun readLocalPathBytes(path: String?): ByteArray? {
+        if (path.isNullOrBlank()) return null
+        if (path.startsWith("content://")) {
+            return runCatching {
+                context.contentResolver.openInputStream(Uri.parse(path))?.use { input ->
+                    val out = ByteArrayOutputStream()
+                    val buf = ByteArray(32 * 1024)
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n <= 0) break
+                        out.write(buf, 0, n)
+                    }
+                    out.toByteArray().takeIf { it.isNotEmpty() }
+                }
+            }.getOrNull()
+        }
+        return runCatching {
+            val f = File(path)
+            if (f.exists() && f.length() > 0L) f.readBytes() else null
+        }.getOrNull()
+    }
+
+    /**
      * Load best available local bytes for an asset without hitting the network.
      */
     fun loadBestLocalBytes(asset: PhotoAsset): ByteArray? {
-        asset.localPath?.let { p ->
-            val f = File(p)
-            if (f.exists() && f.length() > 0L) return runCatching { f.readBytes() }.getOrNull()
-        }
+        readLocalPathBytes(asset.localPath)?.let { return it }
         val t1 = tier1File(asset.sha256)
         if (t1.exists() && t1.length() > 0L) return runCatching { t1.readBytes() }.getOrNull()
         asset.pinnedLocalPath?.let { p ->
@@ -248,14 +270,14 @@ class FavoritesVaultManager(
             // Obtain unedited source bytes (prefer raw local -> cached t1 -> hub download)
             val rawBytes: ByteArray? = when {
                 targetTier == "t2" && allowNetwork -> {
-                    asset.localPath?.let { File(it).takeIf(File::exists)?.readBytes() }
+                    readLocalPathBytes(asset.localPath)
                         ?: syncClient.downloadOriginal(settings.hubUrl, asset.sha256)
                         ?: syncClient.downloadTier1(settings.hubUrl, asset.sha256)
                         ?: tier1File(asset.sha256).takeIf(File::exists)?.readBytes()
                 }
                 else -> {
                     tier1File(asset.sha256).takeIf(File::exists)?.readBytes()
-                        ?: asset.localPath?.let { File(it).takeIf(File::exists)?.readBytes() }
+                        ?: readLocalPathBytes(asset.localPath)
                         ?: if (allowNetwork) {
                             syncClient.downloadTier1(settings.hubUrl, asset.sha256)?.also { bytes ->
                                 runCatching { tier1File(asset.sha256).writeBytes(bytes) }

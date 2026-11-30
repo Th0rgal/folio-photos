@@ -1,6 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::sync::LazyLock;
+use std::time::{Duration, SystemTime};
 
 use folio_core::crdt::EditRecipe;
 use folio_core::identity::{b2_tier0_key, b2_tier1_key};
@@ -9,6 +10,42 @@ use folio_core::AssetRecord;
 use serde::{Deserialize, Serialize};
 
 use crate::b2::B2Client;
+
+fn shared_http_client() -> &'static reqwest::Client {
+    static CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+        reqwest::Client::builder()
+            .connect_timeout(Duration::from_millis(2500))
+            .timeout(Duration::from_secs(30))
+            .build()
+            .expect("reqwest client")
+    });
+    &CLIENT
+}
+
+fn fetch_hub_url_bytes(url: &str) -> Option<Vec<u8>> {
+    let url_owned = url.to_string();
+    let fut = async move {
+        let resp = shared_http_client().get(&url_owned).send().await.ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let bytes = resp.bytes().await.ok()?;
+        if bytes.is_empty() {
+            None
+        } else {
+            Some(bytes.to_vec())
+        }
+    };
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        tokio::task::block_in_place(|| handle.block_on(fut))
+    } else {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .ok()?
+            .block_on(fut)
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DecodedFrameRef {
@@ -27,6 +64,7 @@ pub struct MediaStore {
     pub orig_cache_dir: PathBuf,
     pub rgba_dir: PathBuf,
     pub max_rgba_cache_bytes: u64,
+    pub hub_url: Option<String>,
 }
 
 impl MediaStore {
@@ -44,7 +82,15 @@ impl MediaStore {
             orig_cache_dir,
             rgba_dir: runtime_rgba_dir.to_path_buf(),
             max_rgba_cache_bytes: 512 * 1024 * 1024, // 512 MiB cap
+            hub_url: None,
         }
+    }
+
+    pub fn with_hub_url(mut self, hub_url: Option<String>) -> Self {
+        self.hub_url = hub_url
+            .map(|u| u.trim().trim_end_matches('/').to_string())
+            .filter(|u| !u.is_empty());
+        self
     }
 
     pub fn tier0_path(&self, sha256: &str) -> PathBuf {
@@ -81,6 +127,15 @@ impl MediaStore {
         if p.exists() {
             return fs::read(&p).ok();
         }
+        if let Some(base) = &self.hub_url
+            && let Some(bytes) = fetch_hub_url_bytes(&format!("{base}/v1/deriv/t0/{sha256}"))
+        {
+            if let Some(parent) = p.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let _ = fs::write(&p, &bytes);
+            return Some(bytes);
+        }
         if let Some(client) = b2
             && client.download_file(&b2_tier0_key(sha256), &p).is_ok()
         {
@@ -93,6 +148,15 @@ impl MediaStore {
         let p = self.tier1_path(sha256);
         if p.exists() {
             return fs::read(&p).ok();
+        }
+        if let Some(base) = &self.hub_url
+            && let Some(bytes) = fetch_hub_url_bytes(&format!("{base}/v1/deriv/t1/{sha256}"))
+        {
+            if let Some(parent) = p.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let _ = fs::write(&p, &bytes);
+            return Some(bytes);
         }
         if let Some(client) = b2
             && client.download_file(&b2_tier1_key(sha256), &p).is_ok()
@@ -119,6 +183,14 @@ impl MediaStore {
         if cached.exists() {
             return fs::read(&cached).ok();
         }
+        if let Some(base) = &self.hub_url
+            && let Some(bytes) =
+                fetch_hub_url_bytes(&format!("{base}/v1/original/{}", asset.sha256))
+        {
+            let _ = fs::create_dir_all(&self.orig_cache_dir);
+            let _ = fs::write(&cached, &bytes);
+            return Some(bytes);
+        }
         if let Some(client) = b2
             && !asset.b2_original_key.is_empty()
             && client.download_file(&asset.b2_original_key, &cached).is_ok()
@@ -126,6 +198,89 @@ impl MediaStore {
             return fs::read(&cached).ok();
         }
         None
+    }
+
+    /// Instant local-only RGBA frame decode (zero network I/O; returns Err if media not yet cached).
+    pub fn ensure_rgba_frame_local_only(
+        &self,
+        asset: &AssetRecord,
+        recipe: &EditRecipe,
+        max_edge: u32,
+    ) -> Result<DecodedFrameRef, String> {
+        let (rgba_path, meta_path) = self.rgba_paths(&asset.sha256, recipe, max_edge);
+        if let Some(hit) = read_rgba_meta(&rgba_path, &meta_path) {
+            return Ok(hit);
+        }
+        let load_local = |p: PathBuf| -> Option<Vec<u8>> {
+            p.exists().then(|| fs::read(&p).ok()).flatten()
+        };
+        let load_orig_local = || -> Option<Vec<u8>> {
+            if let Some(lp) = &asset.local_path {
+                let p = Path::new(lp);
+                if p.exists() {
+                    return fs::read(p).ok();
+                }
+            }
+            load_local(
+                self.orig_cache_dir
+                    .join(format!("{}.{}", asset.sha256, asset.ext)),
+            )
+        };
+        let bytes = if max_edge > 0 && max_edge <= 360 {
+            load_local(self.tier0_path(&asset.sha256))
+                .or_else(|| load_local(self.tier1_path(&asset.sha256)))
+                .or_else(load_orig_local)
+        } else if max_edge > 0 && max_edge <= 2048 {
+            load_local(self.tier1_path(&asset.sha256))
+                .or_else(load_orig_local)
+                .or_else(|| load_local(self.tier0_path(&asset.sha256)))
+        } else {
+            load_orig_local().or_else(|| load_local(self.tier1_path(&asset.sha256)))
+        }
+        .ok_or_else(|| format!("no local bytes cached for {}", asset.sha256))?;
+
+        self.decode_and_store_rgba(&bytes, recipe, max_edge, &rgba_path, &meta_path)
+    }
+
+    fn rgba_paths(&self, sha256: &str, recipe: &EditRecipe, max_edge: u32) -> (PathBuf, PathBuf) {
+        let edit_sig = format!(
+            "r{}-c{}",
+            recipe.rotate_cw,
+            recipe
+                .crop
+                .map(|c| format!("{:.3}_{:.3}_{:.3}_{:.3}", c.x, c.y, c.w, c.h))
+                .unwrap_or_else(|| "none".into())
+        );
+        let base_name = format!("{sha256}_{max_edge}_{edit_sig}");
+        (
+            self.rgba_dir.join(format!("{base_name}.rgba")),
+            self.rgba_dir.join(format!("{base_name}.meta")),
+        )
+    }
+
+    fn decode_and_store_rgba(
+        &self,
+        bytes: &[u8],
+        recipe: &EditRecipe,
+        max_edge: u32,
+        rgba_path: &Path,
+        meta_path: &Path,
+    ) -> Result<DecodedFrameRef, String> {
+        let frame = decode_rgba_scaled(bytes, max_edge, Some(recipe)).map_err(|e| e.to_string())?;
+        fs::write(rgba_path, &frame.rgba).map_err(|e| e.to_string())?;
+        let _ = fs::write(meta_path, format!("{} {}\n", frame.width, frame.height));
+        self.evict_rgba_if_needed();
+
+        Ok(DecodedFrameRef {
+            width: frame.width,
+            height: frame.height,
+            rgba_path: rgba_path.to_string_lossy().to_string(),
+            aspect_ratio: if frame.height > 0 {
+                frame.width as f32 / frame.height as f32
+            } else {
+                1.5
+            },
+        })
     }
 
     /// Decode an asset into an RGBA8 buffer inside tmpfs (`rgba_dir`) with active `EditRecipe` applied,
@@ -137,17 +292,7 @@ impl MediaStore {
         max_edge: u32,
         b2: Option<&B2Client>,
     ) -> Result<DecodedFrameRef, String> {
-        let edit_sig = format!(
-            "r{}-c{}",
-            recipe.rotate_cw,
-            recipe
-                .crop
-                .map(|c| format!("{:.3}_{:.3}_{:.3}_{:.3}", c.x, c.y, c.w, c.h))
-                .unwrap_or_else(|| "none".into())
-        );
-        let base_name = format!("{}_{}_{}", asset.sha256, max_edge, edit_sig);
-        let rgba_path = self.rgba_dir.join(format!("{base_name}.rgba"));
-        let meta_path = self.rgba_dir.join(format!("{base_name}.meta"));
+        let (rgba_path, meta_path) = self.rgba_paths(&asset.sha256, recipe, max_edge);
 
         if let Some(hit) = read_rgba_meta(&rgba_path, &meta_path) {
             return Ok(hit);
@@ -165,23 +310,9 @@ impl MediaStore {
             self.load_original_bytes(asset, b2)
                 .or_else(|| self.load_tier1_bytes(&asset.sha256, b2))
         }
-        .ok_or_else(|| format!("no local or B2 media bytes available for {}", asset.sha256))?;
+        .ok_or_else(|| format!("no local, hub, or B2 media bytes available for {}", asset.sha256))?;
 
-        let frame = decode_rgba_scaled(&bytes, max_edge, Some(recipe)).map_err(|e| e.to_string())?;
-        fs::write(&rgba_path, &frame.rgba).map_err(|e| e.to_string())?;
-        let _ = fs::write(&meta_path, format!("{} {}\n", frame.width, frame.height));
-        self.evict_rgba_if_needed();
-
-        Ok(DecodedFrameRef {
-            width: frame.width,
-            height: frame.height,
-            rgba_path: rgba_path.to_string_lossy().to_string(),
-            aspect_ratio: if frame.height > 0 {
-                frame.width as f32 / frame.height as f32
-            } else {
-                1.5
-            },
-        })
+        self.decode_and_store_rgba(&bytes, recipe, max_edge, &rgba_path, &meta_path)
     }
 
     /// Bounded LRU eviction on the tmpfs RGBA frame directory so memory stays strictly capped.

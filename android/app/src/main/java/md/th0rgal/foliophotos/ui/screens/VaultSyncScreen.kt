@@ -1,11 +1,12 @@
 package md.th0rgal.foliophotos.ui.screens
 
-import android.Manifest
 import android.content.Intent
-import android.content.pm.PackageManager
-import android.os.Build
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -26,11 +27,11 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Backup
-import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.CloudSync
-import androidx.compose.material.icons.rounded.Favorite
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.PhoneAndroid
+import androidx.compose.material.icons.rounded.PhotoCamera
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Switch
@@ -48,16 +49,16 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.core.content.ContextCompat
 import md.th0rgal.foliophotos.CoverFavoritesActivity
 import md.th0rgal.foliophotos.data.FolioRepository
 import md.th0rgal.foliophotos.data.HubHealth
 import md.th0rgal.foliophotos.data.SyncSettings
 import md.th0rgal.foliophotos.data.VaultStats
-import md.th0rgal.foliophotos.ui.components.MonolithHeartRose
+import md.th0rgal.foliophotos.ui.components.FrostedGlassPill
 import md.th0rgal.foliophotos.ui.components.formatBytes
 import md.th0rgal.foliophotos.ui.components.formatLastSync
 import md.th0rgal.foliophotos.ui.theme.FolioBodySans
@@ -67,6 +68,13 @@ import md.th0rgal.foliophotos.ui.theme.FolioThemeTokens
 import md.th0rgal.foliophotos.ui.theme.folioMonoStyle
 import md.th0rgal.foliophotos.ui.theme.orbPressClickable
 
+/**
+ * Calm, minimal Sync screen following the Orb monochrome aesthetic:
+ * - Quiet header + live hub status pill
+ * - Single primary Sync card (3 compact counts + status + full-width Sync Now CTA)
+ * - Compact Camera Roll & Auto-backup card
+ * - Collapsible "Advanced" section (Hub URL, Device ID, Wi-Fi originals, Gallery mirror, Cover display)
+ */
 @Composable
 fun VaultSyncScreen(
     repo: FolioRepository,
@@ -75,32 +83,16 @@ fun VaultSyncScreen(
     hubHealth: HubHealth,
     isSyncing: Boolean,
     syncMessage: String,
+    hasMediaPerm: Boolean,
+    onRequestMediaPermission: () -> Unit,
     bottomPadding: Dp,
 ) {
     val c = FolioThemeTokens.colors
     val context = LocalContext.current
 
+    var advancedExpanded by remember { mutableStateOf(false) }
     var hubUrlDraft by remember(settings.hubUrl) { mutableStateOf(settings.hubUrl) }
     var deviceIdDraft by remember(settings.deviceId) { mutableStateOf(settings.deviceId) }
-
-    val mediaPermission = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-        Manifest.permission.READ_MEDIA_IMAGES
-    } else {
-        Manifest.permission.READ_EXTERNAL_STORAGE
-    }
-
-    var hasMediaPerm by remember {
-        mutableStateOf(
-            ContextCompat.checkSelfPermission(context, mediaPermission) == PackageManager.PERMISSION_GRANTED,
-        )
-    }
-
-    val permLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.RequestPermission(),
-    ) { granted ->
-        hasMediaPerm = granted
-        if (granted) repo.triggerDcimBackupNow()
-    }
 
     LazyColumn(
         modifier = Modifier
@@ -110,285 +102,152 @@ fun VaultSyncScreen(
         contentPadding = PaddingValues(
             start = 18.dp,
             end = 18.dp,
-            top = 12.dp,
+            top = 14.dp,
             bottom = bottomPadding,
         ),
-        verticalArrangement = Arrangement.spacedBy(14.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
+        // Calm header matching Library & Favorites
         item {
-            Column {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
                 Text(
-                    text = "DGX-SPARK · BACKBLAZE B2",
-                    style = folioMonoStyle(
-                        size = 10.sp,
-                        weight = FontWeight.Medium,
-                        color = c.muted,
-                        letterSpacing = 1.4.sp,
-                    ),
-                )
-                Spacer(modifier = Modifier.height(2.dp))
-                Text(
-                    text = "Vault & Sync",
+                    text = "Sync",
                     fontFamily = FolioDisplaySerif,
-                    fontSize = 32.sp,
+                    fontSize = 30.sp,
+                    fontWeight = FontWeight.Normal,
                     color = c.ink,
                 )
-                Spacer(modifier = Modifier.height(4.dp))
-                Text(
-                    text = syncMessage,
-                    style = folioMonoStyle(size = 11.sp, color = c.muted),
-                )
-            }
-        }
-
-        // Hub Connection Card
-        item {
-            VaultCard(title = "DGX-SPARK HUB (LEAN-MESH)") {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                Spacer(modifier = Modifier.weight(1f))
+                FrostedGlassPill(
+                    hazeState = null,
+                    cornerRadius = 999.dp,
+                    darkGlass = c.isDark,
                 ) {
                     Row(
+                        modifier = Modifier.padding(horizontal = 11.dp, vertical = 7.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(7.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         Box(
                             modifier = Modifier
-                                .size(8.dp)
+                                .size(6.dp)
                                 .clip(CircleShape)
-                                .background(if (hubHealth.ok) c.green else c.amber),
+                                .background(
+                                    when {
+                                        isSyncing -> c.blue
+                                        hubHealth.ok -> c.green
+                                        else -> c.amber
+                                    },
+                                ),
                         )
                         Text(
-                            text = if (hubHealth.ok) {
-                                "${hubHealth.deviceId.ifBlank { "dgx-spark" }} · ${hubHealth.latencyMs}ms"
-                            } else {
-                                "Offline · Airplane Mode safe"
+                            text = when {
+                                isSyncing -> "Syncing"
+                                hubHealth.ok -> "${hubHealth.deviceId.ifBlank { "Hub" }} · ${hubHealth.latencyMs}ms"
+                                else -> "Offline"
                             },
                             style = folioMonoStyle(
-                                size = 11.sp,
+                                size = 10.5.sp,
                                 weight = FontWeight.Medium,
-                                color = if (hubHealth.ok) c.green else c.secondary,
+                                color = c.secondary,
                             ),
                         )
                     }
+                }
+            }
+        }
+
+        // Primary Sync Card
+        item {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(c.surface)
+                    .border(1.dp, c.hairline, RoundedCornerShape(16.dp))
+                    .padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    CompactMetric(label = "Photos", value = "${stats.totalAssets}")
+                    CompactMetric(
+                        label = "Favorites",
+                        value = "${stats.pinnedFavorites}/${stats.favorites}",
+                    )
+                    CompactMetric(label = "Archive", value = "${stats.archivedB2}")
+                }
+
+                HorizontalDivider(color = c.hairline, thickness = 1.dp)
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = syncMessage,
+                        fontFamily = FolioBodySans,
+                        fontSize = 12.5.sp,
+                        color = c.secondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
                     Text(
                         text = formatLastSync(stats.lastSyncAt),
                         style = folioMonoStyle(size = 10.sp, color = c.muted),
+                        maxLines = 1,
                     )
                 }
 
-                Spacer(modifier = Modifier.height(10.dp))
-
-                Text(
-                    text = "Hub URL",
-                    style = folioMonoStyle(size = 10.sp, color = c.muted),
-                )
-                Spacer(modifier = Modifier.height(4.dp))
-                Box(
+                Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(c.elevated)
-                        .border(1.dp, c.hairline, RoundedCornerShape(10.dp))
-                        .padding(horizontal = 12.dp, vertical = 10.dp),
-                ) {
-                    BasicTextField(
-                        value = hubUrlDraft,
-                        onValueChange = { hubUrlDraft = it },
-                        singleLine = true,
-                        textStyle = TextStyle(
-                            fontFamily = FolioMono,
-                            fontSize = 13.sp,
-                            color = c.ink,
-                        ),
-                        cursorBrush = SolidColor(c.ink),
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                }
-
-                Spacer(modifier = Modifier.height(8.dp))
-
-                Text(
-                    text = "Device CRDT ID",
-                    style = folioMonoStyle(size = 10.sp, color = c.muted),
-                )
-                Spacer(modifier = Modifier.height(4.dp))
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(c.elevated)
-                        .border(1.dp, c.hairline, RoundedCornerShape(10.dp))
-                        .padding(horizontal = 12.dp, vertical = 10.dp),
-                ) {
-                    BasicTextField(
-                        value = deviceIdDraft,
-                        onValueChange = { deviceIdDraft = it },
-                        singleLine = true,
-                        textStyle = TextStyle(
-                            fontFamily = FolioMono,
-                            fontSize = 13.sp,
-                            color = c.ink,
-                        ),
-                        cursorBrush = SolidColor(c.ink),
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                }
-
-                Spacer(modifier = Modifier.height(12.dp))
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .weight(1f)
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(c.ink)
-                            .orbPressClickable(enabled = !isSyncing) {
-                                repo.updateSettings {
-                                    it.copy(
-                                        hubUrl = hubUrlDraft.trim().trimEnd('/'),
-                                        deviceId = deviceIdDraft.trim().ifBlank { "razr-60-ultra" },
-                                    )
-                                }
-                                repo.syncNow()
-                            }
-                            .padding(vertical = 11.dp),
-                        horizontalArrangement = Arrangement.Center,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.CloudSync,
-                            contentDescription = null,
-                            tint = c.canvas,
-                            modifier = Modifier.size(16.dp),
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(
-                            text = if (isSyncing) "Syncing…" else "Sync Now",
-                            fontFamily = FolioBodySans,
-                            fontSize = 13.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = c.canvas,
-                        )
-                    }
-
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(c.elevated)
-                            .border(1.dp, c.hairline, RoundedCornerShape(10.dp))
-                            .orbPressClickable {
-                                repo.updateSettings {
-                                    it.copy(
-                                        hubUrl = hubUrlDraft.trim().trimEnd('/'),
-                                        deviceId = deviceIdDraft.trim().ifBlank { "razr-60-ultra" },
-                                    )
-                                }
-                                repo.testHubConnection()
-                            }
-                            .padding(horizontal = 16.dp, vertical = 11.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            text = "Test",
-                            fontFamily = FolioBodySans,
-                            fontSize = 13.5.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = c.ink,
-                        )
-                    }
-                }
-            }
-        }
-
-        // Offline Favorites Vault Telemetry Card
-        item {
-            VaultCard(title = "OFFLINE FAVORITES VAULT") {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    TelemetryStat(
-                        label = "PINNED",
-                        value = "${stats.pinnedFavorites}/${stats.favorites}",
-                        accent = c.amber,
-                    )
-                    TelemetryStat(
-                        label = "VAULT SIZE",
-                        value = formatBytes(stats.pinnedBytes),
-                        accent = c.ink,
-                    )
-                    TelemetryStat(
-                        label = "B2 ARCHIVE",
-                        value = "${stats.archivedB2}/${stats.totalAssets}",
-                        accent = c.green,
-                    )
-                }
-
-                Spacer(modifier = Modifier.height(10.dp))
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
+                        .height(46.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(c.ink)
+                        .orbPressClickable(enabled = !isSyncing) { repo.syncNow() },
+                    horizontalArrangement = Arrangement.Center,
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
-                    Text(
-                        text = "Pending CRDT ops: ${stats.pendingOps}",
-                        style = folioMonoStyle(size = 11.sp, color = c.muted),
+                    Icon(
+                        imageVector = Icons.Rounded.CloudSync,
+                        contentDescription = null,
+                        tint = c.canvas,
+                        modifier = Modifier.size(17.dp),
                     )
+                    Spacer(modifier = Modifier.width(8.dp))
                     Text(
-                        text = "Reconcile Vault",
-                        style = folioMonoStyle(size = 10.5.sp, weight = FontWeight.Medium, color = c.blue),
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(c.elevated)
-                            .border(1.dp, c.hairline, RoundedCornerShape(8.dp))
-                            .orbPressClickable(enabled = !isSyncing) { repo.reconcileVaultNow() }
-                            .padding(horizontal = 10.dp, vertical = 5.dp),
+                        text = if (isSyncing) "Syncing…" else "Sync Now",
+                        fontFamily = FolioBodySans,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = c.canvas,
                     )
                 }
             }
         }
 
-        // Vault & Mirror Toggles Card
+        // Camera Roll Card
         item {
-            VaultCard(title = "STORAGE & GALLERY MIRROR") {
-                VaultToggleRow(
-                    title = "Pin Tier-2 Originals on Wi-Fi",
-                    subtitle = "Default pins crisp 2048px Tier-1 JPEGs. Enable to pin full originals on Wi-Fi.",
-                    checked = settings.pinOriginalsOnWifi,
-                    onCheckedChange = { checked ->
-                        repo.updateSettings { it.copy(pinOriginalsOnWifi = checked) }
-                    },
-                )
-                HorizontalDivider(color = c.hairline, thickness = 1.dp, modifier = Modifier.padding(vertical = 10.dp))
-                VaultToggleRow(
-                    title = "Mirror Favorites to Pictures/Folio Favorites",
-                    subtitle = "Exposes edited favorited JPEGs to Signal, WhatsApp, Relay, and system pickers.",
-                    checked = settings.mirrorFavoritesToGallery,
-                    onCheckedChange = { checked ->
-                        repo.updateSettings { it.copy(mirrorFavoritesToGallery = checked) }
-                    },
-                )
-                HorizontalDivider(color = c.hairline, thickness = 1.dp, modifier = Modifier.padding(vertical = 10.dp))
-                VaultToggleRow(
-                    title = "Auto-Backup Razr DCIM/Camera",
-                    subtitle = "Deduplicates by SHA-256 and uploads new camera shots to dgx-spark → Backblaze B2.",
-                    checked = settings.autoBackupDcim,
-                    onCheckedChange = { checked ->
-                        repo.updateSettings { it.copy(autoBackupDcim = checked) }
-                    },
-                )
-            }
-        }
-
-        // DCIM Backup Actions Card
-        item {
-            VaultCard(title = "DCIM CAMERA BACKUP") {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(c.surface)
+                    .border(1.dp, c.hairline, RoundedCornerShape(16.dp))
+                    .padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
@@ -396,154 +255,317 @@ fun VaultSyncScreen(
                 ) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.weight(1f),
                     ) {
                         Icon(
-                            imageVector = if (hasMediaPerm) Icons.Rounded.CheckCircle else Icons.Rounded.Backup,
+                            imageVector = Icons.Rounded.PhotoCamera,
                             contentDescription = null,
-                            tint = if (hasMediaPerm) c.green else c.amber,
-                            modifier = Modifier.size(16.dp),
+                            tint = if (hasMediaPerm) c.secondary else c.amber,
+                            modifier = Modifier.size(18.dp),
                         )
                         Column {
                             Text(
-                                text = if (hasMediaPerm) "DCIM/Camera access granted" else "Media permission needed",
+                                text = "Camera Roll",
                                 fontFamily = FolioBodySans,
-                                fontSize = 13.5.sp,
+                                fontSize = 14.sp,
                                 fontWeight = FontWeight.Medium,
                                 color = c.ink,
                             )
                             Text(
-                                text = "${stats.dcimUploadedCount} shots backed up to dgx-spark",
-                                style = folioMonoStyle(size = 10.5.sp, color = c.muted),
+                                text = if (hasMediaPerm) {
+                                    "${stats.localPhoneCount} on phone · ${stats.dcimUploadedCount} backed up"
+                                } else {
+                                    "Allow access to browse phone photos"
+                                },
+                                fontFamily = FolioBodySans,
+                                fontSize = 12.sp,
+                                color = c.muted,
                             )
                         }
                     }
 
                     Text(
-                        text = if (hasMediaPerm) "Scan DCIM Now" else "Grant Access",
+                        text = if (hasMediaPerm) "Scan" else "Allow",
                         fontFamily = FolioBodySans,
                         fontSize = 12.5.sp,
                         fontWeight = FontWeight.SemiBold,
-                        color = c.canvas,
+                        color = if (hasMediaPerm) c.ink else c.canvas,
                         modifier = Modifier
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(c.ink)
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(if (hasMediaPerm) c.elevated else c.ink)
+                            .then(
+                                if (hasMediaPerm) Modifier.border(1.dp, c.hairline, RoundedCornerShape(999.dp))
+                                else Modifier,
+                            )
                             .orbPressClickable {
                                 if (hasMediaPerm) {
-                                    repo.triggerDcimBackupNow()
+                                    repo.scanDeviceCameraRollAsync()
+                                    if (settings.autoBackupDcim) repo.triggerDcimBackupNow()
                                 } else {
-                                    permLauncher.launch(mediaPermission)
+                                    onRequestMediaPermission()
                                 }
                             }
-                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                            .padding(horizontal = 14.dp, vertical = 7.dp),
+                    )
+                }
+
+                if (hasMediaPerm) {
+                    HorizontalDivider(color = c.hairline, thickness = 1.dp)
+                    CompactToggleRow(
+                        title = "Auto-backup to archive",
+                        checked = settings.autoBackupDcim,
+                        onCheckedChange = { checked ->
+                            repo.updateSettings { it.copy(autoBackupDcim = checked) }
+                        },
                     )
                 }
             }
         }
 
-        // Razr 60 Ultra Cover Screen Quick Launch
+        // Collapsible Advanced Settings (Progressive Disclosure)
         item {
-            Row(
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(14.dp))
+                    .clip(RoundedCornerShape(16.dp))
                     .background(c.surface)
-                    .border(1.dp, c.hairline, RoundedCornerShape(14.dp))
-                    .orbPressClickable {
-                        context.startActivity(Intent(context, CoverFavoritesActivity::class.java))
-                    }
-                    .padding(horizontal = 16.dp, vertical = 14.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
+                    .border(1.dp, c.hairline, RoundedCornerShape(16.dp)),
             ) {
                 Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .orbPressClickable { advancedExpanded = !advancedExpanded }
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.PhoneAndroid,
-                        contentDescription = null,
-                        tint = c.secondary,
-                        modifier = Modifier.size(18.dp),
-                    )
                     Column {
                         Text(
-                            text = "Razr 60 Ultra Cover Favorites",
+                            text = "Advanced",
                             fontFamily = FolioBodySans,
                             fontSize = 14.sp,
                             fontWeight = FontWeight.Medium,
                             color = c.ink,
                         )
                         Text(
-                            text = "Camera-safe offline Favorites viewer for external display",
+                            text = "Hub URL, offline vault (${formatBytes(stats.pinnedBytes)}), cover display",
                             fontFamily = FolioBodySans,
                             fontSize = 12.sp,
                             color = c.muted,
                         )
                     }
+                    Icon(
+                        imageVector = if (advancedExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                        contentDescription = if (advancedExpanded) "Collapse" else "Expand",
+                        tint = c.muted,
+                        modifier = Modifier.size(20.dp),
+                    )
                 }
-                Icon(
-                    imageVector = Icons.Rounded.Favorite,
-                    contentDescription = null,
-                    tint = MonolithHeartRose,
-                    modifier = Modifier.size(16.dp),
-                )
+
+                AnimatedVisibility(
+                    visible = advancedExpanded,
+                    enter = expandVertically(tween(180)) + fadeIn(tween(150)),
+                    exit = shrinkVertically(tween(150)) + fadeOut(tween(120)),
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 16.dp, end = 16.dp, bottom = 16.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        HorizontalDivider(color = c.hairline, thickness = 1.dp)
+
+                        // Hub URL + Save/Test
+                        Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                            Text(
+                                text = "Hub URL",
+                                style = folioMonoStyle(size = 10.sp, color = c.muted),
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(c.elevated)
+                                        .border(1.dp, c.hairline, RoundedCornerShape(10.dp))
+                                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                                ) {
+                                    BasicTextField(
+                                        value = hubUrlDraft,
+                                        onValueChange = { hubUrlDraft = it },
+                                        singleLine = true,
+                                        textStyle = TextStyle(
+                                            fontFamily = FolioMono,
+                                            fontSize = 12.5.sp,
+                                            color = c.ink,
+                                        ),
+                                        cursorBrush = SolidColor(c.ink),
+                                        modifier = Modifier.fillMaxWidth(),
+                                    )
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(c.elevated)
+                                        .border(1.dp, c.hairline, RoundedCornerShape(10.dp))
+                                        .orbPressClickable {
+                                            repo.updateSettings {
+                                                it.copy(
+                                                    hubUrl = hubUrlDraft.trim().trimEnd('/'),
+                                                    deviceId = deviceIdDraft.trim().ifBlank { "razr-60-ultra" },
+                                                )
+                                            }
+                                            repo.testHubConnection()
+                                        }
+                                        .padding(horizontal = 13.dp, vertical = 10.dp),
+                                ) {
+                                    Text(
+                                        text = "Test",
+                                        fontFamily = FolioBodySans,
+                                        fontSize = 12.5.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        color = c.ink,
+                                    )
+                                }
+                            }
+                        }
+
+                        // Device ID
+                        Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                            Text(
+                                text = "Device ID",
+                                style = folioMonoStyle(size = 10.sp, color = c.muted),
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(c.elevated)
+                                    .border(1.dp, c.hairline, RoundedCornerShape(10.dp))
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                            ) {
+                                BasicTextField(
+                                    value = deviceIdDraft,
+                                    onValueChange = { deviceIdDraft = it },
+                                    singleLine = true,
+                                    textStyle = TextStyle(
+                                        fontFamily = FolioMono,
+                                        fontSize = 12.5.sp,
+                                        color = c.ink,
+                                    ),
+                                    cursorBrush = SolidColor(c.ink),
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                            }
+                        }
+
+                        HorizontalDivider(color = c.hairline, thickness = 1.dp)
+
+                        CompactToggleRow(
+                            title = "Pin full originals on Wi-Fi",
+                            checked = settings.pinOriginalsOnWifi,
+                            onCheckedChange = { checked ->
+                                repo.updateSettings { it.copy(pinOriginalsOnWifi = checked) }
+                            },
+                        )
+
+                        CompactToggleRow(
+                            title = "Mirror favorites to gallery",
+                            checked = settings.mirrorFavoritesToGallery,
+                            onCheckedChange = { checked ->
+                                repo.updateSettings { it.copy(mirrorFavoritesToGallery = checked) }
+                            },
+                        )
+
+                        HorizontalDivider(color = c.hairline, thickness = 1.dp)
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(c.elevated)
+                                    .border(1.dp, c.hairline, RoundedCornerShape(10.dp))
+                                    .orbPressClickable(enabled = !isSyncing) { repo.reconcileVaultNow() }
+                                    .padding(vertical = 10.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = "Reconcile Vault",
+                                    fontFamily = FolioBodySans,
+                                    fontSize = 12.5.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = c.ink,
+                                )
+                            }
+
+                            Row(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(c.elevated)
+                                    .border(1.dp, c.hairline, RoundedCornerShape(10.dp))
+                                    .orbPressClickable {
+                                        context.startActivity(Intent(context, CoverFavoritesActivity::class.java))
+                                    }
+                                    .padding(vertical = 10.dp),
+                                horizontalArrangement = Arrangement.Center,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.PhoneAndroid,
+                                    contentDescription = null,
+                                    tint = c.secondary,
+                                    modifier = Modifier.size(14.dp),
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = "Cover Screen",
+                                    fontFamily = FolioBodySans,
+                                    fontSize = 12.5.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = c.ink,
+                                )
+                            }
+                        }
+                    }
+                }
             }
         }
     }
 }
 
 @Composable
-private fun VaultCard(
-    title: String,
-    content: @Composable () -> Unit,
-) {
-    val c = FolioThemeTokens.colors
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(14.dp))
-            .background(c.surface)
-            .border(1.dp, c.hairline, RoundedCornerShape(14.dp))
-            .padding(16.dp),
-    ) {
-        Text(
-            text = title,
-            style = folioMonoStyle(
-                size = 10.sp,
-                weight = FontWeight.Medium,
-                color = c.muted,
-                letterSpacing = 1.sp,
-            ),
-        )
-        Spacer(modifier = Modifier.height(10.dp))
-        content()
-    }
-}
-
-@Composable
-private fun TelemetryStat(
+private fun CompactMetric(
     label: String,
     value: String,
-    accent: androidx.compose.ui.graphics.Color,
 ) {
     val c = FolioThemeTokens.colors
     Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
         Text(
-            text = label,
-            style = folioMonoStyle(size = 9.5.sp, color = c.muted, letterSpacing = 0.8.sp),
+            text = value,
+            style = folioMonoStyle(size = 18.sp, weight = FontWeight.SemiBold, color = c.ink),
         )
         Text(
-            text = value,
-            style = folioMonoStyle(size = 15.sp, weight = FontWeight.SemiBold, color = accent),
+            text = label,
+            fontFamily = FolioBodySans,
+            fontSize = 11.5.sp,
+            color = c.muted,
         )
     }
 }
 
 @Composable
-private fun VaultToggleRow(
+private fun CompactToggleRow(
     title: String,
-    subtitle: String,
     checked: Boolean,
     onCheckedChange: (Boolean) -> Unit,
 ) {
@@ -551,25 +573,16 @@ private fun VaultToggleRow(
     Row(
         modifier = Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
     ) {
-        Column(modifier = Modifier.weight(1f)) {
-            Text(
-                text = title,
-                fontFamily = FolioBodySans,
-                fontSize = 14.sp,
-                fontWeight = FontWeight.Medium,
-                color = c.ink,
-            )
-            Spacer(modifier = Modifier.height(2.dp))
-            Text(
-                text = subtitle,
-                fontFamily = FolioBodySans,
-                fontSize = 12.sp,
-                lineHeight = 16.sp,
-                color = c.muted,
-            )
-        }
+        Text(
+            text = title,
+            fontFamily = FolioBodySans,
+            fontSize = 13.5.sp,
+            fontWeight = FontWeight.Normal,
+            color = c.ink,
+            modifier = Modifier.weight(1f),
+        )
         Switch(
             checked = checked,
             onCheckedChange = onCheckedChange,

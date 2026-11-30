@@ -54,6 +54,20 @@ impl B2Client {
         Ok(Self { remote: r })
     }
 
+    fn is_local_fs(&self) -> bool {
+        !self.remote.contains(':')
+    }
+
+    fn local_path_for_key(&self, key: &str) -> PathBuf {
+        let base = PathBuf::from(&self.remote);
+        let clean = key.trim_start_matches('/');
+        if clean.is_empty() {
+            base
+        } else {
+            base.join(clean)
+        }
+    }
+
     fn remote_path(&self, key: &str) -> String {
         let clean = key.trim_start_matches('/');
         if clean.is_empty() {
@@ -63,8 +77,21 @@ impl B2Client {
         }
     }
 
-    /// Recursively list files under `prefix` using `rclone lsjson -R --files-only`.
+    /// Recursively list files under `prefix` using `rclone lsjson -R --files-only`
+    /// (or direct filesystem traversal when `remote` is a local directory path).
     pub fn list_prefix(&self, prefix: &str) -> Result<Vec<RcloneEntry>, B2Error> {
+        if self.is_local_fs() {
+            let root = self.local_path_for_key(prefix);
+            if !root.exists() {
+                return Err(B2Error::Rclone(format!(
+                    "directory not found: {}",
+                    root.display()
+                )));
+            }
+            let mut out = Vec::new();
+            collect_local_entries(&root, &root, &mut out);
+            return Ok(out);
+        }
         let target = self.remote_path(prefix);
         let out = Command::new("rclone")
             .args(["lsjson", "-R", "--files-only", &target])
@@ -80,6 +107,14 @@ impl B2Client {
 
     /// Upload a local file to `key` inside the Backblaze B2 remote.
     pub fn upload_file(&self, local_path: &Path, key: &str) -> Result<(), B2Error> {
+        if self.is_local_fs() {
+            let dst = self.local_path_for_key(key);
+            if let Some(parent) = dst.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::copy(local_path, &dst)?;
+            return Ok(());
+        }
         let dst = self.remote_path(key);
         let out = Command::new("rclone")
             .args(["copyto", &local_path.to_string_lossy(), &dst])
@@ -106,6 +141,14 @@ impl B2Client {
     pub fn download_file(&self, key: &str, local_path: &Path) -> Result<(), B2Error> {
         if let Some(parent) = local_path.parent() {
             fs::create_dir_all(parent)?;
+        }
+        if self.is_local_fs() {
+            let src = self.local_path_for_key(key);
+            if !src.exists() {
+                return Err(B2Error::Rclone(format!("object not found: {}", src.display())));
+            }
+            fs::copy(&src, local_path)?;
+            return Ok(());
         }
         let src = self.remote_path(key);
         let out = Command::new("rclone")
@@ -178,5 +221,40 @@ impl B2Client {
         self.upload_file(&snap_path, b2_snapshot_key())?;
         let _ = fs::remove_file(&snap_path);
         Ok(sz)
+    }
+}
+
+fn collect_local_entries(root: &Path, dir: &Path, out: &mut Vec<RcloneEntry>) {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    for ent in rd.flatten() {
+        let p = ent.path();
+        if p.is_dir() {
+            collect_local_entries(root, &p, out);
+        } else if p.is_file() {
+            let Ok(rel) = p.strip_prefix(root) else {
+                continue;
+            };
+            let rel_str = rel.to_string_lossy().replace('\\', "/");
+            let name = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default()
+                .to_string();
+            let md = ent.metadata().ok();
+            let size = md.as_ref().map(|m| m.len() as i64).unwrap_or(0);
+            let mod_time = md
+                .and_then(|m| m.modified().ok())
+                .map(|st| chrono::DateTime::<Utc>::from(st).to_rfc3339())
+                .unwrap_or_else(|| Utc::now().to_rfc3339());
+            out.push(RcloneEntry {
+                path: rel_str,
+                name,
+                size,
+                mod_time,
+                is_dir: false,
+            });
+        }
     }
 }

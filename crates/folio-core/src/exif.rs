@@ -75,9 +75,47 @@ pub fn jpeg_slice(bytes: &[u8]) -> Option<&[u8]> {
         }
     }
     // Camera RAW containers only (Canon CR3 ISO-BMFF `ftyp`, TIFF-based CR2/DNG/ARW `II`/`MM`)
-    let is_raw_container = (bytes.len() >= 12 && &bytes[4..8] == b"ftyp")
-        || (bytes.len() >= 4 && (&bytes[0..2] == b"II" || &bytes[0..2] == b"MM"));
-    if is_raw_container {
+    let is_isobmff = bytes.len() >= 12 && &bytes[4..8] == b"ftyp";
+    let is_tiff_raw = bytes.len() >= 4 && (&bytes[0..2] == b"II" || &bytes[0..2] == b"MM");
+    if is_isobmff {
+        // Canon CR3 files contain a tiny 160x120 THMB JPEG followed by a full-resolution PRVW/mdat JPEG.
+        // Pick the largest valid embedded JPEG inside the first 4 MiB so previews are crisp.
+        let limit = bytes.len().min(4 * 1024 * 1024);
+        let mut best: Option<&[u8]> = None;
+        let mut i = 12usize;
+        while i + 4 < limit {
+            if bytes[i] == 0xFF && bytes[i + 1] == 0xD8 && bytes[i + 2] == 0xFF {
+                let mut j = i + 4;
+                let mut found_end: Option<usize> = None;
+                let search_end = bytes.len().min(i + 8 * 1024 * 1024);
+                while j + 1 < search_end {
+                    if bytes[j] == 0xFF && bytes[j + 1] == 0xD9 {
+                        found_end = Some(j + 2);
+                        break;
+                    }
+                    j += 1;
+                }
+                let candidate = match found_end {
+                    Some(end) => &bytes[i..end],
+                    None => &bytes[i..],
+                };
+                if best.is_none_or(|prev| candidate.len() > prev.len()) {
+                    best = Some(candidate);
+                }
+                if let Some(end) = found_end {
+                    i = end;
+                    continue;
+                } else {
+                    break;
+                }
+            }
+            i += 1;
+        }
+        if best.is_some() {
+            return best;
+        }
+    }
+    if is_tiff_raw {
         let limit = bytes.len().min(512 * 1024);
         for i in 2..limit.saturating_sub(4) {
             if bytes[i] == 0xFF && bytes[i + 1] == 0xD8 && bytes[i + 2] == 0xFF {

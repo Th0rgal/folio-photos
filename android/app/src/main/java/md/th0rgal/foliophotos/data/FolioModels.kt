@@ -31,6 +31,7 @@ enum class PhotoSource(val wireName: String, val label: String) {
 enum class LibraryFilter(val label: String) {
     ALL("All"),
     FUJI("Fuji"),
+    CANON("Canon"),
     PHONE("Phone"),
     CLOUD("Cloud"),
 }
@@ -628,6 +629,7 @@ data class VaultStats(
     val pinnedBytes: Long = 0L,
     val pendingOps: Int = 0,
     val dcimUploadedCount: Int = 0,
+    val localPhoneCount: Int = 0,
     val lastSyncAt: Long = 0L,
     val lastHlc: String = "",
 )

@@ -42,12 +42,56 @@ class FolioSyncClient {
                 conn.disconnect()
             }
         } catch (t: Throwable) {
+            val friendly = when (t) {
+                is java.net.SocketTimeoutException -> "Hub timed out (check lean-mesh)"
+                is java.net.ConnectException -> "Hub unreachable (check lean-mesh)"
+                is java.net.UnknownHostException -> "Host not found"
+                else -> t.message?.take(60) ?: t.javaClass.simpleName
+            }
             HubHealth(
                 ok = false,
                 latencyMs = System.currentTimeMillis() - started,
-                error = t.message ?: t.javaClass.simpleName,
+                error = friendly,
             )
         }
+    }
+
+    /**
+     * Ask `dgx-spark` hub to index any newly archived Backblaze B2 prefixes (`pictures/fuji`,
+     * `pictures/canon`, `canon`, etc.) before pulling the catalog. Safe to ignore on older hubs.
+     */
+    fun triggerB2Index(hubUrl: String): Boolean {
+        val base = normalizeBase(hubUrl)
+        return try {
+            val conn = openConn("$base/v1/index-b2", "POST", connectMs = 4000, readMs = 25000)
+            try {
+                conn.doOutput = true
+                conn.setFixedLengthStreamingMode(0)
+                conn.outputStream.use { }
+                conn.responseCode in 200..299
+            } finally {
+                conn.disconnect()
+            }
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    /**
+     * Pull the complete remote asset catalog across all pages so large Backblaze B2 archives
+     * (4,000+ Fuji/Canon photos) are never truncated.
+     */
+    fun fetchAllAssets(hubUrl: String, pageSize: Int = 1000): List<PhotoAsset>? {
+        val all = mutableListOf<PhotoAsset>()
+        var offset = 0
+        while (true) {
+            val page = fetchAssets(hubUrl, limit = pageSize, offset = offset) ?: return if (all.isEmpty()) null else all
+            all.addAll(page)
+            if (page.size < pageSize) break
+            offset += page.size
+            if (offset >= 100_000) break
+        }
+        return all
     }
 
     fun fetchAssets(hubUrl: String, limit: Int = 1500, offset: Int = 0): List<PhotoAsset>? {

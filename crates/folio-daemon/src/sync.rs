@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::b2::B2Client;
 use crate::cache::MediaStore;
+use crate::ingest::index_all_b2_prefixes;
 use crate::vault::{VaultReconcileSummary, reconcile_favorites_vault};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -57,27 +58,49 @@ pub async fn sync_all(
     {
         let base_clean = base.trim().trim_end_matches('/');
         let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(12))
+            .connect_timeout(std::time::Duration::from_secs(4))
+            .timeout(std::time::Duration::from_secs(20))
             .build()
             .map_err(|e| e.to_string())?;
 
-        // 1. Pull remote assets metadata delta
-        if let Ok(resp) = client
-            .get(format!("{base_clean}/v1/assets?limit=2000"))
+        // 0. Best-effort trigger of B2 prefix discovery on hub (discovers Fuji/Canon archive photos)
+        let _ = client
+            .post(format!("{base_clean}/v1/index-b2"))
+            .timeout(std::time::Duration::from_secs(25))
             .send()
-            .await
-            && resp.status().is_success()
-            && let Ok(body) = resp.json::<HubAssetsResponse>().await
-        {
+            .await;
+
+        // 1. Pull ALL remote assets via pagination (never truncate libraries > 2000 photos!)
+        let page_size = 1000usize;
+        let mut offset = 0usize;
+        loop {
+            let Ok(resp) = client
+                .get(format!("{base_clean}/v1/assets?limit={page_size}&offset={offset}"))
+                .send()
+                .await
+            else {
+                break;
+            };
+            if !resp.status().is_success() {
+                break;
+            }
+            let Ok(body) = resp.json::<HubAssetsResponse>().await else {
+                break;
+            };
+            let count = body.assets.len();
             {
                 let cat = catalog.lock().map_err(|_| "catalog lock poisoned")?;
                 for asset in &body.assets {
                     let _ = cat.upsert_asset(asset);
                 }
             }
-            report.synced_assets = body.assets.len();
+            report.synced_assets += count;
             synced_via_hub = true;
             report.via = format!("dgx-spark ({base_clean})");
+            if count < page_size {
+                break;
+            }
+            offset += count;
         }
 
         // 2. Push local ops to hub (hub immediately flushes them to B2!)
@@ -141,6 +164,9 @@ pub async fn sync_all(
             let tmp_dir = store.orig_cache_dir.join("sync-tmp");
             if !synced_via_hub {
                 report.via = format!("b2-direct ({})", b2_client.remote);
+                if let Ok(sum) = index_all_b2_prefixes(&cat, store, b2_client, false, false) {
+                    report.synced_assets += sum.ingested;
+                }
                 if let Ok(n) = b2_client.pull_ops(&cat, &tmp_dir) {
                     report.pulled_ops += n;
                 }

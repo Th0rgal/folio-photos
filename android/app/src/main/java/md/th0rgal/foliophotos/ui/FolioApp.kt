@@ -1,5 +1,9 @@
 package md.th0rgal.foliophotos.ui
 
+import android.Manifest
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -31,6 +35,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.max
 import dev.chrisbanes.haze.HazeState
 import dev.chrisbanes.haze.hazeSource
+import md.th0rgal.foliophotos.data.FolioDatabase
 import md.th0rgal.foliophotos.data.FolioRepository
 import md.th0rgal.foliophotos.data.FolioTab
 import md.th0rgal.foliophotos.data.PhotoAsset
@@ -54,10 +59,36 @@ fun FolioApp(repo: FolioRepository) {
     var viewerOpen by remember { mutableStateOf(false) }
     var viewerShas by remember { mutableStateOf<List<String>>(emptyList()) }
     var viewerInitialIndex by remember { mutableIntStateOf(0) }
+    var hasMediaPerm by remember { mutableStateOf(repo.hasMediaPermission()) }
+
+    val mediaPermission = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        Manifest.permission.READ_MEDIA_IMAGES
+    } else {
+        Manifest.permission.READ_EXTERNAL_STORAGE
+    }
+
+    val mediaPermLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        hasMediaPerm = granted || repo.hasMediaPermission()
+        if (hasMediaPerm) {
+            repo.scanDeviceCameraRollAsync()
+            if (settings.autoBackupDcim) {
+                repo.triggerDcimBackupNow(quiet = true)
+            }
+        }
+    }
 
     val appHazeState = remember { HazeState() }
 
     LaunchedEffect(Unit) {
+        hasMediaPerm = repo.hasMediaPermission()
+        if (hasMediaPerm) {
+            repo.scanDeviceCameraRollAsync()
+        } else if (repo.db.getSyncValue(FolioDatabase.KEY_MEDIA_PERM_ASKED) != "1") {
+            repo.db.setSyncValue(FolioDatabase.KEY_MEDIA_PERM_ASKED, "1")
+            mediaPermLauncher.launch(mediaPermission)
+        }
         repo.syncNow()
     }
 
@@ -107,10 +138,12 @@ fun FolioApp(repo: FolioRepository) {
                     stats = stats,
                     hubHealth = hubHealth,
                     isSyncing = isSyncing,
+                    hasMediaPerm = hasMediaPerm,
                     favoritesMode = false,
                     bottomPadding = contentBottomPadding,
                     onOpenPhoto = openViewer,
                     onSyncNow = { repo.syncNow() },
+                    onRequestMediaPermission = { mediaPermLauncher.launch(mediaPermission) },
                     onOpenVaultTab = { activeTab = FolioTab.VAULT },
                 )
 
@@ -120,10 +153,12 @@ fun FolioApp(repo: FolioRepository) {
                     stats = stats,
                     hubHealth = hubHealth,
                     isSyncing = isSyncing,
+                    hasMediaPerm = hasMediaPerm,
                     favoritesMode = true,
                     bottomPadding = contentBottomPadding,
                     onOpenPhoto = openViewer,
                     onSyncNow = { repo.syncNow() },
+                    onRequestMediaPermission = { mediaPermLauncher.launch(mediaPermission) },
                     onOpenVaultTab = { activeTab = FolioTab.VAULT },
                 )
 
@@ -134,6 +169,8 @@ fun FolioApp(repo: FolioRepository) {
                     hubHealth = hubHealth,
                     isSyncing = isSyncing,
                     syncMessage = syncMessage,
+                    hasMediaPerm = hasMediaPerm,
+                    onRequestMediaPermission = { mediaPermLauncher.launch(mediaPermission) },
                     bottomPadding = contentBottomPadding,
                 )
             }

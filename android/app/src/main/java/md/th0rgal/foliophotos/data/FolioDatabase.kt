@@ -113,6 +113,19 @@ class FolioDatabase(context: Context) : SQLiteOpenHelper(
 
         db.execSQL(
             """
+            CREATE TABLE IF NOT EXISTS local_media_map (
+                media_store_id INTEGER PRIMARY KEY,
+                sha256 TEXT NOT NULL,
+                size_bytes INTEGER NOT NULL DEFAULT 0,
+                date_modified INTEGER NOT NULL DEFAULT 0,
+                content_uri TEXT NOT NULL
+            )
+            """.trimIndent(),
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_local_media_sha ON local_media_map(sha256)")
+
+        db.execSQL(
+            """
             CREATE TABLE IF NOT EXISTS sync_state (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
@@ -405,6 +418,66 @@ class FolioDatabase(context: Context) : SQLiteOpenHelper(
         writableDatabase.insertWithOnConflict("dcim_uploads", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
     }
 
+    data class LocalMediaRecord(
+        val mediaStoreId: Long,
+        val sha256: String,
+        val sizeBytes: Long,
+        val dateModified: Long,
+        val contentUri: String,
+    )
+
+    @Synchronized
+    fun loadLocalMediaIndex(): Map<Long, LocalMediaRecord> {
+        val out = HashMap<Long, LocalMediaRecord>()
+        readableDatabase.rawQuery(
+            "SELECT media_store_id, sha256, size_bytes, date_modified, content_uri FROM local_media_map",
+            null,
+        ).use { c ->
+            while (c.moveToNext()) {
+                val id = c.getLong(0)
+                out[id] = LocalMediaRecord(
+                    mediaStoreId = id,
+                    sha256 = c.getString(1),
+                    sizeBytes = c.getLong(2),
+                    dateModified = c.getLong(3),
+                    contentUri = c.getString(4),
+                )
+            }
+        }
+        return out
+    }
+
+    @Synchronized
+    fun recordLocalMedia(rec: LocalMediaRecord) {
+        val cv = ContentValues().apply {
+            put("media_store_id", rec.mediaStoreId)
+            put("sha256", rec.sha256)
+            put("size_bytes", rec.sizeBytes)
+            put("date_modified", rec.dateModified)
+            put("content_uri", rec.contentUri)
+        }
+        writableDatabase.insertWithOnConflict("local_media_map", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+    }
+
+    @Synchronized
+    fun listUnbackedUpLocalAssets(limit: Int = 80): List<PhotoAsset> {
+        val sql = """
+            $ASSET_SELECT_SQL
+            WHERE a.source = 'phone'
+              AND a.local_path IS NOT NULL
+              AND a.archived_b2 = 0
+              AND a.sha256 NOT IN (SELECT sha256 FROM dcim_uploads)
+              AND COALESCE(e.hidden, 0) = 0
+            ORDER BY a.captured_at DESC
+            LIMIT ?
+        """.trimIndent()
+        val out = mutableListOf<PhotoAsset>()
+        readableDatabase.rawQuery(sql, arrayOf(limit.toString())).use { c ->
+            while (c.moveToNext()) out.add(readAssetRow(c))
+        }
+        return out
+    }
+
     @Synchronized
     fun getSyncValue(key: String): String? =
         querySingleString(readableDatabase, "SELECT value FROM sync_state WHERE key = ?", arrayOf(key))
@@ -454,6 +527,11 @@ class FolioDatabase(context: Context) : SQLiteOpenHelper(
         }
         val pendingOps = querySingleInt(db, "SELECT COUNT(*) FROM crdt_ops WHERE synced_hub = 0", null)
         val dcimCount = querySingleInt(db, "SELECT COUNT(*) FROM dcim_uploads", null)
+        val localPhoneCount = querySingleInt(
+            db,
+            "SELECT COUNT(*) FROM assets WHERE source = 'phone' AND local_path IS NOT NULL",
+            null,
+        )
         val lastHlc = querySingleString(db, "SELECT COALESCE(MAX(hlc), '') FROM crdt_ops", null).orEmpty()
         val lastSyncAt = getSyncValue(KEY_LAST_SYNC_AT)?.toLongOrNull() ?: 0L
         return VaultStats(
@@ -464,6 +542,7 @@ class FolioDatabase(context: Context) : SQLiteOpenHelper(
             pinnedBytes = pinnedBytes,
             pendingOps = pendingOps,
             dcimUploadedCount = dcimCount,
+            localPhoneCount = localPhoneCount,
             lastSyncAt = lastSyncAt,
             lastHlc = lastHlc,
         )
@@ -530,7 +609,7 @@ class FolioDatabase(context: Context) : SQLiteOpenHelper(
 
     companion object {
         private const val DB_NAME = "folio_photos.db"
-        private const val DB_VERSION = 1
+        private const val DB_VERSION = 2
 
         const val KEY_HUB_URL = "settings.hub_url"
         const val KEY_DEVICE_ID = "settings.device_id"
@@ -539,6 +618,7 @@ class FolioDatabase(context: Context) : SQLiteOpenHelper(
         const val KEY_AUTO_BACKUP_DCIM = "settings.auto_backup_dcim"
         const val KEY_REMOTE_HLC_CURSOR = "sync.remote_hlc_cursor"
         const val KEY_LAST_SYNC_AT = "sync.last_sync_at"
+        const val KEY_MEDIA_PERM_ASKED = "ui.media_perm_asked"
 
         private const val ASSET_SELECT_SQL = """
             SELECT

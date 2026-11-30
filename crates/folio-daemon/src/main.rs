@@ -20,7 +20,7 @@ use folio_core::{Catalog, PhotoSource};
 use crate::b2::B2Client;
 use crate::cache::MediaStore;
 use crate::hub::{HubState, serve_hub};
-use crate::ingest::{index_b2_prefix, ingest_directory, ingest_takeout};
+use crate::ingest::{index_all_b2_prefixes, index_b2_prefix, ingest_directory, ingest_takeout};
 use crate::ipc::{DaemonCtx, serve_unix};
 use crate::sync::sync_all;
 use crate::vault::reconcile_favorites_vault;
@@ -168,6 +168,7 @@ async fn main() {
     match args.cmd {
         Command::Daemon { socket } => {
             let sock = socket.unwrap_or_else(|| runtime_dir.join("folio-photosd.sock"));
+            let store = store.with_hub_url(args.hub_url.clone());
             let ctx = DaemonCtx {
                 catalog: Arc::new(Mutex::new(catalog)),
                 clock: Arc::new(Mutex::new(HlcClock::with_state(&device_id, &latest_hlc))),
@@ -184,13 +185,13 @@ async fn main() {
             }
         }
         Command::Hub { listen } => {
-            let state = HubState {
-                catalog: Arc::new(Mutex::new(catalog)),
+            let state = HubState::new(
+                Arc::new(Mutex::new(catalog)),
                 store,
                 b2,
                 device_id,
-                tmp_dir: cache_dir.join("hub-tmp"),
-            };
+                cache_dir.join("hub-tmp"),
+            );
             if let Err(e) = serve_hub(listen, state).await {
                 eprintln!("hub error: {e}");
                 std::process::exit(1);
@@ -206,8 +207,13 @@ async fn main() {
                 eprintln!("error: set --b2-remote or FOLIO_B2_REMOTE (e.g. b2:th0rgal-archives)");
                 std::process::exit(2);
             };
-            let src = PhotoSource::from_str_loose(&source);
-            match index_b2_prefix(&catalog, &store, b2_client, &prefix, src, build_derivs, dry_run) {
+            let res = if prefix == "all" {
+                index_all_b2_prefixes(&catalog, &store, b2_client, build_derivs, dry_run)
+            } else {
+                let src = PhotoSource::from_str_loose(&source);
+                index_b2_prefix(&catalog, &store, b2_client, &prefix, src, build_derivs, dry_run)
+            };
+            match res {
                 Ok(sum) => println!("{}", serde_json::to_string_pretty(&sum).unwrap()),
                 Err(e) => {
                     eprintln!("index-b2 error: {e}");
@@ -257,6 +263,7 @@ async fn main() {
             }
         }
         Command::Sync => {
+            let store = store.with_hub_url(args.hub_url.clone());
             match sync_all(
                 Arc::new(Mutex::new(catalog)),
                 &store,
@@ -289,6 +296,7 @@ async fn main() {
             }
         }
         Command::Export { sha256, out } => {
+            let store = store.with_hub_url(args.hub_url.clone());
             let Some(asset) = catalog.get_asset(&sha256).ok().flatten() else {
                 eprintln!("asset not found: {sha256}");
                 std::process::exit(1);

@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::crdt::{CropRect, EditRecipe, Hlc, SyncOp};
-use crate::exif::FujiRecipe;
+use crate::exif::{ExifMetadata, FujiRecipe};
 use crate::identity::PhotoSource;
 
 #[derive(Debug, Error)]
@@ -172,6 +172,7 @@ impl Catalog {
              CREATE INDEX IF NOT EXISTS idx_assets_source ON assets(source, captured_at DESC);
              CREATE INDEX IF NOT EXISTS idx_assets_month ON assets(month_key, captured_at DESC);
              CREATE INDEX IF NOT EXISTS idx_assets_recipe ON assets(recipe_film);
+             CREATE INDEX IF NOT EXISTS idx_assets_b2_key ON assets(b2_original_key);
 
              CREATE TABLE IF NOT EXISTS crdt_ops (
                op_id TEXT PRIMARY KEY,
@@ -453,6 +454,78 @@ impl Catalog {
         stmt.query_row(params![sha256], map_asset_row)
             .optional()
             .map_err(Into::into)
+    }
+
+    pub fn get_asset_by_b2_key(&self, b2_key: &str) -> Result<Option<AssetRecord>, CatalogError> {
+        if b2_key.is_empty() {
+            return Ok(None);
+        }
+        let mut stmt = self.conn.prepare(&format!(
+            "{} WHERE a.b2_original_key = ?1 LIMIT 1",
+            ASSET_SELECT_SQL
+        ))?;
+        stmt.query_row(params![b2_key], map_asset_row)
+            .optional()
+            .map_err(Into::into)
+    }
+
+    /// Persist real dimensions, EXIF/recipe/GPS metadata, and derivative readiness discovered
+    /// during on-demand hydration of a metadata-only B2-indexed photo.
+    pub fn update_asset_hydrated(
+        &self,
+        sha256: &str,
+        width: u32,
+        height: u32,
+        meta: &ExifMetadata,
+        tier0_ready: bool,
+        tier1_ready: bool,
+    ) -> Result<(), CatalogError> {
+        let recipe_film = meta.recipe.as_ref().map(|r| r.film.clone());
+        let recipe_json = meta
+            .recipe
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
+        self.conn.execute(
+            "UPDATE assets SET
+               width = CASE WHEN ?2 > 0 THEN ?2 ELSE width END,
+               height = CASE WHEN ?3 > 0 THEN ?3 ELSE height END,
+               captured_at = COALESCE(?4, captured_at),
+               month_key = COALESCE(?5, month_key),
+               camera_make = COALESCE(?6, camera_make),
+               camera_model = COALESCE(?7, camera_model),
+               focal_length_mm = COALESCE(?8, focal_length_mm),
+               aperture = COALESCE(?9, aperture),
+               shutter = COALESCE(?10, shutter),
+               iso = COALESCE(?11, iso),
+               gps_lat = COALESCE(?12, gps_lat),
+               gps_lon = COALESCE(?13, gps_lon),
+               recipe_film = COALESCE(?14, recipe_film),
+               recipe_json = COALESCE(?15, recipe_json),
+               tier0_ready = MAX(tier0_ready, ?16),
+               tier1_ready = MAX(tier1_ready, ?17)
+             WHERE sha256 = ?1",
+            params![
+                sha256,
+                width as i64,
+                height as i64,
+                meta.captured_at,
+                meta.month_key,
+                meta.camera_make,
+                meta.camera_model,
+                meta.focal_length_mm,
+                meta.aperture,
+                meta.shutter,
+                meta.iso.map(|v| v as i64),
+                meta.gps_lat,
+                meta.gps_lon,
+                recipe_film,
+                recipe_json,
+                tier0_ready as i64,
+                tier1_ready as i64,
+            ],
+        )?;
+        Ok(())
     }
 
     pub fn list_assets(&self, filter: &CatalogFilter) -> Result<Vec<AssetRecord>, CatalogError> {

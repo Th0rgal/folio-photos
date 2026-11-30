@@ -69,6 +69,7 @@ fun FrostedGlassPill(
     cornerRadius: Dp = 999.dp,
     darkGlass: Boolean = true,
     borderColor: Color? = null,
+    contentAlignment: Alignment = Alignment.TopStart,
     content: @Composable () -> Unit,
 ) {
     val shape = RoundedCornerShape(cornerRadius)
@@ -103,7 +104,10 @@ fun FrostedGlassPill(
             )
             .border(0.75.dp, resolvedBorder, shape)
     }
-    Box(modifier = modifier.then(surfaceModifier)) {
+    Box(
+        modifier = modifier.then(surfaceModifier),
+        contentAlignment = contentAlignment,
+    ) {
         content()
     }
 }

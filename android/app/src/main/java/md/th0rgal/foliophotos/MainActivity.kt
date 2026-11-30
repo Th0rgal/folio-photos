@@ -56,5 +56,6 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         repo.reloadLocalState()
+        repo.scanDeviceCameraRollAsync()
     }
 }

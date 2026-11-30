@@ -1,9 +1,15 @@
 package md.th0rgal.foliophotos.data
 
+import android.Manifest
+import android.content.ContentUris
 import android.content.Context
+import android.content.pm.PackageManager
 import android.graphics.BitmapFactory
 import android.media.ExifInterface
 import android.net.Uri
+import android.os.Build
+import android.provider.MediaStore
+import androidx.core.content.ContextCompat
 import androidx.work.Constraints
 import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.ExistingWorkPolicy
@@ -28,6 +34,7 @@ import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 class FolioRepository private constructor(private val appContext: Context) {
 
@@ -56,15 +63,226 @@ class FolioRepository private constructor(private val appContext: Context) {
     private val _isSyncing = MutableStateFlow(false)
     val isSyncing: StateFlow<Boolean> = _isSyncing.asStateFlow()
 
-    private val _syncMessage = MutableStateFlow("Offline ready")
+    private val _syncMessage = MutableStateFlow("Ready")
     val syncMessage: StateFlow<String> = _syncMessage.asStateFlow()
+
+    private val isScanningCameraRoll = AtomicBoolean(false)
 
     init {
         reloadLocalState()
+        scanDeviceCameraRollAsync()
         if (_settings.value.autoBackupDcim) {
             schedulePeriodicDcimBackup()
         }
     }
+
+    fun hasMediaPermission(): Boolean {
+        val perm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            Manifest.permission.READ_MEDIA_IMAGES
+        } else {
+            Manifest.permission.READ_EXTERNAL_STORAGE
+        }
+        return ContextCompat.checkSelfPermission(appContext, perm) == PackageManager.PERMISSION_GRANTED
+    }
+
+    fun scanDeviceCameraRollAsync(maxItems: Int = 500) {
+        if (!hasMediaPermission()) return
+        scope.launch {
+            val added = scanDeviceCameraRoll(maxItems)
+            if (added > 0 && !_isSyncing.value) {
+                _syncMessage.value = "Loaded ${_stats.value.localPhoneCount} camera roll photos"
+            }
+        }
+    }
+
+    /**
+     * Fast, offline-first indexer for the phone's camera roll (`DCIM/%`, `Pictures/%`, excluding
+     * `Pictures/Folio Favorites`). Runs locally with zero hub dependency so phone photos are
+     * immediately browsable even in Airplane Mode or off lean-mesh.
+     */
+    suspend fun scanDeviceCameraRoll(maxItems: Int = 500): Int = withContext(Dispatchers.IO) {
+        if (!hasMediaPermission()) return@withContext 0
+        if (!isScanningCameraRoll.compareAndSet(false, true)) return@withContext 0
+
+        try {
+            val resolver = appContext.contentResolver
+            val projection = arrayOf(
+                MediaStore.Images.Media._ID,
+                MediaStore.Images.Media.DISPLAY_NAME,
+                MediaStore.Images.Media.RELATIVE_PATH,
+                MediaStore.Images.Media.SIZE,
+                MediaStore.Images.Media.WIDTH,
+                MediaStore.Images.Media.HEIGHT,
+                MediaStore.Images.Media.ORIENTATION,
+                MediaStore.Images.Media.DATE_TAKEN,
+                MediaStore.Images.Media.DATE_ADDED,
+                MediaStore.Images.Media.DATE_MODIFIED,
+            )
+            val selection =
+                "(${MediaStore.Images.Media.RELATIVE_PATH} LIKE ? OR ${MediaStore.Images.Media.RELATIVE_PATH} LIKE ?) " +
+                    "AND ${MediaStore.Images.Media.RELATIVE_PATH} NOT LIKE ?"
+            val selectionArgs = arrayOf("DCIM/%", "Pictures/%", "%Folio Favorites%")
+            val sortOrder = "${MediaStore.Images.Media.DATE_ADDED} DESC"
+
+            val cachedIndex = db.loadLocalMediaIndex()
+            val pendingBatch = ArrayList<PhotoAsset>(24)
+            var newlyIndexed = 0
+            var scanned = 0
+
+            resolver.query(
+                MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                projection,
+                selection,
+                selectionArgs,
+                sortOrder,
+            )?.use { cursor ->
+                val idCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media._ID)
+                val nameCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.DISPLAY_NAME)
+                val sizeCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.SIZE)
+                val widthCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.WIDTH)
+                val heightCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.HEIGHT)
+                val orientCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.ORIENTATION)
+                val takenCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.DATE_TAKEN)
+                val addedCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.DATE_ADDED)
+                val modCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.DATE_MODIFIED)
+
+                while (cursor.moveToNext() && scanned < maxItems) {
+                    scanned++
+                    val id = cursor.getLong(idCol)
+                    val size = cursor.getLong(sizeCol).coerceAtLeast(0L)
+                    if (size == 0L) continue
+                    val dateMod = cursor.getLong(modCol)
+                    val uri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id)
+                    val uriStr = uri.toString()
+
+                    val cached = cachedIndex[id]
+                    if (cached != null && cached.sizeBytes == size && cached.dateModified == dateMod) {
+                        val existingAsset = db.getAsset(cached.sha256)
+                        if (existingAsset != null) {
+                            if (existingAsset.localPath != uriStr) {
+                                pendingBatch.add(existingAsset.copy(localPath = uriStr))
+                            }
+                            continue
+                        }
+                    }
+
+                    val sha = cached
+                        ?.takeIf { it.sizeBytes == size && it.dateModified == dateMod }
+                        ?.sha256
+                        ?: sha256UriStream(uri)
+                        ?: continue
+
+                    val displayName = cursor.getString(nameCol)?.takeIf { it.isNotBlank() } ?: "IMG_$id.jpg"
+                    val dotIdx = displayName.lastIndexOf('.')
+                    val stem = if (dotIdx > 0) displayName.substring(0, dotIdx) else displayName
+                    val ext = if (dotIdx > 0 && dotIdx < displayName.lastIndex) {
+                        displayName.substring(dotIdx + 1).lowercase(Locale.US)
+                    } else {
+                        "jpg"
+                    }
+
+                    var width = cursor.getInt(widthCol).coerceAtLeast(0)
+                    var height = cursor.getInt(heightCol).coerceAtLeast(0)
+                    val orient = cursor.getInt(orientCol)
+                    if (orient == 90 || orient == 270) {
+                        val tmp = width
+                        width = height
+                        height = tmp
+                    }
+
+                    val dateTakenMs = cursor.getLong(takenCol)
+                    val dateAddedSec = cursor.getLong(addedCol)
+                    val capturedAtSec = when {
+                        dateTakenMs > 0L -> dateTakenMs / 1000L
+                        dateAddedSec > 0L -> dateAddedSec
+                        dateMod > 0L -> dateMod
+                        else -> System.currentTimeMillis() / 1000L
+                    }
+                    val monthKey = formatMonthKey(capturedAtSec)
+
+                    val existing = db.getAsset(sha)
+                    val asset = if (existing != null) {
+                        existing.copy(
+                            localPath = uriStr,
+                            width = if (existing.width > 0) existing.width else width,
+                            height = if (existing.height > 0) existing.height else height,
+                            sizeBytes = if (existing.sizeBytes > 0L) existing.sizeBytes else size,
+                        )
+                    } else {
+                        PhotoAsset(
+                            sha256 = sha,
+                            stem = stem,
+                            ext = ext,
+                            source = PhotoSource.PHONE,
+                            localPath = uriStr,
+                            sizeBytes = size,
+                            width = width,
+                            height = height,
+                            capturedAt = capturedAtSec,
+                            monthKey = monthKey,
+                            cameraMake = Build.MANUFACTURER?.takeIf { it.isNotBlank() },
+                            cameraModel = Build.MODEL?.takeIf { it.isNotBlank() },
+                        )
+                    }
+
+                    db.recordLocalMedia(
+                        FolioDatabase.LocalMediaRecord(
+                            mediaStoreId = id,
+                            sha256 = sha,
+                            sizeBytes = size,
+                            dateModified = dateMod,
+                            contentUri = uriStr,
+                        ),
+                    )
+                    pendingBatch.add(asset)
+                    newlyIndexed++
+
+                    if (pendingBatch.size >= 24) {
+                        db.upsertAssets(pendingBatch)
+                        pendingBatch.clear()
+                        reloadLocalState()
+                    }
+                }
+            }
+
+            if (pendingBatch.isNotEmpty()) {
+                db.upsertAssets(pendingBatch)
+                pendingBatch.clear()
+                reloadLocalState()
+            }
+            newlyIndexed
+        } catch (_: SecurityException) {
+            0
+        } catch (_: Throwable) {
+            0
+        } finally {
+            isScanningCameraRoll.set(false)
+        }
+    }
+
+    private fun sha256UriStream(uri: Uri): String? = runCatching {
+        val md = MessageDigest.getInstance("SHA-256")
+        appContext.contentResolver.openInputStream(uri)?.use { input ->
+            val buf = ByteArray(64 * 1024)
+            var total = 0L
+            while (true) {
+                val n = input.read(buf)
+                if (n <= 0) break
+                md.update(buf, 0, n)
+                total += n
+            }
+            if (total == 0L) return null
+        } ?: return null
+        val digest = md.digest()
+        val hex = CharArray(digest.size * 2)
+        val chars = "0123456789abcdef"
+        for (i in digest.indices) {
+            val v = digest[i].toInt() and 0xFF
+            hex[i * 2] = chars[v ushr 4]
+            hex[i * 2 + 1] = chars[v and 0x0F]
+        }
+        String(hex)
+    }.getOrNull()
 
     fun reloadLocalState() {
         _assets.value = db.listAssets()
@@ -89,7 +307,8 @@ class FolioRepository private constructor(private val appContext: Context) {
     }
 
     /**
-     * Resolve best image model for Coil grid tile (prefers local disk for Airplane Mode!).
+     * Resolve best image model for Coil grid tile (prefers local disk or MediaStore `content://` URI
+     * for instant offline display!).
      */
     fun resolveThumbnailModel(asset: PhotoAsset): Any {
         val t0 = vaultManager.tier0File(asset.sha256)
@@ -100,6 +319,7 @@ class FolioRepository private constructor(private val appContext: Context) {
         val t1 = vaultManager.tier1File(asset.sha256)
         if (t1.exists() && t1.length() > 0L) return t1
         asset.localPath?.let { p ->
+            if (p.startsWith("content://")) return Uri.parse(p)
             val f = File(p)
             if (f.exists() && f.length() > 0L) return f
         }
@@ -108,7 +328,8 @@ class FolioRepository private constructor(private val appContext: Context) {
     }
 
     /**
-     * Resolve best high-res image model for Lightbox / Cover Screen viewer (prefers pinned vault or Tier-1 cache).
+     * Resolve best high-res image model for Lightbox / Cover Screen viewer (prefers pinned vault,
+     * Tier-1 cache, or local MediaStore `content://` URI).
      */
     fun resolveViewerModel(asset: PhotoAsset): Any {
         if (asset.isPinnedOffline && !asset.pinnedLocalPath.isNullOrBlank()) {
@@ -120,6 +341,7 @@ class FolioRepository private constructor(private val appContext: Context) {
         val t1 = vaultManager.tier1File(asset.sha256)
         if (t1.exists() && t1.length() > 0L) return t1
         asset.localPath?.let { p ->
+            if (p.startsWith("content://")) return Uri.parse(p)
             val f = File(p)
             if (f.exists() && f.length() > 0L) return f
         }
@@ -415,13 +637,13 @@ class FolioRepository private constructor(private val appContext: Context) {
                     val settings = _settings.value
                     val tier = vaultManager.desiredTier(updated, settings)
                     val bytes = if (tier == "t2") {
-                        updated.localPath?.let { File(it).takeIf(File::exists)?.readBytes() }
+                        vaultManager.readLocalPathBytes(updated.localPath)
                             ?: syncClient.downloadOriginal(settings.hubUrl, sha256)
                             ?: syncClient.downloadTier1(settings.hubUrl, sha256)
                             ?: vaultManager.loadBestLocalBytes(updated)
                     } else {
                         vaultManager.tier1File(sha256).takeIf(File::exists)?.readBytes()
-                            ?: updated.localPath?.let { File(it).takeIf(File::exists)?.readBytes() }
+                            ?: vaultManager.readLocalPathBytes(updated.localPath)
                             ?: syncClient.downloadTier1(settings.hubUrl, sha256)?.also { downloaded ->
                                 runCatching { vaultManager.tier1File(sha256).writeBytes(downloaded) }
                             }
@@ -550,20 +772,31 @@ class FolioRepository private constructor(private val appContext: Context) {
             _isSyncing.value = true
             val settings = _settings.value
             try {
-                _syncMessage.value = "Checking ${settings.hubUrl}…"
+                // 0. Always index local camera roll first so phone photos show up even offline
+                if (hasMediaPermission()) {
+                    _syncMessage.value = "Scanning camera roll…"
+                    scanDeviceCameraRoll(maxItems = 500)
+                }
+
+                _syncMessage.value = "Connecting to hub…"
                 val health = syncClient.checkHealth(settings.hubUrl)
                 _hubHealth.value = health
                 if (!health.ok) {
                     vaultManager.reconcile(syncClient, settings, allowNetwork = false)
                     reloadLocalState()
-                    _syncMessage.value = "Offline mode · ${health.error ?: "dgx-spark unreachable"}"
+                    val localCount = _stats.value.totalAssets
+                    _syncMessage.value = if (localCount > 0) {
+                        "Offline · $localCount local photos · ${health.error ?: "Hub unreachable"}"
+                    } else {
+                        health.error ?: "Hub unreachable"
+                    }
                     return@launch
                 }
 
                 // 1. Push pending local CRDT ops
                 val pending = db.unsyncedOps()
                 if (pending.isNotEmpty()) {
-                    _syncMessage.value = "Pushing ${pending.size} CRDT ops…"
+                    _syncMessage.value = "Pushing ${pending.size} changes…"
                     if (syncClient.pushOps(settings.hubUrl, pending.map { it.second })) {
                         db.markOpsSynced(pending.map { it.first })
                     }
@@ -571,7 +804,6 @@ class FolioRepository private constructor(private val appContext: Context) {
 
                 // 2. Pull remote CRDT ops since last cursor
                 val cursor = db.getSyncValue(FolioDatabase.KEY_REMOTE_HLC_CURSOR).orEmpty()
-                _syncMessage.value = "Pulling CRDT ops…"
                 val remoteOps = syncClient.pullOps(settings.hubUrl, cursor)
                 if (remoteOps != null && remoteOps.isNotEmpty()) {
                     remoteOps.forEach { clock.observe(it.hlc) }
@@ -582,39 +814,42 @@ class FolioRepository private constructor(private val appContext: Context) {
                     }
                 }
 
-                // 3. Pull catalog metadata from dgx-spark
+                // 3. Best-effort B2 index refresh on hub (discovers archived Fuji & Canon photos)
+                _syncMessage.value = "Checking Backblaze B2…"
+                syncClient.triggerB2Index(settings.hubUrl)
+
+                // 4. Paginate ALL remote catalog metadata from dgx-spark (no 1500 truncation!)
                 _syncMessage.value = "Syncing catalog…"
-                val remoteAssets = syncClient.fetchAssets(settings.hubUrl, limit = 1500)
+                val remoteAssets = syncClient.fetchAllAssets(settings.hubUrl, pageSize = 1000)
                 if (remoteAssets != null) {
                     db.upsertAssets(remoteAssets)
                 }
 
+                db.setSyncValue(FolioDatabase.KEY_LAST_SYNC_AT, System.currentTimeMillis().toString())
                 reloadLocalState()
+                _syncMessage.value = "Synced · ${_stats.value.totalAssets} photos"
 
-                // 4. Prefetch missing Tier-0 micro-thumbnails for instant offline scrolling (up to 80 recent)
-                val currentAssets = _assets.value
-                val missingT0 = currentAssets
-                    .filter { !vaultManager.tier0File(it.sha256).exists() }
-                    .take(80)
-                if (missingT0.isNotEmpty()) {
-                    _syncMessage.value = "Caching ${missingT0.size} micro-thumbnails…"
+                // 5. Non-blocking background pass: warm recent micro-thumbs, reconcile Favorites Vault,
+                //    and upload unbacked-up camera roll shots when auto-backup is enabled.
+                val snapshotAssets = _assets.value
+                scope.launch {
+                    val missingT0 = snapshotAssets
+                        .filter { it.localPath.isNullOrBlank() && !vaultManager.tier0File(it.sha256).exists() }
+                        .take(40)
                     for (a in missingT0) {
                         val bytes = syncClient.downloadTier0(settings.hubUrl, a.sha256)
                         if (bytes != null && bytes.isNotEmpty()) {
                             runCatching { vaultManager.tier0File(a.sha256).writeBytes(bytes) }
                         }
                     }
+                    vaultManager.reconcile(syncClient, settings, allowNetwork = true)
+                    reloadLocalState()
                 }
-
-                // 5. Reconcile Offline Favorites Vault (Tier-1 2048px or Tier-2 Original + Gallery mirror)
-                _syncMessage.value = "Pinning offline favorites…"
-                val pinned = vaultManager.reconcile(syncClient, settings, allowNetwork = true)
-
-                db.setSyncValue(FolioDatabase.KEY_LAST_SYNC_AT, System.currentTimeMillis().toString())
-                reloadLocalState()
-                _syncMessage.value = "Synced · ${_stats.value.totalAssets} photos · $pinned vault updates"
+                if (settings.autoBackupDcim && hasMediaPermission()) {
+                    triggerDcimBackupNow(quiet = true)
+                }
             } catch (t: Throwable) {
-                _syncMessage.value = "Sync error · ${t.message ?: t.javaClass.simpleName}"
+                _syncMessage.value = "Sync failed · ${t.message ?: t.javaClass.simpleName}"
             } finally {
                 _isSyncing.value = false
             }
@@ -631,14 +866,16 @@ class FolioRepository private constructor(private val appContext: Context) {
         }
     }
 
-    fun triggerDcimBackupNow() {
+    fun triggerDcimBackupNow(quiet: Boolean = false) {
         val req = OneTimeWorkRequestBuilder<DcimBackupWorker>().build()
         WorkManager.getInstance(appContext).enqueueUniqueWork(
             ONESHOT_DCIM_WORK,
             ExistingWorkPolicy.REPLACE,
             req,
         )
-        _syncMessage.value = "Scanning DCIM/Camera in background…"
+        if (!quiet) {
+            _syncMessage.value = "Scanning camera roll…"
+        }
     }
 
     fun schedulePeriodicDcimBackup() {

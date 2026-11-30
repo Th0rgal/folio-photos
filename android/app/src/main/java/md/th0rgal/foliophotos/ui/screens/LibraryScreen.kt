@@ -17,10 +17,12 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
@@ -31,6 +33,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Cloud
 import androidx.compose.material.icons.rounded.CloudOff
@@ -91,10 +94,12 @@ fun LibraryScreen(
     stats: VaultStats,
     hubHealth: HubHealth,
     isSyncing: Boolean,
+    hasMediaPerm: Boolean,
     favoritesMode: Boolean,
     bottomPadding: Dp,
     onOpenPhoto: (List<PhotoAsset>, Int) -> Unit,
     onSyncNow: () -> Unit,
+    onRequestMediaPermission: () -> Unit,
     onOpenVaultTab: () -> Unit,
 ) {
     val c = FolioThemeTokens.colors
@@ -123,6 +128,7 @@ fun LibraryScreen(
                 when (activeFilter) {
                     LibraryFilter.ALL -> true
                     LibraryFilter.FUJI -> a.source == PhotoSource.FUJI
+                    LibraryFilter.CANON -> a.source == PhotoSource.CANON
                     LibraryFilter.PHONE -> a.source == PhotoSource.PHONE
                     LibraryFilter.CLOUD -> a.source == PhotoSource.ICLOUD || a.source == PhotoSource.GOOGLE
                 }
@@ -209,17 +215,21 @@ fun LibraryScreen(
         mapOf(
             LibraryFilter.ALL to assets.size,
             LibraryFilter.FUJI to assets.count { it.source == PhotoSource.FUJI },
+            LibraryFilter.CANON to assets.count { it.source == PhotoSource.CANON },
             LibraryFilter.PHONE to assets.count { it.source == PhotoSource.PHONE },
             LibraryFilter.CLOUD to assets.count { it.source == PhotoSource.ICLOUD || it.source == PhotoSource.GOOGLE },
         )
     }
 
-    Column(
+    Box(
         modifier = Modifier
             .fillMaxSize()
             .background(c.canvas)
             .statusBarsPadding(),
     ) {
+        Column(
+            modifier = Modifier.fillMaxSize(),
+        ) {
         // Calm top header: Michelangelus title + search toggle circle + quiet status pill
         Row(
             modifier = Modifier
@@ -356,7 +366,7 @@ fun LibraryScreen(
             }
         }
 
-        // 4 calm source filter pills with icons: All · Fuji · Phone · Cloud (+ Fuji-only recipe strip)
+        // 5 calm source filter pills with icons: All · Fuji · Canon · Phone · Cloud (+ Fuji-only recipe strip)
         if (!favoritesMode) {
             Row(
                 modifier = Modifier
@@ -369,6 +379,7 @@ fun LibraryScreen(
                     val filterIcon = when (filter) {
                         LibraryFilter.ALL -> Icons.Rounded.PhotoLibrary
                         LibraryFilter.FUJI -> Icons.Rounded.PhotoCamera
+                        LibraryFilter.CANON -> Icons.Rounded.CameraAlt
                         LibraryFilter.PHONE -> Icons.Rounded.Smartphone
                         LibraryFilter.CLOUD -> Icons.Rounded.Cloud
                     }
@@ -411,21 +422,9 @@ fun LibraryScreen(
             Spacer(modifier = Modifier.height(8.dp))
         }
 
-        // Photo grid or calm centered empty state
-        if (filtered.isEmpty()) {
-            EmptyLibraryState(
-                favoritesMode = favoritesMode,
-                hasAnyAssets = assets.isNotEmpty(),
-                hubConnected = hubHealth.ok,
-                isSyncing = isSyncing,
-                onSyncNow = onSyncNow,
-                onOpenVaultTab = onOpenVaultTab,
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth()
-                    .padding(bottom = bottomPadding),
-            )
-        } else {
+        // Photo grid when non-empty (empty state is rendered in a fixed centered overlay below
+        // so "Library is empty" and "No favorites yet" share the exact same center & dimensions).
+        if (filtered.isNotEmpty()) {
             LazyVerticalGrid(
                 columns = GridCells.Fixed(3),
                 state = gridState,
@@ -491,6 +490,23 @@ fun LibraryScreen(
                 }
             }
         }
+        }
+
+        if (filtered.isEmpty()) {
+            EmptyLibraryState(
+                favoritesMode = favoritesMode,
+                hasAnyAssets = assets.isNotEmpty(),
+                hubConnected = hubHealth.ok,
+                isSyncing = isSyncing,
+                hasMediaPerm = hasMediaPerm,
+                onSyncNow = onSyncNow,
+                onRequestMediaPermission = onRequestMediaPermission,
+                onOpenVaultTab = onOpenVaultTab,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(top = 112.dp, bottom = bottomPadding),
+            )
+        }
     }
 }
 
@@ -500,27 +516,35 @@ private fun EmptyLibraryState(
     hasAnyAssets: Boolean,
     hubConnected: Boolean,
     isSyncing: Boolean,
+    hasMediaPerm: Boolean,
     onSyncNow: () -> Unit,
+    onRequestMediaPermission: () -> Unit,
     onOpenVaultTab: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val c = FolioThemeTokens.colors
+    val offerMediaGrant = !favoritesMode && !hasAnyAssets && !hasMediaPerm
+
     Box(
-        modifier = modifier.padding(horizontal = 30.dp),
+        modifier = modifier.padding(horizontal = 28.dp),
         contentAlignment = Alignment.Center,
     ) {
         FrostedGlassPill(
             hazeState = null,
             cornerRadius = 22.dp,
             darkGlass = c.isDark,
-            modifier = Modifier.fillMaxWidth(),
+            contentAlignment = Alignment.Center,
+            modifier = Modifier
+                .widthIn(max = 312.dp)
+                .fillMaxWidth()
+                .heightIn(min = 256.dp),
         ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 24.dp, vertical = 28.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(10.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterVertically),
             ) {
                 Icon(
                     imageVector = when {
@@ -542,40 +566,62 @@ private fun EmptyLibraryState(
                     fontSize = 22.sp,
                     color = c.ink,
                     textAlign = TextAlign.Center,
+                    maxLines = 1,
+                    modifier = Modifier.fillMaxWidth(),
                 )
                 Text(
                     text = when {
-                        favoritesMode -> "Heart any photo to keep a crisp offline copy here and on your cover screen."
+                        favoritesMode -> "Heart any photo to keep an offline copy here and on your cover screen."
                         hasAnyAssets -> "Try clearing your search or switching source filters."
-                        else -> "Sync with dgx-spark or scan phone camera photos in settings."
+                        offerMediaGrant -> "Allow camera roll access or sync with dgx-spark to load your library."
+                        else -> "Sync with dgx-spark to load your Fujifilm, Canon, and phone archive."
                     },
                     fontFamily = FolioBodySans,
                     fontSize = 13.5.sp,
                     lineHeight = 19.sp,
                     color = c.muted,
                     textAlign = TextAlign.Center,
+                    minLines = 2,
+                    maxLines = 2,
+                    modifier = Modifier.fillMaxWidth(),
                 )
-                Spacer(modifier = Modifier.height(4.dp))
-                Text(
-                    text = if (isSyncing) "Syncing…" else "Sync",
-                    fontFamily = FolioBodySans,
-                    fontSize = 13.5.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = c.canvas,
+                Spacer(modifier = Modifier.height(6.dp))
+                Box(
                     modifier = Modifier
+                        .widthIn(min = 156.dp)
                         .clip(RoundedCornerShape(999.dp))
                         .background(c.ink)
-                        .orbPressClickable(enabled = !isSyncing, onClick = onSyncNow)
-                        .padding(horizontal = 28.dp, vertical = 10.dp),
-                )
+                        .orbPressClickable(enabled = !isSyncing) {
+                            if (offerMediaGrant) onRequestMediaPermission() else onSyncNow()
+                        }
+                        .padding(horizontal = 24.dp, vertical = 10.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = when {
+                            isSyncing -> "Syncing…"
+                            offerMediaGrant -> "Show Phone Photos"
+                            else -> "Sync"
+                        },
+                        fontFamily = FolioBodySans,
+                        fontSize = 13.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = c.canvas,
+                        textAlign = TextAlign.Center,
+                        maxLines = 1,
+                    )
+                }
                 Text(
-                    text = "Hub & Vault Settings",
+                    text = if (offerMediaGrant) "Sync with Hub" else "Sync Settings",
                     fontFamily = FolioBodySans,
                     fontSize = 12.5.sp,
                     fontWeight = FontWeight.Medium,
                     color = c.muted,
+                    textAlign = TextAlign.Center,
                     modifier = Modifier
-                        .orbPressClickable(onClick = onOpenVaultTab)
+                        .orbPressClickable {
+                            if (offerMediaGrant) onSyncNow() else onOpenVaultTab()
+                        }
                         .padding(horizontal = 10.dp, vertical = 4.dp),
                 )
             }

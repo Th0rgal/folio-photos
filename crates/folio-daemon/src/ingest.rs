@@ -343,8 +343,113 @@ pub fn ingest_takeout(
     Ok(summary)
 }
 
-/// Non-destructively index an existing Backblaze B2 prefix (`pictures/fuji`, `pictures/canon`) in-place
-/// with zero moving or re-uploading of originals.
+/// Canonical Backblaze B2 photo archive prefixes indexed automatically by the hub.
+/// Intentionally excludes generated/non-photo folders such as `pictures/old_nfts`, `servers/`,
+/// `backup/`, and `soc2-audit-logs/`.
+pub const DEFAULT_B2_PHOTO_PREFIXES: &[(&str, PhotoSource)] = &[
+    ("pictures/fuji", PhotoSource::Fuji),
+    ("pictures/canon", PhotoSource::Canon),
+    ("canon", PhotoSource::Canon),
+    ("pictures/phone", PhotoSource::Phone),
+    ("pictures/icloud", PhotoSource::ICloud),
+    ("pictures/google", PhotoSource::Google),
+    ("photos/originals", PhotoSource::Local),
+];
+
+/// Resolve configured B2 photo prefixes (respecting optional `FOLIO_B2_PREFIXES` env override
+/// formatted as `prefix:source,prefix2:source2`).
+pub fn configured_b2_photo_prefixes() -> Vec<(String, PhotoSource)> {
+    if let Ok(raw) = std::env::var("FOLIO_B2_PREFIXES") {
+        let parsed: Vec<(String, PhotoSource)> = raw
+            .split(',')
+            .filter_map(|item| {
+                let trimmed = item.trim();
+                if trimmed.is_empty() {
+                    return None;
+                }
+                let (pref, src) = match trimmed.split_once(':') {
+                    Some((p, s)) => (p.trim(), PhotoSource::from_str_loose(s)),
+                    None => (trimmed, infer_source_from_b2_key(trimmed, PhotoSource::Local)),
+                };
+                if pref.is_empty() {
+                    None
+                } else {
+                    Some((pref.to_string(), src))
+                }
+            })
+            .collect();
+        if !parsed.is_empty() {
+            return parsed;
+        }
+    }
+    DEFAULT_B2_PHOTO_PREFIXES
+        .iter()
+        .map(|(p, s)| ((*p).to_string(), *s))
+        .collect()
+}
+
+fn infer_source_from_b2_key(full_key: &str, fallback: PhotoSource) -> PhotoSource {
+    if fallback != PhotoSource::Local {
+        return fallback;
+    }
+    let lower = full_key.to_ascii_lowercase();
+    if lower.contains("/fuji/") || lower.starts_with("fuji/") || lower.contains("dscf") {
+        PhotoSource::Fuji
+    } else if lower.contains("/canon/") || lower.starts_with("canon/") || lower.ends_with(".cr3") || lower.ends_with(".cr2") {
+        PhotoSource::Canon
+    } else if lower.contains("/phone/") || lower.contains("dcim") || lower.contains("pxl_") {
+        PhotoSource::Phone
+    } else if lower.contains("/icloud/") {
+        PhotoSource::ICloud
+    } else if lower.contains("/google/") {
+        PhotoSource::Google
+    } else {
+        fallback
+    }
+}
+
+/// Non-destructively index all configured Backblaze B2 photo prefixes (`pictures/fuji`,
+/// `pictures/canon`, `canon`, `pictures/phone`, `photos/originals`, etc.).
+/// Prefixes that do not yet exist on the remote are skipped gracefully.
+pub fn index_all_b2_prefixes(
+    catalog: &Catalog,
+    store: &MediaStore,
+    b2: &B2Client,
+    build_derivs: bool,
+    dry_run: bool,
+) -> Result<IngestSummary, String> {
+    let mut total = IngestSummary::default();
+    let prefixes = configured_b2_photo_prefixes();
+    for (prefix, source) in prefixes {
+        match index_b2_prefix(catalog, store, b2, &prefix, source, build_derivs, dry_run) {
+            Ok(sum) => {
+                total.scanned += sum.scanned;
+                total.ingested += sum.ingested;
+                total.deduplicated += sum.deduplicated;
+                total.uploaded_b2 += sum.uploaded_b2;
+                total.favorites_imported += sum.favorites_imported;
+                total.errors += sum.errors;
+                if sum.ingested > 0 {
+                    tracing::info!(
+                        "Indexed B2 prefix '{prefix}' ({}): +{} new, {} existing ({} scanned)",
+                        source.as_str(),
+                        sum.ingested,
+                        sum.deduplicated,
+                        sum.scanned
+                    );
+                }
+            }
+            Err(e) => {
+                // Missing optional prefix on B2 is normal (e.g. `pictures/phone` before first backup)
+                tracing::debug!("Skipping B2 prefix '{prefix}': {e}");
+            }
+        }
+    }
+    Ok(total)
+}
+
+/// Non-destructively index an existing Backblaze B2 prefix (`pictures/fuji`, `pictures/canon`, `canon`)
+/// in-place with zero moving or re-uploading of originals.
 pub fn index_b2_prefix(
     catalog: &Catalog,
     store: &MediaStore,
@@ -359,6 +464,10 @@ pub fn index_b2_prefix(
 
     for ent in entries {
         if ent.is_dir {
+            continue;
+        }
+        // Skip manifest / hidden helper files
+        if ent.name.starts_with('.') || ent.path.contains("/_manifests/") || ent.path.starts_with("_manifests/") {
             continue;
         }
         let path_obj = Path::new(&ent.name);
@@ -378,6 +487,13 @@ pub fn index_b2_prefix(
                 ent.path.trim_start_matches('/')
             )
         };
+        // Avoid duplicating assets already indexed (either by real content SHA or synthetic B2 key)
+        if catalog.get_asset_by_b2_key(&full_key).ok().flatten().is_some() {
+            summary.deduplicated += 1;
+            continue;
+        }
+
+        let resolved_source = infer_source_from_b2_key(&full_key, source);
         let mod_ts = DateTime::parse_from_rfc3339(&ent.mod_time)
             .map(|dt| dt.timestamp())
             .unwrap_or_else(|_| Utc::now().timestamp());
@@ -395,7 +511,7 @@ pub fn index_b2_prefix(
                     &bytes,
                     &ent.name,
                     None,
-                    source,
+                    resolved_source,
                     Some(b2),
                     Some(&full_key),
                     Some(mod_ts),
@@ -410,19 +526,23 @@ pub fn index_b2_prefix(
             }
             let _ = fs::remove_file(&tmp);
         } else {
-            // Fast metadata-only indexing (zero original download; uses deterministic key hash until hydrated)
+            // Fast metadata-only indexing (zero original download; derivatives hydrate on-demand)
             let stem = path_obj
                 .file_stem()
                 .and_then(|s| s.to_str())
                 .unwrap_or("photo")
                 .to_string();
             let synthetic_sha = sha256_bytes(format!("b2:{full_key}:{}", ent.size).as_bytes());
+            if catalog.get_asset(&synthetic_sha).ok().flatten().is_some() {
+                summary.deduplicated += 1;
+                continue;
+            }
             let month_key = month_key_from_epoch(mod_ts);
             let rec = AssetRecord {
                 sha256: synthetic_sha,
                 stem: stem.clone(),
                 ext: ext.to_ascii_lowercase(),
-                source,
+                source: resolved_source,
                 b2_original_key: full_key,
                 local_path: None,
                 size_bytes: ent.size.max(0) as u64,
@@ -440,7 +560,7 @@ pub fn index_b2_prefix(
                 gps_lon: None,
                 recipe_film: None,
                 recipe: None,
-                stack_id: Some(stack_id_for(source, &month_key, &stem)),
+                stack_id: Some(stack_id_for(resolved_source, &month_key, &stem)),
                 has_raw_pair: is_raw_ext(ext),
                 tier0_ready: false,
                 tier1_ready: false,

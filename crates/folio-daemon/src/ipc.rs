@@ -69,6 +69,37 @@ pub async fn serve_unix(socket_path: PathBuf, ctx: DaemonCtx) -> Result<(), Stri
     let listener = UnixListener::bind(&socket_path).map_err(|e| e.to_string())?;
     tracing::info!("Folio Photos local IPC socket ready at {}", socket_path.display());
 
+    // Background periodic sync with dgx-spark hub / Backblaze B2 so Desktop stays fresh automatically
+    if ctx.hub_url.is_some() || ctx.b2.is_some() {
+        let bg = ctx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            loop {
+                match sync_all(
+                    bg.catalog.clone(),
+                    &bg.store,
+                    &bg.vault_dir,
+                    &bg.device_id,
+                    bg.hub_url.as_deref(),
+                    bg.b2.as_ref(),
+                    bg.pin_originals_default,
+                )
+                .await
+                {
+                    Ok(rep) => tracing::info!(
+                        "Background sync ({}) finished: synced_assets={}, pulled_ops={}, pushed_ops={}",
+                        rep.via,
+                        rep.synced_assets,
+                        rep.pulled_ops,
+                        rep.pushed_ops
+                    ),
+                    Err(e) => tracing::debug!("Background sync skipped/failed: {e}"),
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(10 * 60)).await;
+            }
+        });
+    }
+
     loop {
         let (stream, _) = listener.accept().await.map_err(|e| e.to_string())?;
         let ctx_clone = ctx.clone();
@@ -158,34 +189,72 @@ async fn dispatch(req: RpcRequest, ctx: &DaemonCtx) -> RpcResponse {
                 .and_then(|v| v.as_u64())
                 .unwrap_or(320) as u32;
 
-            let Ok(cat) = ctx.catalog.lock() else {
-                return RpcResponse::err("catalog lock poisoned");
+            let (assets_with_edits, tags, recipes, months, stats) = {
+                let Ok(cat) = ctx.catalog.lock() else {
+                    return RpcResponse::err("catalog lock poisoned");
+                };
+                let filter = CatalogFilter {
+                    source,
+                    favorites_only,
+                    tag,
+                    recipe_film,
+                    search,
+                    limit,
+                    ..Default::default()
+                };
+                let assets = match cat.list_assets(&filter) {
+                    Ok(a) => a,
+                    Err(e) => return RpcResponse::err(e.to_string()),
+                };
+                let pairs: Vec<(folio_core::AssetRecord, folio_core::crdt::EditRecipe)> = assets
+                    .into_iter()
+                    .map(|a| {
+                        let e = cat.load_edit_state(&a.sha256).unwrap_or_default();
+                        (a, e)
+                    })
+                    .collect();
+                let tags = cat.list_tags().unwrap_or_default();
+                let recipes = cat.list_recipes().unwrap_or_default();
+                let months = cat.list_months().unwrap_or_default();
+                let stats = cat.stats().unwrap_or_default();
+                (pairs, tags, recipes, months, stats)
             };
-            let filter = CatalogFilter {
-                source,
-                favorites_only,
-                tag,
-                recipe_film,
-                search,
-                limit,
-                ..Default::default()
-            };
-            let assets = match cat.list_assets(&filter) {
-                Ok(a) => a,
-                Err(e) => return RpcResponse::err(e.to_string()),
-            };
-            let tags = cat.list_tags().unwrap_or_default();
-            let recipes = cat.list_recipes().unwrap_or_default();
-            let months = cat.list_months().unwrap_or_default();
-            let stats = cat.stats().unwrap_or_default();
 
-            let mut tiles = Vec::with_capacity(assets.len());
-            for mut a in assets {
-                let edit = cat.load_edit_state(&a.sha256).unwrap_or_default();
-                let thumb = ctx
+            // Fast pass: decode all locally cached frames immediately; hydrate up to 24 missing
+            // hub/B2 thumbnails inline for instant first-screen visibility, and warm the rest in background.
+            let mut tiles = Vec::with_capacity(assets_with_edits.len());
+            let mut dim_updates: Vec<(String, u32, u32)> = Vec::new();
+            let mut remote_hydrations = 0usize;
+            let mut bg_warm: Vec<(folio_core::AssetRecord, folio_core::crdt::EditRecipe)> = Vec::new();
+
+            for (mut a, edit) in assets_with_edits {
+                let thumb = match ctx
                     .store
-                    .ensure_rgba_frame(&a, &edit, thumb_edge, ctx.b2.as_ref())
-                    .ok();
+                    .ensure_rgba_frame_local_only(&a, &edit, thumb_edge)
+                {
+                    Ok(hit) => Some(hit),
+                    Err(_) if remote_hydrations < 24 => {
+                        remote_hydrations += 1;
+                        let store_c = ctx.store.clone();
+                        let b2_c = ctx.b2.clone();
+                        let a_c = a.clone();
+                        let e_c = edit.clone();
+                        tokio::task::spawn_blocking(move || {
+                            store_c
+                                .ensure_rgba_frame(&a_c, &e_c, thumb_edge, b2_c.as_ref())
+                                .ok()
+                        })
+                        .await
+                        .ok()
+                        .flatten()
+                    }
+                    Err(_) => {
+                        if bg_warm.len() < 120 {
+                            bg_warm.push((a.clone(), edit.clone()));
+                        }
+                        None
+                    }
+                };
                 // Self-heal missing or orientation-inverted stored dimensions when the
                 // unedited decoded thumbnail reveals the true oriented aspect ratio.
                 if let Some(ref t) = thumb
@@ -202,10 +271,10 @@ async fn dispatch(req: RpcRequest, ctx: &DaemonCtx) -> RpcResponse {
                     if missing {
                         a.width = t.width;
                         a.height = t.height;
-                        let _ = cat.update_asset_dimensions(&a.sha256, a.width, a.height);
+                        dim_updates.push((a.sha256.clone(), a.width, a.height));
                     } else if inverted {
                         std::mem::swap(&mut a.width, &mut a.height);
-                        let _ = cat.update_asset_dimensions(&a.sha256, a.width, a.height);
+                        dim_updates.push((a.sha256.clone(), a.width, a.height));
                     }
                 }
                 tiles.push(serde_json::json!({
@@ -214,6 +283,24 @@ async fn dispatch(req: RpcRequest, ctx: &DaemonCtx) -> RpcResponse {
                     "thumb_w": thumb.as_ref().map(|t| t.width).unwrap_or(0),
                     "thumb_h": thumb.as_ref().map(|t| t.height).unwrap_or(0),
                 }));
+            }
+
+            if !dim_updates.is_empty()
+                && let Ok(cat) = ctx.catalog.lock()
+            {
+                for (sha, w, h) in dim_updates {
+                    let _ = cat.update_asset_dimensions(&sha, w, h);
+                }
+            }
+
+            if !bg_warm.is_empty() {
+                let store_bg = ctx.store.clone();
+                let b2_bg = ctx.b2.clone();
+                tokio::task::spawn_blocking(move || {
+                    for (ba, be) in bg_warm {
+                        let _ = store_bg.ensure_rgba_frame(&ba, &be, thumb_edge, b2_bg.as_ref());
+                    }
+                });
             }
 
             RpcResponse::ok(serde_json::json!({
