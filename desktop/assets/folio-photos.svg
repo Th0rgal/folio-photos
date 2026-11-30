@@ -1,10 +1,20 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
-  <rect x="6" y="6" width="116" height="116" rx="28" fill="#141414" stroke="#2F2F2F" stroke-width="2.5"/>
-  <!-- Outer frame -->
-  <rect x="26" y="30" width="76" height="68" rx="10" fill="#1C1C1C" stroke="#E6E6E5" stroke-width="3.5"/>
-  <!-- Subtle viewfinder inner hairline -->
-  <rect x="34" y="38" width="60" height="52" rx="5" fill="#141414" stroke="#3A3A3A" stroke-width="1.5"/>
-  <!-- Minimalist geometric horizon / mountain + amber sun star -->
-  <path d="M36 82 L55 58 L69 72 L78 63 L92 82 Z" fill="#E6E6E5" fill-opacity="0.9"/>
-  <circle cx="77" cy="49" r="5.5" fill="#D9B23A"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#C46D53" />
+      <stop offset="100%" stop-color="#A14F38" />
+    </linearGradient>
+    <clipPath id="squircle"><rect x="0" y="0" width="1024" height="1024" rx="224" ry="224" /></clipPath>
+    <clipPath id="clip_2"><path d="M362,294 L714,294 C738.3,294 758,313.7 758,338 L758,726 C758,750.3 738.3,770 714,770 L362,770 C337.7,770 318,750.3 318,726 L318,338 C318,313.7 337.7,294 362,294 Z" /></clipPath>
+    <clipPath id="clip_3"><path d="M362,294 L714,294 C738.3,294 758,313.7 758,338 L758,726 C758,750.3 738.3,770 714,770 L362,770 C337.7,770 318,750.3 318,726 L318,338 C318,313.7 337.7,294 362,294 Z" /></clipPath>
+    <clipPath id="clip_4"><path d="M362,294 L714,294 C738.3,294 758,313.7 758,338 L758,726 C758,750.3 738.3,770 714,770 L362,770 C337.7,770 318,750.3 318,726 L318,338 C318,313.7 337.7,294 362,294 Z" /></clipPath>
+  </defs>
+  <g clip-path="url(#squircle)">
+    <rect x="0" y="0" width="1024" height="1024" fill="url(#bg)" />
+    <path d="M276.04,289.98 L628.13,237.36 C652.16,233.77 674.56,250.34 678.15,274.37 L736.98,668 C740.57,692.03 724,714.43 699.96,718.02 L347.87,770.64 C323.84,774.23 301.44,757.66 297.85,733.63 L239.02,340 C235.43,315.97 252,293.57 276.04,289.98 Z" fill="#F4E9CF" />
+    <path d="M362,294 L714,294 C738.3,294 758,313.7 758,338 L758,726 C758,750.3 738.3,770 714,770 L362,770 C337.7,770 318,750.3 318,726 L318,338 C318,313.7 337.7,294 362,294 Z" fill="#1B1510" />
+    <path d="M608,380 C637.82,380 662,404.18 662,434 C662,463.82 637.82,488 608,488 C578.18,488 554,463.82 554,434 C554,404.18 578.18,380 608,380 Z" fill="#F4E9CF" clip-path="url(#clip_2)" />
+    <path d="M290,648 Q428,526 544,610 Q644,682 790,588 L790,800 L290,800 Z" fill="#F4E9CF" clip-path="url(#clip_3)" />
+    <path d="M290,718 Q474,646 628,702 Q718,734 790,692 L790,800 L290,800 Z" fill="#1B1510" clip-path="url(#clip_4)" />
+  </g>
 </svg>
