@@ -328,6 +328,20 @@ private def spawnCommand (cmd : BgCommand) (qRef : IO.Ref (Array BgUpdate))
           | .ok lib =>
             let tiles ← attachThumbsToTiles bankRef lib.tiles
             pushUpdate qRef notify (.library { lib with tiles := tiles } false)
+            -- If any top tiles were still warming thumbnails in the background, do up to 2 quiet
+            -- follow-up passes so freshly hydrated B2 thumbnails appear automatically.
+            let mut missing := (tiles.take 40).filter (·.thumbPath.isEmpty) |>.length
+            for _ in [0:2] do
+              if missing > 0 then
+                IO.sleep 3000
+                if let .ok lib2 ← fetchLibrary .all false "" "" "" 5000 320 then
+                  let tiles2 ← attachThumbsToTiles bankRef lib2.tiles
+                  let missing2 := (tiles2.take 40).filter (·.thumbPath.isEmpty) |>.length
+                  if missing2 < missing then
+                    pushUpdate qRef notify (.library { lib2 with tiles := tiles2 } false)
+                    missing := missing2
+                  else
+                    missing := 0
           | .error err =>
             pushUpdate qRef notify (.message s!"Library error: {err}")
         | .error _ =>

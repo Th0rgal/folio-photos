@@ -220,11 +220,11 @@ async fn dispatch(req: RpcRequest, ctx: &DaemonCtx) -> RpcResponse {
                 (pairs, tags, recipes, months, stats)
             };
 
-            // Fast pass: decode all locally cached frames immediately; hydrate up to 24 missing
-            // hub/B2 thumbnails inline for instant first-screen visibility, and warm the rest in background.
+            // Instant pass: NEVER block the `library` RPC on remote network hydrations (hub/B2)!
+            // Return all catalog tiles immediately using locally cached frames (<20ms for 5,000+ photos)
+            // and hydrate missing remote thumbnails concurrently in the background.
             let mut tiles = Vec::with_capacity(assets_with_edits.len());
             let mut dim_updates: Vec<(String, u32, u32)> = Vec::new();
-            let mut remote_hydrations = 0usize;
             let mut bg_warm: Vec<(folio_core::AssetRecord, folio_core::crdt::EditRecipe)> = Vec::new();
 
             for (mut a, edit) in assets_with_edits {
@@ -233,23 +233,8 @@ async fn dispatch(req: RpcRequest, ctx: &DaemonCtx) -> RpcResponse {
                     .ensure_rgba_frame_local_only(&a, &edit, thumb_edge)
                 {
                     Ok(hit) => Some(hit),
-                    Err(_) if remote_hydrations < 24 => {
-                        remote_hydrations += 1;
-                        let store_c = ctx.store.clone();
-                        let b2_c = ctx.b2.clone();
-                        let a_c = a.clone();
-                        let e_c = edit.clone();
-                        tokio::task::spawn_blocking(move || {
-                            store_c
-                                .ensure_rgba_frame(&a_c, &e_c, thumb_edge, b2_c.as_ref())
-                                .ok()
-                        })
-                        .await
-                        .ok()
-                        .flatten()
-                    }
                     Err(_) => {
-                        if bg_warm.len() < 120 {
+                        if bg_warm.len() < 80 {
                             bg_warm.push((a.clone(), edit.clone()));
                         }
                         None
@@ -296,9 +281,34 @@ async fn dispatch(req: RpcRequest, ctx: &DaemonCtx) -> RpcResponse {
             if !bg_warm.is_empty() {
                 let store_bg = ctx.store.clone();
                 let b2_bg = ctx.b2.clone();
-                tokio::task::spawn_blocking(move || {
+                let cat_bg = ctx.catalog.clone();
+                tokio::spawn(async move {
+                    let sem = Arc::new(tokio::sync::Semaphore::new(4));
                     for (ba, be) in bg_warm {
-                        let _ = store_bg.ensure_rgba_frame(&ba, &be, thumb_edge, b2_bg.as_ref());
+                        let Ok(permit) = sem.clone().acquire_owned().await else {
+                            break;
+                        };
+                        let store_c = store_bg.clone();
+                        let b2_c = b2_bg.clone();
+                        let cat_c = cat_bg.clone();
+                        tokio::task::spawn_blocking(move || {
+                            let _p = permit;
+                            if let Ok(frame) =
+                                store_c.ensure_rgba_frame(&ba, &be, thumb_edge, b2_c.as_ref())
+                                && (ba.width == 0 || ba.height == 0)
+                                && frame.width > 0
+                                && frame.height > 0
+                                && be.rotate_cw % 360 == 0
+                                && be.crop.is_none()
+                                && let Ok(cat) = cat_c.lock()
+                            {
+                                let _ = cat.update_asset_dimensions(
+                                    &ba.sha256,
+                                    frame.width,
+                                    frame.height,
+                                );
+                            }
+                        });
                     }
                 });
             }
