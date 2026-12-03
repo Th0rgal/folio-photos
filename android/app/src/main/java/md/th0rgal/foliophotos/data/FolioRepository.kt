@@ -6,6 +6,9 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.BitmapFactory
 import android.media.ExifInterface
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
@@ -36,6 +39,7 @@ import java.util.Locale
 import java.util.TimeZone
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 class FolioRepository private constructor(private val appContext: Context) {
 
@@ -71,13 +75,51 @@ class FolioRepository private constructor(private val appContext: Context) {
     val syncMessage: StateFlow<String> = _syncMessage.asStateFlow()
 
     private val isScanningCameraRoll = AtomicBoolean(false)
+    private val lastAutoSyncMs = AtomicLong(0L)
 
     init {
         reloadLocalState()
         scope.launch { purgeExpiredTrashInternal() }
         scanDeviceCameraRollAsync()
+        registerNetworkReconnectSync()
         if (_settings.value.autoBackupDcim) {
             schedulePeriodicDcimBackup()
+        }
+    }
+
+    /**
+     * Automatically resumes syncing whenever the phone regains internet or switches networks
+     * (e.g. cellular -> home Wi-Fi), pushing any offline CRDT ops and pulling remote changes.
+     */
+    private fun registerNetworkReconnectSync() {
+        runCatching {
+            val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                ?: return
+            cm.registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    maybeTriggerReconnectSync()
+                }
+
+                override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                    if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
+                        maybeTriggerReconnectSync()
+                    }
+                }
+            })
+        }
+    }
+
+    private fun maybeTriggerReconnectSync() {
+        val now = System.currentTimeMillis()
+        val prev = lastAutoSyncMs.get()
+        if (now - prev < 8_000L) return
+        if (!lastAutoSyncMs.compareAndSet(prev, now)) return
+        if (_isSyncing.value) return
+        scope.launch {
+            val hasPending = db.unsyncedOps(limit = 1).isNotEmpty()
+            if (hasPending || !_hubHealth.value.ok) {
+                syncNow()
+            }
         }
     }
 
@@ -791,10 +833,29 @@ class FolioRepository private constructor(private val appContext: Context) {
         return fmt.format(Date(epochSeconds.coerceAtLeast(0L) * 1000L))
     }
 
+    /**
+     * Optimistic 0ms favorite toggle: updates in-memory StateFlow immediately so the heart icon
+     * responds on the very next frame, persists the CRDT op locally in SQLite, then pins the
+     * offline copy and pushes to the hub asynchronously in the background.
+     */
     fun toggleFavorite(sha256: String) {
+        val currentList = _assets.value
+        val idx = currentList.indexOfFirst { it.sha256 == sha256 }
+        val optimisticNextFav = if (idx >= 0) {
+            val nextFav = !currentList[idx].favorite
+            val mutable = currentList.toMutableList()
+            mutable[idx] = currentList[idx].copy(favorite = nextFav)
+            _assets.value = mutable
+            val s = _stats.value
+            _stats.value = s.copy(favorites = (s.favorites + if (nextFav) 1 else -1).coerceAtLeast(0))
+            nextFav
+        } else {
+            null
+        }
+
         scope.launch {
             val current = db.getAsset(sha256) ?: return@launch
-            val nextFav = !current.favorite
+            val nextFav = optimisticNextFav ?: !current.favorite
             val op = SyncOp(
                 hlc = clock.tick(),
                 asset = sha256,
@@ -803,46 +864,31 @@ class FolioRepository private constructor(private val appContext: Context) {
             db.applyOps(listOf(op), syncedHub = false)
             if (!nextFav) {
                 vaultManager.unpinFavorite(sha256)
+                reloadLocalState()
             } else {
-                val updated = db.getAsset(sha256)
-                if (updated != null) {
-                    val settings = _settings.value
-                    val tier = vaultManager.desiredTier(updated, settings)
-                    val bytes = if (tier == "t2") {
-                        vaultManager.readLocalPathBytes(updated.localPath)
-                            ?: syncClient.downloadOriginal(settings.hubUrl, sha256)
-                            ?: syncClient.downloadTier1(settings.hubUrl, sha256)
-                            ?: vaultManager.loadBestLocalBytes(updated)
-                    } else {
-                        vaultManager.tier1File(sha256).takeIf(File::exists)?.readBytes()
-                            ?: vaultManager.readLocalPathBytes(updated.localPath)
-                            ?: syncClient.downloadTier1(settings.hubUrl, sha256)?.also { downloaded ->
-                                runCatching { vaultManager.tier1File(sha256).writeBytes(downloaded) }
-                            }
-                            ?: vaultManager.loadBestLocalBytes(updated)
-                    }
-                    if (bytes != null) {
-                        vaultManager.pinFavorite(
-                            asset = updated,
-                            rawBytes = bytes,
-                            tier = if (tier == "t2" && bytes.size > 400_000) "t2" else "t1",
-                            mirrorToGallery = settings.mirrorFavoritesToGallery,
-                        )
-                    }
+                // Keep UI fast: pin offline copy in a separate non-blocking coroutine
+                if (_settings.value.autoCacheFavorites) {
+                    ensureFavoriteCached(sha256)
                 }
             }
-            reloadLocalState()
             pushPendingOpsQuietly()
         }
     }
 
     /**
-     * Soft-deletes a batch of photos into Trash via CRDT `SetHidden(true)` ops (with HLC
-     * timestamp for 30-day cross-device retention) and syncs the ops to the hub.
+     * Optimistically moves a batch of photos into Trash via CRDT `SetHidden(true)` ops
+     * (with HLC timestamp for 30-day cross-device retention) and syncs to the hub in background.
      */
     fun deleteAssets(sha256s: Collection<String>) {
         if (sha256s.isEmpty()) return
         val targets = sha256s.distinct()
+        val targetSet = targets.toHashSet()
+        // Instant optimistic UI update
+        val removed = _assets.value.filter { it.sha256 in targetSet }
+        if (removed.isNotEmpty()) {
+            _assets.value = _assets.value.filterNot { it.sha256 in targetSet }
+            _trashedAssets.value = removed.map { it.copy(hidden = true) } + _trashedAssets.value
+        }
         scope.launch {
             val ops = targets.map { sha ->
                 SyncOp(
@@ -861,11 +907,19 @@ class FolioRepository private constructor(private val appContext: Context) {
     }
 
     /**
-     * Restores a batch of photos from Trash via CRDT `SetHidden(false)` ops and syncs to the hub.
+     * Optimistically restores a batch of photos from Trash via CRDT `SetHidden(false)` ops
+     * and syncs to the hub in background.
      */
     fun restoreAssets(sha256s: Collection<String>) {
         if (sha256s.isEmpty()) return
         val targets = sha256s.distinct()
+        val targetSet = targets.toHashSet()
+        val restored = _trashedAssets.value.filter { it.sha256 in targetSet }
+        if (restored.isNotEmpty()) {
+            _trashedAssets.value = _trashedAssets.value.filterNot { it.sha256 in targetSet }
+            _assets.value = (restored.map { it.copy(hidden = false) } + _assets.value)
+                .sortedByDescending { it.capturedAt }
+        }
         scope.launch {
             val ops = targets.map { sha ->
                 SyncOp(
