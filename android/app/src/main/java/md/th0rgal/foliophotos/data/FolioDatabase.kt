@@ -45,7 +45,9 @@ class FolioDatabase(context: Context) : SQLiteOpenHelper(
                 has_raw_pair INTEGER NOT NULL DEFAULT 0,
                 tier0_ready INTEGER NOT NULL DEFAULT 0,
                 tier1_ready INTEGER NOT NULL DEFAULT 0,
-                archived_b2 INTEGER NOT NULL DEFAULT 0
+                archived_b2 INTEGER NOT NULL DEFAULT 0,
+                gps_lat REAL,
+                gps_lon REAL
             )
             """.trimIndent(),
         )
@@ -136,6 +138,10 @@ class FolioDatabase(context: Context) : SQLiteOpenHelper(
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         onCreate(db)
+        if (oldVersion < 3) {
+            runCatching { db.execSQL("ALTER TABLE assets ADD COLUMN gps_lat REAL") }
+            runCatching { db.execSQL("ALTER TABLE assets ADD COLUMN gps_lon REAL") }
+        }
     }
 
     @Synchronized
@@ -172,9 +178,10 @@ class FolioDatabase(context: Context) : SQLiteOpenHelper(
                 sha256, stem, ext, source, b2_original_key, local_path, size_bytes,
                 width, height, captured_at, month_key, camera_make, camera_model,
                 focal_length_mm, aperture, shutter, iso, recipe_film, recipe_json,
-                stack_id, has_raw_pair, tier0_ready, tier1_ready, archived_b2
+                stack_id, has_raw_pair, tier0_ready, tier1_ready, archived_b2,
+                gps_lat, gps_lon
             ) VALUES (
-                ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
             )
             ON CONFLICT(sha256) DO UPDATE SET
                 source = CASE
@@ -204,7 +211,9 @@ class FolioDatabase(context: Context) : SQLiteOpenHelper(
                 has_raw_pair = MAX(assets.has_raw_pair, excluded.has_raw_pair),
                 tier0_ready = MAX(assets.tier0_ready, excluded.tier0_ready),
                 tier1_ready = MAX(assets.tier1_ready, excluded.tier1_ready),
-                archived_b2 = MAX(assets.archived_b2, excluded.archived_b2)
+                archived_b2 = MAX(assets.archived_b2, excluded.archived_b2),
+                gps_lat = COALESCE(excluded.gps_lat, assets.gps_lat),
+                gps_lon = COALESCE(excluded.gps_lon, assets.gps_lon)
             """.trimIndent(),
             arrayOf<Any?>(
                 a.sha256,
@@ -231,6 +240,8 @@ class FolioDatabase(context: Context) : SQLiteOpenHelper(
                 if (a.tier0Ready) 1 else 0,
                 if (a.tier1Ready) 1 else 0,
                 if (a.archivedB2) 1 else 0,
+                a.gpsLat,
+                a.gpsLon,
             ),
         )
 
@@ -643,6 +654,8 @@ class FolioDatabase(context: Context) : SQLiteOpenHelper(
         maxCachedPhotos = (getSyncValue(KEY_MAX_CACHED_PHOTOS)?.toIntOrNull() ?: 500).coerceAtLeast(0),
         viewerQuality = ViewerQuality.fromWire(getSyncValue(KEY_VIEWER_QUALITY)),
         autoCacheFavorites = getSyncValue(KEY_AUTO_CACHE_FAVORITES)?.toBooleanStrictOrNull() ?: true,
+        keepLocalThumbnails = getSyncValue(KEY_KEEP_LOCAL_THUMBS)?.toBooleanStrictOrNull() ?: true,
+        thumbCompression = ThumbCompression.fromWire(getSyncValue(KEY_THUMB_COMPRESSION)),
     )
 
     @Synchronized
@@ -656,6 +669,8 @@ class FolioDatabase(context: Context) : SQLiteOpenHelper(
         setSyncValue(KEY_MAX_CACHED_PHOTOS, settings.maxCachedPhotos.coerceAtLeast(0).toString())
         setSyncValue(KEY_VIEWER_QUALITY, settings.viewerQuality.wireName)
         setSyncValue(KEY_AUTO_CACHE_FAVORITES, settings.autoCacheFavorites.toString())
+        setSyncValue(KEY_KEEP_LOCAL_THUMBS, settings.keepLocalThumbnails.toString())
+        setSyncValue(KEY_THUMB_COMPRESSION, settings.thumbCompression.wireName)
     }
 
     @Synchronized
@@ -740,6 +755,8 @@ class FolioDatabase(context: Context) : SQLiteOpenHelper(
         albums = jsonStringToList(if (c.isNull(31)) null else c.getString(31)),
         pinnedLocalPath = if (c.isNull(32)) null else c.getString(32),
         pinnedTier = if (c.isNull(33)) null else c.getString(33),
+        gpsLat = if (c.isNull(34)) null else c.getDouble(34),
+        gpsLon = if (c.isNull(35)) null else c.getDouble(35),
     )
 
     private fun querySingleString(db: SQLiteDatabase, sql: String, args: Array<String>?): String? {
@@ -756,7 +773,7 @@ class FolioDatabase(context: Context) : SQLiteOpenHelper(
 
     companion object {
         private const val DB_NAME = "folio_photos.db"
-        private const val DB_VERSION = 2
+        private const val DB_VERSION = 3
 
         const val KEY_HUB_URL = "settings.hub_url"
         const val KEY_DEVICE_ID = "settings.device_id"
@@ -767,6 +784,8 @@ class FolioDatabase(context: Context) : SQLiteOpenHelper(
         const val KEY_MAX_CACHED_PHOTOS = "settings.max_cached_photos"
         const val KEY_VIEWER_QUALITY = "settings.viewer_quality"
         const val KEY_AUTO_CACHE_FAVORITES = "settings.auto_cache_favorites"
+        const val KEY_KEEP_LOCAL_THUMBS = "settings.keep_local_thumbs"
+        const val KEY_THUMB_COMPRESSION = "settings.thumb_compression"
         const val KEY_REMOTE_HLC_CURSOR = "sync.remote_hlc_cursor"
         const val KEY_LAST_SYNC_AT = "sync.last_sync_at"
         const val KEY_MEDIA_PERM_ASKED = "ui.media_perm_asked"
@@ -781,7 +800,7 @@ class FolioDatabase(context: Context) : SQLiteOpenHelper(
                 COALESCE(e.favorite, 0), COALESCE(e.rotate_cw, 0), e.crop_json,
                 COALESCE(e.hidden, 0), COALESCE(e.pin_original, 0), e.caption,
                 COALESCE(e.tags_json, '[]'), COALESCE(e.albums_json, '[]'),
-                v.local_path, v.tier
+                v.local_path, v.tier, a.gps_lat, a.gps_lon
             FROM assets a
             LEFT JOIN asset_edits e ON e.asset_sha = a.sha256
             LEFT JOIN favorites_vault v ON v.asset_sha = a.sha256

@@ -1,6 +1,7 @@
 package md.th0rgal.foliophotos.ui.screens
 
 import android.content.Intent
+import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
@@ -8,6 +9,7 @@ import androidx.compose.animation.Crossfade
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -46,6 +48,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
@@ -58,6 +61,8 @@ import androidx.compose.material.icons.rounded.Crop
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FavoriteBorder
+import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.LocationOn
 import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material.icons.rounded.Rotate90DegreesCcw
 import androidx.compose.material.icons.rounded.Rotate90DegreesCw
@@ -120,7 +125,12 @@ import md.th0rgal.foliophotos.ui.theme.ObsidianDarkColors
 import md.th0rgal.foliophotos.ui.theme.folioMonoStyle
 import md.th0rgal.foliophotos.ui.theme.orbPressClickable
 import java.util.Locale
+import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.floor
+import kotlin.math.ln
+import kotlin.math.tan
 
 private enum class CropAspect(val label: String, val ratio: Float?) {
     FREE("Free", null),
@@ -167,7 +177,7 @@ fun ViewerScreen(
 
     var toolsBarOpen by remember { mutableStateOf(false) }
     var cropMode by remember { mutableStateOf(false) }
-    var draftRotate by remember(currentAsset.sha256, currentAsset.rotateCw) {
+    var draftRotate by remember(currentAsset.sha256) {
         mutableIntStateOf(currentAsset.rotateCw)
     }
     var draftCrop by remember(currentAsset.sha256, currentAsset.crop) {
@@ -464,12 +474,18 @@ fun ViewerScreen(
                         },
                     contentAlignment = Alignment.Center,
                 ) {
-                    val visualRotation = when {
+                    val targetRotation = when {
                         pageCropMode -> draftRotate.toFloat()
+                        alreadyBaked && isCurrent -> (((draftRotate - pageAsset.rotateCw) % 360 + 360) % 360).toFloat()
                         alreadyBaked -> 0f
                         isCurrent -> draftRotate.toFloat()
                         else -> pageAsset.rotateCw.toFloat()
                     }
+                    val visualRotation by animateFloatAsState(
+                        targetValue = targetRotation,
+                        animationSpec = tween(180),
+                        label = "viewerRotation",
+                    )
                     val viewerCacheKey = "v1_${pageAsset.sha256}_${pageAsset.editSignature}"
                     val thumbPlaceholderKey = "t320_${pageAsset.sha256}_${pageAsset.editSignature}"
                     val dragScale = if (isCurrent && !pageCropMode) (1f - dismissProgress * 0.16f) else 1f
@@ -554,10 +570,14 @@ fun ViewerScreen(
                                 style = folioMonoStyle(size = 11.sp, weight = FontWeight.Medium, color = Color(0xFF86AEE4)),
                             )
                         } else {
-                            Text(
-                                text = "${currentPage + 1}/${assets.size}",
-                                style = folioMonoStyle(size = 11.sp, color = Color(0xFFD2CBC0)),
-                            )
+                            val shortDate = remember(currentAsset.capturedAt) { formatShortDate(currentAsset.capturedAt) }
+                            if (shortDate.isNotEmpty()) {
+                                Text(
+                                    text = shortDate,
+                                    style = folioMonoStyle(size = 11.sp, color = Color(0xFFD2CBC0)),
+                                    maxLines = 1,
+                                )
+                            }
                             Text(
                                 text = currentAsset.source.label,
                                 style = folioMonoStyle(
@@ -805,12 +825,11 @@ fun ViewerScreen(
                     )
                 }
 
-                // Bottom dock: swaps cleanly between the 4-control base dock
-                // (Heart · Info · Delete · Share) and the long-press Edit Tools bar
+                // Bottom dock: swaps cleanly between the 5-icon base dock
+                // (Heart · Edit/Settings · Info · Delete · Share) and the Edit Tools bar
                 // (Rotate CCW · Rotate CW · Crop · Reset · Close). Hidden while interactive crop card is open.
                 if (!cropMode) {
-                    val pillLabel = remember(currentAsset) { formatInfoPillLabel(currentAsset) }
-                    val hasEdit = currentAsset.crop != null || currentAsset.rotateCw != 0
+                    val hasEdit = currentAsset.crop != null || draftRotate != 0
 
                     AnimatedContent(
                         targetState = toolsBarOpen,
@@ -825,7 +844,7 @@ fun ViewerScreen(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
                             ) {
-                                // Rotate 90° CCW (immediate save)
+                                // Rotate 90° CCW (live + immediate save)
                                 FrostedCircleButton(
                                     hazeState = hazeState,
                                     icon = Icons.Rounded.Rotate90DegreesCcw,
@@ -834,13 +853,13 @@ fun ViewerScreen(
                                     iconSize = 20.dp,
                                     tint = Color(0xFFF4F4F5),
                                     onClick = {
-                                        val nextRot = (currentAsset.rotateCw + 270) % 360
+                                        val nextRot = (draftRotate + 270) % 360
                                         draftRotate = nextRot
                                         repo.setEdit(currentAsset.sha256, nextRot, currentAsset.crop)
                                     },
                                 )
 
-                                // Rotate 90° CW (immediate save)
+                                // Rotate 90° CW (live + immediate save)
                                 FrostedCircleButton(
                                     hazeState = hazeState,
                                     icon = Icons.Rounded.Rotate90DegreesCw,
@@ -849,7 +868,7 @@ fun ViewerScreen(
                                     iconSize = 20.dp,
                                     tint = Color(0xFFF4F4F5),
                                     onClick = {
-                                        val nextRot = (currentAsset.rotateCw + 90) % 360
+                                        val nextRot = (draftRotate + 90) % 360
                                         draftRotate = nextRot
                                         repo.setEdit(currentAsset.sha256, nextRot, currentAsset.crop)
                                     },
@@ -864,7 +883,6 @@ fun ViewerScreen(
                                         MonolithFrostedHairline
                                     },
                                     modifier = Modifier.orbPressClickable {
-                                        draftRotate = currentAsset.rotateCw
                                         draftCrop = currentAsset.crop ?: CropRect(0.08f, 0.08f, 0.84f, 0.84f)
                                         cropTouched = currentAsset.crop != null
                                         selectedAspect = CropAspect.FREE
@@ -945,46 +963,43 @@ fun ViewerScreen(
                                     onClick = { repo.toggleFavorite(currentAsset.sha256) },
                                 )
 
-                                // 2. Recipe / Info Frosted Pill
-                                FrostedGlassPill(
+                                // 2. Edit Tools icon (opens Rotate/Crop/Reset bar, same as long-press)
+                                FrostedCircleButton(
                                     hazeState = hazeState,
+                                    icon = Icons.Rounded.Tune,
+                                    contentDescription = "Edit tools",
+                                    size = 42.dp,
+                                    iconSize = 20.dp,
+                                    tint = if (hasEdit) Color(0xFF86AEE4) else Color(0xFFF4F4F5),
+                                    borderColor = if (hasEdit) {
+                                        Color(0xFF86AEE4).copy(alpha = 0.45f)
+                                    } else {
+                                        MonolithFrostedHairline
+                                    },
+                                    onClick = {
+                                        infoExpanded = false
+                                        toolsBarOpen = true
+                                    },
+                                )
+
+                                // 3. Info icon (opens Recipe, Date, EXIF, Tags & Embedded Map)
+                                FrostedCircleButton(
+                                    hazeState = hazeState,
+                                    icon = Icons.Rounded.Info,
+                                    contentDescription = "Photo info",
+                                    size = 42.dp,
+                                    iconSize = 20.dp,
+                                    tint = if (infoExpanded) Color(0xFF86AEE4) else Color(0xFFF4F4F5),
                                     borderColor = if (infoExpanded) {
                                         Color(0xFF86AEE4).copy(alpha = 0.55f)
                                     } else {
                                         MonolithFrostedHairline
                                     },
-                                    modifier = Modifier
-                                        .weight(1f, fill = false)
-                                        .clickable(
-                                            interactionSource = remember { MutableInteractionSource() },
-                                            indication = null,
-                                        ) {
-                                            if (cropMode) cropMode = false
-                                            infoExpanded = !infoExpanded
-                                        },
-                                ) {
-                                    Row(
-                                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(7.dp),
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Rounded.Tune,
-                                            contentDescription = "Info & Recipe",
-                                            tint = if (infoExpanded) Color(0xFF86AEE4) else Color(0xFFF0ECE4),
-                                            modifier = Modifier.size(16.dp),
-                                        )
-                                        Text(
-                                            text = pillLabel,
-                                            fontFamily = FolioBodySans,
-                                            color = Color(0xFFF4F4F5),
-                                            fontSize = 13.sp,
-                                            fontWeight = FontWeight.Medium,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
-                                    }
-                                }
+                                    onClick = {
+                                        if (cropMode) cropMode = false
+                                        infoExpanded = !infoExpanded
+                                    },
+                                )
 
                                 // 3. Delete (replaces Crop in base bar; long-press photo for Edit tools)
                                 FrostedCircleButton(
@@ -1290,6 +1305,15 @@ private fun FrostedInfoAndRecipeCard(
                 }
             }
 
+            // Embedded Location Map (when GPS coordinates are present)
+            if (asset.gpsLat != null && asset.gpsLon != null) {
+                EmbeddedLocationMapCard(
+                    lat = asset.gpsLat,
+                    lon = asset.gpsLon,
+                    label = asset.stem,
+                )
+            }
+
             HorizontalDivider(color = Color(0xFFEAE5DC).copy(alpha = 0.14f), thickness = 0.75.dp)
 
             // Capture & EXIF Metadata (strictly separate from cloud storage)
@@ -1391,6 +1415,117 @@ private fun FrostedInfoAndRecipeCard(
                     ),
                 )
             }
+        }
+    }
+}
+
+@Composable
+private fun EmbeddedLocationMapCard(
+    lat: Double,
+    lon: Double,
+    label: String,
+) {
+    val context = LocalContext.current
+    val zoom = 14
+    val n = (1 shl zoom).toDouble()
+    val xTileExact = (lon + 180.0) / 360.0 * n
+    val latRad = lat * PI / 180.0
+    val yTileExact = (1.0 - ln(tan(latRad) + 1.0 / cos(latRad)) / PI) / 2.0 * n
+    val centerX = floor(xTileExact).toInt()
+    val centerY = floor(yTileExact).toInt()
+    val maxTile = (1 shl zoom) - 1
+    val safeY = centerY.coerceIn(0, maxTile)
+    val leftX = (centerX - 1 + (1 shl zoom)) % (1 shl zoom)
+    val midX = (centerX + (1 shl zoom)) % (1 shl zoom)
+    val rightX = (centerX + 1 + (1 shl zoom)) % (1 shl zoom)
+
+    val coordsText = remember(lat, lon) {
+        String.format(Locale.US, "%.4f, %.4f", lat, lon)
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(136.dp)
+            .clip(RoundedCornerShape(14.dp))
+            .background(Color(0xFF141517))
+            .border(0.75.dp, MonolithFrostedHairline, RoundedCornerShape(14.dp))
+            .orbPressClickable {
+                val uri = Uri.parse(
+                    String.format(
+                        Locale.US,
+                        "geo:%.6f,%.6f?q=%.6f,%.6f(%s)",
+                        lat,
+                        lon,
+                        lat,
+                        lon,
+                        Uri.encode(label),
+                    ),
+                )
+                runCatching {
+                    context.startActivity(Intent(Intent.ACTION_VIEW, uri))
+                }
+            },
+    ) {
+        Row(modifier = Modifier.fillMaxSize()) {
+            listOf(leftX, midX, rightX).forEach { tx ->
+                val tileUrl = "https://basemaps.cartocdn.com/dark_all/$zoom/$tx/$safeY@2x.png"
+                AsyncImage(
+                    model = ImageRequest.Builder(context)
+                        .data(tileUrl)
+                        .memoryCacheKey("map_${zoom}_${tx}_$safeY")
+                        .diskCacheKey("map_${zoom}_${tx}_$safeY")
+                        .crossfade(true)
+                        .build(),
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxSize(),
+                )
+            }
+        }
+
+        // Center pin marker
+        Box(
+            modifier = Modifier
+                .align(Alignment.Center)
+                .size(26.dp)
+                .clip(CircleShape)
+                .background(Color(0xFF86AEE4).copy(alpha = 0.28f)),
+            contentAlignment = Alignment.Center,
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(11.dp)
+                    .clip(CircleShape)
+                    .background(Color(0xFF86AEE4))
+                    .border(2.dp, Color.White, CircleShape),
+            )
+        }
+
+        // Bottom-left coordinate badge
+        Row(
+            modifier = Modifier
+                .align(Alignment.BottomStart)
+                .padding(8.dp)
+                .clip(RoundedCornerShape(999.dp))
+                .background(Color(0xFF0E0F11).copy(alpha = 0.78f))
+                .border(0.5.dp, MonolithFrostedHairline, RoundedCornerShape(999.dp))
+                .padding(horizontal = 9.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.LocationOn,
+                contentDescription = null,
+                tint = Color(0xFF86AEE4),
+                modifier = Modifier.size(12.dp),
+            )
+            Text(
+                text = coordsText,
+                style = folioMonoStyle(size = 10.sp, color = Color(0xFFF0ECE4)),
+            )
         }
     }
 }

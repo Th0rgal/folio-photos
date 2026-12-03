@@ -189,6 +189,23 @@ enum class ViewerQuality(val wireName: String, val label: String, val summary: S
     }
 }
 
+enum class ThumbCompression(
+    val wireName: String,
+    val label: String,
+    val maxPx: Int,
+    val quality: Int,
+    val summary: String,
+) {
+    COMPACT("compact", "Compact", 256, 58, "WebP ~8 KB/photo · smallest footprint"),
+    BALANCED("balanced", "Balanced", 320, 72, "WebP ~14 KB/photo · crisp & tiny"),
+    SHARP("sharp", "Sharp", 420, 84, "WebP ~26 KB/photo · high detail");
+
+    companion object {
+        fun fromWire(raw: String?): ThumbCompression =
+            entries.firstOrNull { it.wireName.equals(raw?.trim(), ignoreCase = true) } ?: BALANCED
+    }
+}
+
 data class CropRect(
     val x: Float,
     val y: Float,
@@ -318,6 +335,8 @@ data class PhotoAsset(
     val albums: List<String> = emptyList(),
     val pinnedLocalPath: String? = null,
     val pinnedTier: String? = null,
+    val gpsLat: Double? = null,
+    val gpsLon: Double? = null,
 ) {
     val filename: String get() = if (ext.isBlank()) stem else "$stem.${ext.uppercase(Locale.US)}"
 
@@ -384,6 +403,8 @@ data class PhotoAsset(
                 albums = albums,
                 pinnedLocalPath = null,
                 pinnedTier = null,
+                gpsLat = obj.optDoubleOrNull("gps_lat"),
+                gpsLon = obj.optDoubleOrNull("gps_lon"),
             )
         }
     }
@@ -791,6 +812,8 @@ data class SyncSettings(
     val maxCachedPhotos: Int = 500,
     val viewerQuality: ViewerQuality = ViewerQuality.BALANCED,
     val autoCacheFavorites: Boolean = true,
+    val keepLocalThumbnails: Boolean = true,
+    val thumbCompression: ThumbCompression = ThumbCompression.BALANCED,
 )
 
 data class HubHealth(
@@ -822,6 +845,16 @@ internal fun JSONObject.optFloatOrNull(key: String): Float? {
     if (!has(key) || isNull(key)) return null
     return try {
         getDouble(key).toFloat()
+    } catch (_: Throwable) {
+        null
+    }
+}
+
+internal fun JSONObject.optDoubleOrNull(key: String): Double? {
+    if (!has(key) || isNull(key)) return null
+    return try {
+        val v = getDouble(key)
+        if (v.isFinite()) v else null
     } catch (_: Throwable) {
         null
     }

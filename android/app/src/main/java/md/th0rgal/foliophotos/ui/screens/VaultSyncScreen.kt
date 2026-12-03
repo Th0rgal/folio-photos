@@ -65,6 +65,7 @@ import md.th0rgal.foliophotos.CoverFavoritesActivity
 import md.th0rgal.foliophotos.data.FolioRepository
 import md.th0rgal.foliophotos.data.HubHealth
 import md.th0rgal.foliophotos.data.SyncSettings
+import md.th0rgal.foliophotos.data.ThumbCompression
 import md.th0rgal.foliophotos.data.VaultStats
 import md.th0rgal.foliophotos.data.ViewerQuality
 import md.th0rgal.foliophotos.ui.components.FrostedGlassPill
@@ -396,6 +397,34 @@ fun VaultSyncScreen(
                         repo.updateSettings { it.copy(autoCacheFavorites = checked) }
                     },
                 )
+
+                HorizontalDivider(color = c.hairline, thickness = 1.dp)
+
+                CompactToggleRow(
+                    title = "Keep compressed thumbnails locally",
+                    checked = settings.keepLocalThumbnails,
+                    onCheckedChange = { checked ->
+                        repo.updateSettings { it.copy(keepLocalThumbnails = checked) }
+                    },
+                )
+
+                if (settings.keepLocalThumbnails) {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            text = settings.thumbCompression.summary,
+                            fontFamily = FolioBodySans,
+                            fontSize = 12.sp,
+                            color = c.muted,
+                        )
+                        SegmentedOptionRow(
+                            options = ThumbCompression.entries.map { it to it.label },
+                            selectedValue = settings.thumbCompression,
+                            onSelect = { preset ->
+                                repo.updateSettings { it.copy(thumbCompression = preset) }
+                            },
+                        )
+                    }
+                }
             }
         }
 

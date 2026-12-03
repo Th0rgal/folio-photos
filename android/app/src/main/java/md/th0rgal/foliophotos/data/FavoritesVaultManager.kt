@@ -33,6 +33,34 @@ class FavoritesVaultManager(
     fun vaultFile(sha256: String, tier: String): File = File(favoritesDir, "${sha256}_${tier}.jpg")
 
     /**
+     * Transcodes and stores a high-compression local WebP Tier-0 thumbnail (`deriv/t0/<sha>.webp`)
+     * according to the user's chosen compression preset (~8–26 KB per photo).
+     */
+    fun saveCompressedThumbnail(
+        sha256: String,
+        rawBytes: ByteArray,
+        compression: ThumbCompression,
+    ): Boolean {
+        val target = tier0File(sha256)
+        val encoded = encodeResized(
+            rawBytes = rawBytes,
+            maxEdge = compression.maxPx,
+            format = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                Bitmap.CompressFormat.WEBP_LOSSY
+            } else {
+                @Suppress("DEPRECATION")
+                Bitmap.CompressFormat.WEBP
+            },
+            quality = compression.quality,
+        )
+        val finalBytes = when {
+            encoded != null && encoded.isNotEmpty() && encoded.size < rawBytes.size -> encoded
+            else -> rawBytes
+        }
+        return runCatching { target.writeBytes(finalBytes) }.isSuccess
+    }
+
+    /**
      * Generate and persist local Tier-0 (400px WebP) and Tier-1 (2048px JPEG) cache derivatives
      * from raw photo bytes so newly ingested photos work offline immediately.
      */

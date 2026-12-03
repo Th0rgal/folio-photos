@@ -154,6 +154,47 @@ pub async fn sync_all(
                         cat.set_sync_value("hub_last_pulled_hlc", &last.hlc.canonical_string());
                 }
             }
+
+            // 4. Warm compressed local Tier-0 thumbnails on laptop/desktop for instant offline browsing
+            //    (enabled by default; set FOLIO_KEEP_LOCAL_THUMBS=false to disable).
+            let keep_local_thumbs = std::env::var("FOLIO_KEEP_LOCAL_THUMBS")
+                .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"))
+                .unwrap_or(true);
+            if keep_local_thumbs {
+                let batch_limit = std::env::var("FOLIO_LOCAL_THUMBS_BATCH")
+                    .ok()
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(200);
+                let missing_shas: Vec<String> = {
+                    let cat = catalog.lock().map_err(|_| "catalog lock poisoned")?;
+                    cat.list_assets(&folio_core::AssetFilter {
+                        limit: Some(10_000),
+                        ..Default::default()
+                    })
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|a| a.sha256)
+                    .filter(|sha| !store.tier0_path(sha).exists())
+                    .take(batch_limit)
+                    .collect()
+                };
+                for sha in missing_shas {
+                    if let Ok(resp) = client
+                        .get(format!("{base_clean}/v1/deriv/t0/{sha}"))
+                        .send()
+                        .await
+                        && resp.status().is_success()
+                        && let Ok(bytes) = resp.bytes().await
+                        && !bytes.is_empty()
+                    {
+                        let dest = store.tier0_path(&sha);
+                        if let Some(parent) = dest.parent() {
+                            let _ = std::fs::create_dir_all(parent);
+                        }
+                        let _ = std::fs::write(&dest, &bytes);
+                    }
+                }
+            }
         }
     }
 

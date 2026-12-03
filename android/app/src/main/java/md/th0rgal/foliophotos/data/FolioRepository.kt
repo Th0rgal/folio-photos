@@ -254,6 +254,8 @@ class FolioRepository private constructor(private val appContext: Context) {
                             aperture = existing.aperture ?: exif.aperture,
                             shutter = existing.shutter ?: exif.shutter,
                             iso = existing.iso ?: exif.iso,
+                            gpsLat = existing.gpsLat ?: exif.gpsLat,
+                            gpsLon = existing.gpsLon ?: exif.gpsLon,
                         )
                     } else {
                         PhotoAsset(
@@ -273,6 +275,8 @@ class FolioRepository private constructor(private val appContext: Context) {
                             aperture = exif.aperture,
                             shutter = exif.shutter,
                             iso = exif.iso,
+                            gpsLat = exif.gpsLat,
+                            gpsLon = exif.gpsLon,
                         )
                     }
 
@@ -323,6 +327,8 @@ class FolioRepository private constructor(private val appContext: Context) {
         val shutter: String? = null,
         val iso: Int? = null,
         val capturedAtSec: Long? = null,
+        val gpsLat: Double? = null,
+        val gpsLon: Double? = null,
     )
 
     private fun readLocalExif(uri: Uri): LocalExifInfo = runCatching {
@@ -345,6 +351,10 @@ class FolioRepository private constructor(private val appContext: Context) {
             val dtStr = exif.getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL)
                 ?: exif.getAttribute(ExifInterface.TAG_DATETIME)
             val dtEpoch = parseExifDateEpoch(dtStr)
+            val latLng = FloatArray(2)
+            @Suppress("DEPRECATION")
+            val hasGps = exif.getLatLong(latLng) &&
+                (latLng[0] != 0f || latLng[1] != 0f)
             LocalExifInfo(
                 cameraMake = make,
                 cameraModel = model,
@@ -353,6 +363,8 @@ class FolioRepository private constructor(private val appContext: Context) {
                 shutter = shutterStr,
                 iso = iso,
                 capturedAtSec = dtEpoch,
+                gpsLat = if (hasGps) latLng[0].toDouble() else null,
+                gpsLon = if (hasGps) latLng[1].toDouble() else null,
             )
         } ?: LocalExifInfo()
     }.getOrDefault(LocalExifInfo())
@@ -1161,17 +1173,27 @@ class FolioRepository private constructor(private val appContext: Context) {
                             }
                         }
                     }
-                    val warmLimit = when (val maxPhotos = settings.maxCachedPhotos) {
-                        0 -> 120
-                        else -> maxPhotos.coerceAtMost(120)
-                    }
-                    val missingT0 = snapshotAssets
-                        .filter { it.localPath.isNullOrBlank() && !vaultManager.tier0File(it.sha256).exists() }
-                        .take(warmLimit)
-                    for (a in missingT0) {
-                        val bytes = syncClient.downloadTier0(activeHubUrl, a.sha256)
-                        if (bytes != null && bytes.isNotEmpty()) {
-                            runCatching { vaultManager.tier0File(a.sha256).writeBytes(bytes) }
+                    if (settings.keepLocalThumbnails) {
+                        val warmLimit = when (val maxPhotos = settings.maxCachedPhotos) {
+                            0 -> 250
+                            else -> maxPhotos.coerceAtMost(250)
+                        }
+                        val missingT0 = snapshotAssets
+                            .filter { !vaultManager.tier0File(it.sha256).exists() }
+                            .take(warmLimit)
+                        for (a in missingT0) {
+                            val bytes = if (!a.localPath.isNullOrBlank()) {
+                                vaultManager.readLocalPathBytes(a.localPath)
+                            } else {
+                                syncClient.downloadTier0(activeHubUrl, a.sha256)
+                            }
+                            if (bytes != null && bytes.isNotEmpty()) {
+                                vaultManager.saveCompressedThumbnail(
+                                    sha256 = a.sha256,
+                                    rawBytes = bytes,
+                                    compression = settings.thumbCompression,
+                                )
+                            }
                         }
                     }
                     if (settings.autoCacheFavorites) {
