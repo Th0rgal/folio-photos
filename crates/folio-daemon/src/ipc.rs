@@ -548,6 +548,77 @@ async fn dispatch(req: RpcRequest, ctx: &DaemonCtx) -> RpcResponse {
             RpcResponse::ok(serde_json::json!({ "copied_bytes": jpeg.len() }))
         }
 
+        "export_photo" => {
+            let Some(sha) = req.params.get("sha").and_then(|v| v.as_str()) else {
+                return RpcResponse::err("missing params.sha");
+            };
+            let Some(dest_path) = req.params.get("dest_path").and_then(|v| v.as_str()) else {
+                return RpcResponse::err("missing params.dest_path");
+            };
+            let (asset, edit) = {
+                let Ok(cat) = ctx.catalog.lock() else {
+                    return RpcResponse::err("catalog lock poisoned");
+                };
+                let Some(a) = cat.get_asset(sha).ok().flatten() else {
+                    return RpcResponse::err("asset not found");
+                };
+                let e = cat.load_edit_state(sha).unwrap_or_default();
+                (a, e)
+            };
+            let Some(raw) = ctx
+                .store
+                .load_original_bytes(&asset, ctx.b2.as_ref())
+                .or_else(|| ctx.store.load_tier1_bytes(&asset.sha256, ctx.b2.as_ref()))
+            else {
+                return RpcResponse::err("photo bytes unavailable locally or in B2");
+            };
+            let has_edits = (edit.rotate_cw % 360) != 0 || edit.crop.is_some();
+            let out_bytes = if has_edits {
+                match materialize_edited_jpeg(&raw, &edit, None) {
+                    Ok(j) => j,
+                    Err(_) => raw,
+                }
+            } else {
+                raw
+            };
+            let dest = std::path::Path::new(dest_path);
+            if let Some(parent) = dest.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            match std::fs::write(dest, &out_bytes) {
+                Ok(()) => RpcResponse::ok(serde_json::json!({
+                    "path": dest_path,
+                    "bytes": out_bytes.len()
+                })),
+                Err(e) => RpcResponse::err(format!("failed to write {dest_path}: {e}")),
+            }
+        }
+
+        "set_hidden" => {
+            let Some(sha) = req.params.get("sha").and_then(|v| v.as_str()) else {
+                return RpcResponse::err("missing params.sha");
+            };
+            let hidden = req
+                .params
+                .get("hidden")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let op = {
+                let Ok(mut clock) = ctx.clock.lock() else {
+                    return RpcResponse::err("clock lock poisoned");
+                };
+                SyncOp {
+                    hlc: clock.tick(),
+                    asset: sha.to_string(),
+                    kind: OpKind::SetHidden { value: hidden },
+                }
+            };
+            if let Ok(cat) = ctx.catalog.lock() {
+                let _ = cat.apply_ops(&[op]);
+            }
+            RpcResponse::ok(serde_json::json!({ "sha": sha, "hidden": hidden }))
+        }
+
         "sync_now" => {
             let res = sync_all(
                 ctx.catalog.clone(),

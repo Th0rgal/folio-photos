@@ -178,11 +178,18 @@ theorem toggleTheme_involution (s : FolioState) :
   | mk theme =>
     cases theme <;> simp [reduce]
 
+theorem escape_closes_context_menu_first (s : FolioState)
+    (hm : s.contextMenu.isSome = true) :
+    (reduce s .escape).contextMenu = none ∧
+    (reduce s .escape).viewerSha = s.viewerSha := by
+  simp [reduce, hm]
+
 theorem escape_closes_palette_first (s : FolioState)
+    (hm : s.contextMenu = none)
     (ht : s.tagPromptOpen = false) (hp : s.paletteOpen = true) :
     (reduce s .escape).paletteOpen = false ∧
     (reduce s .escape).viewerSha = s.viewerSha := by
-  simp [reduce, ht, hp]
+  simp [reduce, hm, ht, hp]
 
 theorem effectiveDims_positive (t : PhotoTile) :
     (t.effectiveDims).1 > 0 ∧ (t.effectiveDims).2 > 0 := by
@@ -198,11 +205,12 @@ theorem effectiveDims_positive (t : PhotoTile) :
       simp <;> omega
 
 theorem escape_closes_info_before_viewer (s : FolioState)
+    (hm : s.contextMenu = none)
     (ht : s.tagPromptOpen = false) (hp : s.paletteOpen = false)
     (hc : s.cropActive = false) (hv : s.viewerSha.isSome = true) (hi : s.inspectorOpen = true) :
     (reduce s .escape).inspectorOpen = false ∧
     (reduce s .escape).viewerSha = s.viewerSha := by
-  simp [reduce, ht, hp, hc, hv, hi]
+  simp [reduce, hm, ht, hp, hc, hv, hi]
 
 theorem lru_touchOrInsert_bounded (lru : ImageLruSpec) (key : String)
     (hcap : lru.entries.length ≤ max 1 lru.maxSlots) :

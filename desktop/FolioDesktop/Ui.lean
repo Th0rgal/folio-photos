@@ -98,6 +98,16 @@ def idCropSave : EntityId := 85
 def idGridScroll : EntityId := 90
 def idPaletteBackdrop : EntityId := 91
 def idTagBackdrop : EntityId := 92
+def idCtxBackdrop : EntityId := 93
+
+-- Right-click context menu items
+def idCtxOpenFolder : EntityId := 110
+def idCtxSaveAs : EntityId := 111
+def idCtxCopyImage : EntityId := 112
+def idCtxCopyPath : EntityId := 113
+def idCtxFavorite : EntityId := 114
+def idCtxRotateCw : EntityId := 115
+def idCtxTrash : EntityId := 116
 
 -- Indexed dynamic ranges
 def idRecipeBase : EntityId := 200        -- up to 249
@@ -937,6 +947,46 @@ def buildFrame (rt : Runtime.RuntimeState FolioState) (fonts : ExtraFonts)
         chipX := chipX + cw + 8
         qIdx := qIdx + 1
 
+    if let some cm := st.contextMenu then
+      let targetTile := st.tiles.find? (fun t => t.sha256 == cm.sha)
+      let isFav := targetTile.map (·.favorite) |>.getD false
+      b := pushHit b idCtxBackdrop 0 0 vw vh
+      let mw : Int := 224
+      let mh : Int := 252
+      let mx := clampInt 10 (max 10 (vw - mw - 10)) cm.x
+      let my := clampInt 10 (max 10 (vh - mh - 10)) cm.y
+      b := pushDarkroomGlass b mx my mw mh 0x16161AF2 0xFFFFFF26 12
+      let mut cy := my + 8
+      let drawCtxRow (b0 : Builder) (eid : EntityId) (y : Int) (lbl : String) (shortcut : String) (fg : Color) : IO Builder := do
+        let mut b1 := b0
+        if hov == some eid then
+          b1 := pushQuad b1 (mx + 6) y (mw - 12) 30 0xFFFFFF18 7
+        b1 := pushHit b1 eid (mx + 6) y (mw - 12) 30
+        b1 ← drawText b1 rt.primaryFont 12 (mx + 14) (y + 19) fg lbl
+        if !shortcut.isEmpty then
+          let scW : Int := (shortcut.length : Int) * 7 + 8
+          b1 ← drawText b1 rt.monoFont 10 (mx + mw - scW - 10) (y + 19) 0x9A9A98FF shortcut
+        return b1
+      b ← drawCtxRow b idCtxOpenFolder cy "Open in Folder" "" 0xF0EFEAFF
+      cy := cy + 32
+      b ← drawCtxRow b idCtxSaveAs cy "Save As..." "" 0xF0EFEAFF
+      cy := cy + 34
+      b := pushQuad b (mx + 10) cy (mw - 20) 1 0xFFFFFF16 0
+      cy := cy + 6
+      b ← drawCtxRow b idCtxCopyImage cy "Copy Image" "Cmd+C" 0xF0EFEAFF
+      cy := cy + 32
+      b ← drawCtxRow b idCtxCopyPath cy "Copy File Path" "" 0xF0EFEAFF
+      cy := cy + 34
+      b := pushQuad b (mx + 10) cy (mw - 20) 1 0xFFFFFF16 0
+      cy := cy + 6
+      b ← drawCtxRow b idCtxFavorite cy (if isFav then "Unfavorite" else "Favorite") "F" (if isFav then 0xEF7F8BFF else 0xF0EFEAFF)
+      cy := cy + 32
+      b ← drawCtxRow b idCtxRotateCw cy "Rotate 90°" "R" 0xF0EFEAFF
+      cy := cy + 34
+      b := pushQuad b (mx + 10) cy (mw - 20) 1 0xFFFFFF16 0
+      cy := cy + 6
+      b ← drawCtxRow b idCtxTrash cy "Move to Trash" "" 0xE55B5BFF
+
     return {
       view := (b.ac, drBg, b.prims, b.hits.toList, b.focus.toList)
       scrollRegions := []
@@ -1307,6 +1357,52 @@ def buildFrame (rt : Runtime.RuntimeState FolioState) (fonts : ExtraFonts)
           b ← drawText b rt.monoFont 10 (px0 + pw - scEst - 16) (ay + 19) pal.fgSubtle shortcut
         ay := ay + 31
       idx := idx + 1
+
+  -- ===========================================================================
+  -- 5. RIGHT-CLICK CONTEXT MENU OVERLAY (Grid)
+  -- ===========================================================================
+  if let some cm := st.contextMenu then
+    let targetTile := st.tiles.find? (fun t => t.sha256 == cm.sha)
+    let isFav := targetTile.map (·.favorite) |>.getD false
+    b := pushHit b idCtxBackdrop 0 0 vw vh
+    let mw : Int := 224
+    let mh : Int := 252
+    let mx := clampInt 10 (max 10 (vw - mw - 10)) cm.x
+    let my := clampInt 10 (max 10 (vh - mh - 10)) cm.y
+    let menuBg : Color := if st.theme == .dark then 0x1A1A1DF4 else 0xFBFAF6F6
+    let menuBorder : Color := if st.theme == .dark then 0xFFFFFF22 else 0x17161422
+    let menuHov : Color := if st.theme == .dark then 0xFFFFFF16 else 0x17161412
+    b := pushQuad b mx my mw mh menuBg 12 1 menuBorder
+    let mut cy := my + 8
+    let drawCtxRow (b0 : Builder) (eid : EntityId) (y : Int) (lbl : String) (shortcut : String) (fg : Color) : IO Builder := do
+      let mut b1 := b0
+      if hov == some eid then
+        b1 := pushQuad b1 (mx + 6) y (mw - 12) 30 menuHov 7
+      b1 := pushHit b1 eid (mx + 6) y (mw - 12) 30
+      b1 ← drawText b1 rt.primaryFont 12 (mx + 14) (y + 19) fg lbl
+      if !shortcut.isEmpty then
+        let scW : Int := (shortcut.length : Int) * 7 + 8
+        b1 ← drawText b1 rt.monoFont 10 (mx + mw - scW - 10) (y + 19) pal.fgSubtle shortcut
+      return b1
+    b ← drawCtxRow b idCtxOpenFolder cy "Open in Folder" "" pal.fgStrong
+    cy := cy + 32
+    b ← drawCtxRow b idCtxSaveAs cy "Save As..." "" pal.fgStrong
+    cy := cy + 34
+    b := pushQuad b (mx + 10) cy (mw - 20) 1 pal.border 0
+    cy := cy + 6
+    b ← drawCtxRow b idCtxCopyImage cy "Copy Image" "Cmd+C" pal.fgStrong
+    cy := cy + 32
+    b ← drawCtxRow b idCtxCopyPath cy "Copy File Path" "" pal.fgStrong
+    cy := cy + 34
+    b := pushQuad b (mx + 10) cy (mw - 20) 1 pal.border 0
+    cy := cy + 6
+    b ← drawCtxRow b idCtxFavorite cy (if isFav then "Unfavorite" else "Favorite") "F" (if isFav then 0xEF7F8BFF else pal.fgStrong)
+    cy := cy + 32
+    b ← drawCtxRow b idCtxRotateCw cy "Rotate 90°" "R" pal.fgStrong
+    cy := cy + 34
+    b := pushQuad b (mx + 10) cy (mw - 20) 1 pal.border 0
+    cy := cy + 6
+    b ← drawCtxRow b idCtxTrash cy "Move to Trash" "" pal.bad
 
   return {
     view := (b.ac, clearCol, b.prims, b.hits.toList, b.focus.toList)

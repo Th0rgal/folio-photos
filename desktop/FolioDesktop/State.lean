@@ -391,6 +391,12 @@ def computeLightboxGeom (vw vh : Int) (_inspectorOpen cropActive : Bool)
   let imgY : Int := (vh - drawH) / 2 + panY
   { stageW, inspW, baseW, baseH, drawW, drawH, maxPanX, maxPanY, panX, panY, imgX, imgY }
 
+structure ContextMenuState where
+  sha : String
+  x : Int
+  y : Int
+  deriving DecidableEq, Repr, Inhabited
+
 structure FolioState where
   theme : ThemeMode := .dark
   sidebarHidden : Bool := false
@@ -399,6 +405,7 @@ structure FolioState where
   activeTag : String := ""
   activeRecipe : String := ""
   searchQuery : String := ""
+  contextMenu : Option ContextMenuState := none
   viewerSha : Option String := none
   viewerZoomPct : Nat := 100
   viewerPanX : Int := 0
@@ -713,7 +720,9 @@ def reduce (s : FolioState) (act : FolioAction) : FolioState :=
     let clampedNat : Nat := if next < 0 then 0 else next.toNat
     { s with rowHeightPx := clampRowHeight clampedNat }
   | .escape =>
-    if s.tagPromptOpen then
+    if s.contextMenu.isSome then
+      { s with contextMenu := none }
+    else if s.tagPromptOpen then
       { s with tagPromptOpen := false, tagDraft := "" }
     else if s.paletteOpen then
       { s with paletteOpen := false, paletteQuery := "" }

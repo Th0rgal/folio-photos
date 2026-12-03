@@ -583,6 +583,130 @@ def rpcCopyToClipboard (sha : String) : IO (Except String Nat) := do
   | .error e => return .error e
   | .ok res => return .ok (res.getNat "copied_bytes" 0)
 
+def rpcSetHidden (sha : String) (hidden : Bool := true) : IO (Except String Bool) := do
+  let params := s!"\{\"sha\":{jsonQuote sha},\"hidden\":{if hidden then "true" else "false"}}"
+  match ← runRpcRaw "set_hidden" params with
+  | .error e => return .error e
+  | .ok _ => return .ok hidden
+
+private def fileExists (path : String) : IO Bool := do
+  if path.isEmpty then return false
+  try
+    return (← System.FilePath.pathExists ⟨path⟩)
+  catch _ =>
+    return false
+
+private def parentDirOf (path : String) : String :=
+  let p : System.FilePath := ⟨path⟩
+  match p.parent with
+  | some d => d.toString
+  | none => "."
+
+private def homeDir : IO String := do
+  return (← IO.getEnv "HOME").getD "/home/thomas"
+
+private def hubBaseUrl : IO String := do
+  match ← IO.getEnv "FOLIO_HUB_URL" with
+  | some u =>
+    let clean := u.trimAscii.toString
+    if clean.isEmpty then return "http://10.88.50.30:8742" else return clean
+  | none => return "http://10.88.50.30:8742"
+
+def exportPhotoToPath (tile : PhotoTile) (destPath : String) : IO (Except String String) := do
+  let params := s!"\{\"sha\":{jsonQuote tile.sha256},\"dest_path\":{jsonQuote destPath}}"
+  match ← runRpcRaw "export_photo" params with
+  | .ok _ => return .ok destPath
+  | .error _ =>
+    -- Fallback if running an older daemon binary: copy localPath or fetch from hub directly
+    if (← fileExists tile.localPath) then
+      let out ← IO.Process.output { cmd := "cp", args := #["-f", tile.localPath, destPath] }
+      if out.exitCode == 0 then return .ok destPath
+      else return .error s!"cp failed: {out.stderr.trimAscii}"
+    let base ← hubBaseUrl
+    let origUrl := s!"{base}/v1/original/{tile.sha256}"
+    let out1 ← IO.Process.output { cmd := "curl", args := #["-fsSL", "--max-time", "30", "-o", destPath, origUrl] }
+    if out1.exitCode == 0 then return .ok destPath
+    let t1Url := s!"{base}/v1/deriv/t1/{tile.sha256}"
+    let out2 ← IO.Process.output { cmd := "curl", args := #["-fsSL", "--max-time", "20", "-o", destPath, t1Url] }
+    if out2.exitCode == 0 then return .ok destPath
+    return .error "Photo file unavailable locally or from hub"
+
+def openInFolder (tile : PhotoTile) : IO (Except String String) := do
+  let targetPath ←
+    if (← fileExists tile.localPath) then
+      pure tile.localPath
+    else
+      let home ← homeDir
+      let expDir := s!"{home}/Pictures/Folio Exports"
+      let _ ← IO.Process.output { cmd := "mkdir", args := #["-p", expDir] }
+      let ext := if tile.ext.isEmpty then "jpg" else tile.ext
+      let dest := s!"{expDir}/{tile.stem}.{ext}"
+      match ← exportPhotoToPath tile dest with
+      | .ok p => pure p
+      | .error e => return .error e
+  -- Try standard FreeDesktop ShowItems D-Bus call first (highlights the exact file)
+  let fileUri := s!"file://{targetPath}"
+  let dbusRes ← IO.Process.output {
+    cmd := "dbus-send"
+    args := #[
+      "--session", "--dest=org.freedesktop.FileManager1", "--type=method_call",
+      "/org/freedesktop/FileManager1", "org.freedesktop.FileManager1.ShowItems",
+      s!"array:string:{fileUri}", "string:"
+    ]
+  }
+  if dbusRes.exitCode == 0 then
+    return .ok s!"Opened {tile.stem} in folder"
+  -- Fallback to xdg-open on parent directory
+  let dir := parentDirOf targetPath
+  let _ ← IO.Process.spawn { cmd := "xdg-open", args := #[dir] }
+  return .ok s!"Opened folder {dir}"
+
+def savePhotoAs (tile : PhotoTile) : IO (Except String String) := do
+  let home ← homeDir
+  let ext := if tile.ext.isEmpty then "jpg" else tile.ext
+  let defaultDest := s!"{home}/Downloads/{tile.stem}.{ext}"
+  -- Use native zenity save dialog when available
+  let chosen ← do
+    try
+      let z ← IO.Process.output {
+        cmd := "zenity"
+        args := #[
+          "--file-selection", "--save", "--confirm-overwrite",
+          s!"--title=Save {tile.stem}.{ext}",
+          s!"--filename={defaultDest}"
+        ]
+      }
+      if z.exitCode == 0 then
+        let p := z.stdout.trimAscii.toString
+        if p.isEmpty then pure none else pure (some p)
+      else
+        -- User cancelled dialog (exit code 1)
+        return .ok "Save cancelled"
+    catch _ =>
+      let _ ← IO.Process.output { cmd := "mkdir", args := #["-p", s!"{home}/Downloads"] }
+      pure (some defaultDest)
+  match chosen with
+  | none => return .ok "Save cancelled"
+  | some dest =>
+    match ← exportPhotoToPath tile dest with
+    | .ok p => return .ok s!"Saved to {p}"
+    | .error e => return .error e
+
+def copyTextToClipboard (txt : String) : IO (Except String String) := do
+  try
+    let child ← IO.Process.spawn {
+      cmd := "wl-copy"
+      args := #[]
+      stdin := .piped
+    }
+    child.stdin.putStr txt
+    child.stdin.flush
+    let (_, child) ← child.takeStdin
+    let _ ← child.wait
+    return .ok "Copied to clipboard"
+  catch e =>
+    return .error s!"wl-copy failed: {e}"
+
 def rpcSyncNow : IO (Except String String) := do
   match ← runRpcRaw "sync_now" "{}" with
   | .error e => return .error e

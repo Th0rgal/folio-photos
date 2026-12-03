@@ -296,6 +296,10 @@ inductive BgCommand where
   | setEdit (sha : String) (rotateCw : Nat) (crop : Option CropBox)
   | addTag (sha : String) (tag : String)
   | copyClipboard (sha : String)
+  | openInFolder (tile : PhotoTile)
+  | saveAs (tile : PhotoTile)
+  | copyText (txt : String)
+  | setHidden (sha : String) (hidden : Bool)
   | syncNow
   deriving Repr
 
@@ -380,6 +384,22 @@ private def spawnCommand (cmd : BgCommand) (qRef : IO.Ref (Array BgUpdate))
       match ← rpcCopyToClipboard sha with
       | .ok bytes => pushUpdate qRef notify (.message s!"Copied edited JPEG to clipboard ({Ui.formatBytes bytes})")
       | .error err => pushUpdate qRef notify (.message s!"Copy: {err}")
+    | .openInFolder tile =>
+      match ← openInFolder tile with
+      | .ok msg => pushUpdate qRef notify (.message msg)
+      | .error err => pushUpdate qRef notify (.message s!"Open folder: {err}")
+    | .saveAs tile =>
+      match ← savePhotoAs tile with
+      | .ok msg => pushUpdate qRef notify (.message msg)
+      | .error err => pushUpdate qRef notify (.message s!"Save As: {err}")
+    | .copyText txt =>
+      match ← copyTextToClipboard txt with
+      | .ok msg => pushUpdate qRef notify (.message msg)
+      | .error err => pushUpdate qRef notify (.message err)
+    | .setHidden sha hidden =>
+      match ← rpcSetHidden sha hidden with
+      | .ok _ => pushUpdate qRef notify (.message (if hidden then "Moved photo to Trash (30d)" else "Restored photo"))
+      | .error err => pushUpdate qRef notify (.message s!"Trash: {err}")
     | .syncNow =>
       pushUpdate qRef notify (.syncBusy true)
       match ← rpcSyncNow with
@@ -627,6 +647,49 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
       onlyUi (reduce st .togglePalette)
     else if eid == Ui.idBtnFocus then
       onlyUi (reduce st .toggleSidebar)
+    else if eid == Ui.idCtxBackdrop then
+      onlyUi { st with contextMenu := none }
+    else if eid == Ui.idCtxOpenFolder then
+      match st.contextMenu.bind (fun cm => findTileBySha st.tiles cm.sha) with
+      | some tile => withCmd { st with contextMenu := none, statusMessage := s!"Opening {tile.stem} in folder..." } (.openInFolder tile)
+      | none => onlyUi { st with contextMenu := none }
+    else if eid == Ui.idCtxSaveAs then
+      match st.contextMenu.bind (fun cm => findTileBySha st.tiles cm.sha) with
+      | some tile => withCmd { st with contextMenu := none, statusMessage := s!"Saving {tile.stem}..." } (.saveAs tile)
+      | none => onlyUi { st with contextMenu := none }
+    else if eid == Ui.idCtxCopyImage then
+      match st.contextMenu with
+      | some cm => withCmd { st with contextMenu := none } (.copyClipboard cm.sha)
+      | none => onlyUi { st with contextMenu := none }
+    else if eid == Ui.idCtxCopyPath then
+      match st.contextMenu.bind (fun cm => findTileBySha st.tiles cm.sha) with
+      | some tile =>
+        let p := if !tile.localPath.isEmpty then tile.localPath else if !tile.b2OriginalKey.isEmpty then tile.b2OriginalKey else tile.stem
+        withCmd { st with contextMenu := none } (.copyText p)
+      | none => onlyUi { st with contextMenu := none }
+    else if eid == Ui.idCtxFavorite then
+      match st.contextMenu with
+      | some cm => doToggleFav { st with contextMenu := none } cm.sha
+      | none => onlyUi { st with contextMenu := none }
+    else if eid == Ui.idCtxRotateCw then
+      match st.contextMenu with
+      | some cm => doRotate { st with contextMenu := none } cm.sha true
+      | none => onlyUi { st with contextMenu := none }
+    else if eid == Ui.idCtxTrash then
+      match st.contextMenu with
+      | some cm =>
+        let nextTiles := st.tiles.filter (fun t => t.sha256 != cm.sha)
+        let closeViewer := st.viewerSha == some cm.sha
+        let nextUi : FolioState := {
+          st with
+          contextMenu := none
+          tiles := nextTiles
+          viewerSha := if closeViewer then none else st.viewerSha
+          viewerTexId := if closeViewer then none else st.viewerTexId
+          statusMessage := "Moved photo to Trash (30d)"
+        }
+        withCmd nextUi (.setHidden cm.sha true)
+      | none => onlyUi { st with contextMenu := none }
     else if eid == Ui.idBtnTheme then
       onlyUi (reduce st .toggleTheme)
     else if eid == Ui.idBtnSync || eid == Ui.idBtnSyncNowBig then
@@ -836,7 +899,24 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
     onlyUi { st with scrollYSub := off }
 
   | .pointerButton x y btn down =>
-    if btn == 0x110 && st.viewerSha.isSome && !st.paletteOpen && !st.tagPromptOpen then
+    if btn == 0x111 && down && !st.paletteOpen && !st.tagPromptOpen then
+      -- Right-click: open Monolith context menu on the active lightbox photo or hovered grid tile
+      let lx : Int := x / (subPerPx : Int)
+      let ly : Int := y / (subPerPx : Int)
+      let targetSha? : Option String :=
+        match st.viewerSha with
+        | some sha => some sha
+        | none =>
+          match hitTest rt.hitRegions x y with
+          | some eid =>
+            if eid >= Ui.idTileBase && eid < Ui.idTileBase + 200000 then
+              m.gridHitShas[eid - Ui.idTileBase]?
+            else none
+          | none => none
+      match targetSha? with
+      | some sha => onlyUi { st with contextMenu := some { sha := sha, x := lx, y := ly } }
+      | none => onlyUi { st with contextMenu := none }
+    else if btn == 0x110 && st.viewerSha.isSome && !st.paletteOpen && !st.tagPromptOpen then
       let lx : Int := x / (subPerPx : Int)
       let ly : Int := y / (subPerPx : Int)
       let (_, vh) := currentViewportLogical rt
