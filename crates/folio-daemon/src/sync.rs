@@ -167,8 +167,8 @@ pub async fn sync_all(
                     .unwrap_or(200);
                 let missing_shas: Vec<String> = {
                     let cat = catalog.lock().map_err(|_| "catalog lock poisoned")?;
-                    cat.list_assets(&folio_core::AssetFilter {
-                        limit: Some(10_000),
+                    cat.list_assets(&folio_core::CatalogFilter {
+                        limit: 10_000,
                         ..Default::default()
                     })
                     .unwrap_or_default()
