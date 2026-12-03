@@ -1,8 +1,9 @@
 package md.th0rgal.foliophotos.ui.components
 
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
@@ -15,6 +16,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CloudDone
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FavoriteBorder
@@ -29,8 +31,10 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -337,6 +341,7 @@ fun SourceFilterPill(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun PhotoGridTile(
     asset: PhotoAsset,
@@ -344,9 +349,13 @@ fun PhotoGridTile(
     alreadyMaterialized: Boolean,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
+    selectionMode: Boolean = false,
+    selected: Boolean = false,
+    onLongClick: (() -> Unit)? = null,
 ) {
     val c = FolioThemeTokens.colors
     val context = LocalContext.current
+    val haptics = LocalHapticFeedback.current
     val rot = if (alreadyMaterialized) 0f else asset.rotateCw.toFloat()
     val request = remember(asset.sha256, asset.editSignature, imageModel) {
         val cacheKey = "t320_${asset.sha256}_${asset.editSignature}"
@@ -367,21 +376,47 @@ fun PhotoGridTile(
             .aspectRatio(1f)
             .clip(RoundedCornerShape(6.dp))
             .background(c.elevated)
-            .border(0.5.dp, c.hairline, RoundedCornerShape(6.dp))
-            .clickable(onClick = onClick),
+            .border(
+                width = if (selected) 2.dp else 0.5.dp,
+                color = if (selected) c.blue else c.hairline,
+                shape = RoundedCornerShape(6.dp),
+            )
+            .combinedClickable(
+                onClick = onClick,
+                onLongClick = if (onLongClick != null) {
+                    {
+                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                        onLongClick()
+                    }
+                } else null,
+            ),
     ) {
         AsyncImage(
             model = request,
             contentDescription = asset.filename,
             contentScale = ContentScale.Crop,
-            modifier = if (rot == 0f) {
+            modifier = if (rot == 0f && !selected) {
                 Modifier.fillMaxSize()
             } else {
                 Modifier
                     .fillMaxSize()
-                    .graphicsLayer { rotationZ = rot }
+                    .graphicsLayer {
+                        rotationZ = rot
+                        if (selected) {
+                            scaleX = 0.92f
+                            scaleY = 0.92f
+                        }
+                    }
             },
         )
+
+        if (selected) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(c.blue.copy(alpha = 0.14f)),
+            )
+        }
 
         // Subtle frosted top-left heart badge when liked
         if (asset.favorite) {
@@ -401,6 +436,33 @@ fun PhotoGridTile(
                     tint = MonolithHeartRose,
                     modifier = Modifier.size(11.dp),
                 )
+            }
+        }
+
+        // iOS-style selection indicator badge in top-right when in select mode
+        if (selectionMode) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(6.dp)
+                    .size(22.dp)
+                    .clip(CircleShape)
+                    .background(if (selected) c.blue else Color(0xFF141414).copy(alpha = 0.45f))
+                    .border(
+                        width = if (selected) 1.5.dp else 1.dp,
+                        color = if (selected) Color.White else Color.White.copy(alpha = 0.72f),
+                        shape = CircleShape,
+                    ),
+                contentAlignment = Alignment.Center,
+            ) {
+                if (selected) {
+                    Icon(
+                        imageVector = Icons.Rounded.Check,
+                        contentDescription = "Selected",
+                        tint = Color.White,
+                        modifier = Modifier.size(14.dp),
+                    )
+                }
             }
         }
 

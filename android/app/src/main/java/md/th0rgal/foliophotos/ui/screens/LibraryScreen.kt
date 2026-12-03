@@ -1,12 +1,19 @@
 package md.th0rgal.foliophotos.ui.screens
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -14,10 +21,12 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -25,6 +34,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
@@ -37,6 +47,7 @@ import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Collections
 import androidx.compose.material.icons.rounded.CloudOff
+import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.FavoriteBorder
 import androidx.compose.material.icons.rounded.PhotoCamera
 import androidx.compose.material.icons.rounded.PhotoLibrary
@@ -48,28 +59,43 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.Coil
 import coil.request.ImageRequest
 import coil.size.Precision
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlin.math.roundToInt
 import md.th0rgal.foliophotos.data.FolioRepository
 import md.th0rgal.foliophotos.data.HubHealth
 import md.th0rgal.foliophotos.data.LibraryFilter
@@ -108,6 +134,21 @@ fun LibraryScreen(
     var activeRecipe by remember(favoritesMode) { mutableStateOf<String?>(null) }
     var searchExpanded by remember(favoritesMode) { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
+    var selectedShas by remember(favoritesMode) { mutableStateOf<Set<String>>(emptySet()) }
+    val selectionMode = selectedShas.isNotEmpty()
+
+    BackHandler(enabled = selectionMode) {
+        selectedShas = emptySet()
+    }
+
+    // Automatically ensure liked/favorited photos are downloaded and pinned locally offline
+    LaunchedEffect(assets) {
+        for (a in assets) {
+            if (a.favorite && !a.isPinnedOffline) {
+                repo.ensureFavoriteCached(a.sha256)
+            }
+        }
+    }
 
     val fujiRecipes = remember(assets) {
         assets.asSequence()
@@ -159,6 +200,15 @@ fun LibraryScreen(
     }
     val orderedVisibleAssets = remember(groupedByMonth) {
         groupedByMonth.flatMap { it.value }
+    }
+    // Flat index -> monthKey lookup matching LazyVerticalGrid item indices (1 header + N photos per group)
+    val gridItemMonthKeys = remember(groupedByMonth) {
+        ArrayList<String>(orderedVisibleAssets.size + groupedByMonth.size).apply {
+            for ((monthKey, monthAssets) in groupedByMonth) {
+                add(monthKey)
+                repeat(monthAssets.size) { add(monthKey) }
+            }
+        }
     }
     val indexBySha = remember(orderedVisibleAssets) {
         HashMap<String, Int>(orderedVisibleAssets.size * 2).apply {
@@ -233,74 +283,121 @@ fun LibraryScreen(
         Column(
             modifier = Modifier.fillMaxSize(),
         ) {
-        // Calm top header: Michelangelus title + search toggle circle + quiet status pill
+        // Calm top header (switches cleanly to Selection Bar when long-pressing a photo)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(start = 18.dp, end = 18.dp, top = 14.dp, bottom = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text(
-                text = if (favoritesMode) "Favorites" else "Library",
-                fontFamily = FolioDisplaySerif,
-                fontSize = 30.sp,
-                fontWeight = FontWeight.Normal,
-                color = c.ink,
-            )
-            Spacer(modifier = Modifier.weight(1f))
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                FrostedCircleButton(
-                    hazeState = null,
-                    icon = if (searchExpanded) Icons.Rounded.Close else Icons.Rounded.Search,
-                    contentDescription = if (searchExpanded) "Close search" else "Search",
-                    size = 34.dp,
-                    iconSize = 17.dp,
-                    darkGlass = c.isDark,
-                    tint = if (searchExpanded || searchQuery.isNotEmpty()) c.ink else c.muted,
-                    onClick = {
-                        if (searchExpanded) {
-                            searchExpanded = false
-                            searchQuery = ""
-                        } else {
-                            searchExpanded = true
-                        }
-                    },
+            if (selectionMode) {
+                Text(
+                    text = "${selectedShas.size} selected",
+                    fontFamily = FolioDisplaySerif,
+                    fontSize = 26.sp,
+                    fontWeight = FontWeight.Normal,
+                    color = c.ink,
                 )
-
-                FrostedGlassPill(
-                    hazeState = null,
-                    cornerRadius = 999.dp,
-                    darkGlass = c.isDark,
-                    modifier = Modifier.orbPressClickable(onClick = onOpenVaultTab),
+                Spacer(modifier = Modifier.weight(1f))
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 11.dp, vertical = 7.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    val allSelected = orderedVisibleAssets.isNotEmpty() && selectedShas.size == orderedVisibleAssets.size
+                    FrostedGlassPill(
+                        hazeState = null,
+                        cornerRadius = 999.dp,
+                        darkGlass = c.isDark,
+                        modifier = Modifier.orbPressClickable {
+                            selectedShas = if (allSelected) {
+                                emptySet()
+                            } else {
+                                orderedVisibleAssets.mapTo(LinkedHashSet()) { it.sha256 }
+                            }
+                        },
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .size(6.dp)
-                                .clip(CircleShape)
-                                .background(
-                                    when {
-                                        isSyncing -> c.blue
-                                        hubHealth.ok -> c.green
-                                        else -> c.amber
-                                    },
-                                ),
-                        )
                         Text(
-                            text = if (isSyncing) "Syncing" else "${filtered.size}",
-                            style = folioMonoStyle(
-                                size = 10.5.sp,
-                                weight = FontWeight.Medium,
-                                color = c.secondary,
-                            ),
+                            text = if (allSelected) "None" else "All",
+                            style = folioMonoStyle(size = 11.sp, weight = FontWeight.Medium, color = c.ink),
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
                         )
+                    }
+                    FrostedGlassPill(
+                        hazeState = null,
+                        cornerRadius = 999.dp,
+                        darkGlass = c.isDark,
+                        modifier = Modifier.orbPressClickable { selectedShas = emptySet() },
+                    ) {
+                        Text(
+                            text = "Cancel",
+                            style = folioMonoStyle(size = 11.sp, weight = FontWeight.Medium, color = c.secondary),
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                        )
+                    }
+                }
+            } else {
+                Text(
+                    text = if (favoritesMode) "Favorites" else "Library",
+                    fontFamily = FolioDisplaySerif,
+                    fontSize = 30.sp,
+                    fontWeight = FontWeight.Normal,
+                    color = c.ink,
+                )
+                Spacer(modifier = Modifier.weight(1f))
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    FrostedCircleButton(
+                        hazeState = null,
+                        icon = if (searchExpanded) Icons.Rounded.Close else Icons.Rounded.Search,
+                        contentDescription = if (searchExpanded) "Close search" else "Search",
+                        size = 34.dp,
+                        iconSize = 17.dp,
+                        darkGlass = c.isDark,
+                        tint = if (searchExpanded || searchQuery.isNotEmpty()) c.ink else c.muted,
+                        onClick = {
+                            if (searchExpanded) {
+                                searchExpanded = false
+                                searchQuery = ""
+                            } else {
+                                searchExpanded = true
+                            }
+                        },
+                    )
+
+                    FrostedGlassPill(
+                        hazeState = null,
+                        cornerRadius = 999.dp,
+                        darkGlass = c.isDark,
+                        modifier = Modifier.orbPressClickable(onClick = onOpenVaultTab),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 11.dp, vertical = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(6.dp)
+                                    .clip(CircleShape)
+                                    .background(
+                                        when {
+                                            isSyncing -> c.blue
+                                            hubHealth.ok -> c.green
+                                            else -> c.amber
+                                        },
+                                    ),
+                            )
+                            Text(
+                                text = if (isSyncing) "Syncing" else "${filtered.size}",
+                                style = folioMonoStyle(
+                                    size = 10.5.sp,
+                                    weight = FontWeight.Medium,
+                                    color = c.secondary,
+                                ),
+                            )
+                        }
                     }
                 }
             }
@@ -426,74 +523,156 @@ fun LibraryScreen(
             Spacer(modifier = Modifier.height(8.dp))
         }
 
-        // Photo grid when non-empty (empty state is rendered in a fixed centered overlay below
-        // so "Library is empty" and "No favorites yet" share the exact same center & dimensions).
+        // Photo grid when non-empty (with iOS-style right-edge fast scrollbar)
         if (filtered.isNotEmpty()) {
-            LazyVerticalGrid(
-                columns = GridCells.Fixed(3),
-                state = gridState,
-                modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(
-                    start = 12.dp,
-                    end = 12.dp,
-                    top = 4.dp,
-                    bottom = bottomPadding,
-                ),
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
             ) {
-                groupedByMonth.forEach { (monthKey, monthAssets) ->
-                    item(
-                        key = "header_$monthKey",
-                        contentType = "header",
-                        span = { GridItemSpan(3) },
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(start = 6.dp, end = 6.dp, top = 14.dp, bottom = 7.dp),
-                            verticalAlignment = Alignment.Bottom,
-                            horizontalArrangement = Arrangement.SpaceBetween,
+                LazyVerticalGrid(
+                    columns = GridCells.Fixed(3),
+                    state = gridState,
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(
+                        start = 12.dp,
+                        end = 12.dp,
+                        top = 4.dp,
+                        bottom = if (selectionMode) bottomPadding + 68.dp else bottomPadding,
+                    ),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    groupedByMonth.forEach { (monthKey, monthAssets) ->
+                        item(
+                            key = "header_$monthKey",
+                            contentType = "header",
+                            span = { GridItemSpan(3) },
                         ) {
-                            Text(
-                                text = formatMonthHeader(monthKey),
-                                fontFamily = FolioDisplaySerif,
-                                fontSize = 19.sp,
-                                color = c.ink,
-                            )
-                            Text(
-                                text = "${monthAssets.size}",
-                                style = folioMonoStyle(size = 10.5.sp, color = c.muted),
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(start = 6.dp, end = 6.dp, top = 14.dp, bottom = 7.dp),
+                                verticalAlignment = Alignment.Bottom,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text(
+                                    text = formatMonthHeader(monthKey),
+                                    fontFamily = FolioDisplaySerif,
+                                    fontSize = 19.sp,
+                                    color = c.ink,
+                                )
+                                Text(
+                                    text = "${monthAssets.size}",
+                                    style = folioMonoStyle(size = 10.5.sp, color = c.muted),
+                                )
+                            }
+                        }
+
+                        items(
+                            items = monthAssets,
+                            key = { it.sha256 },
+                            contentType = { "photo" },
+                        ) { asset ->
+                            val resolved = thumbModels[asset.sha256]
+                            val model = resolved?.first ?: remember(asset.sha256, asset.pinnedLocalPath) {
+                                repo.resolveThumbnailModel(asset)
+                            }
+                            val alreadyBaked = resolved?.second ?: false
+                            val isSelected = asset.sha256 in selectedShas
+                            val handleClick = remember(asset.sha256, indexBySha, selectionMode, selectedShas) {
+                                {
+                                    if (selectionMode) {
+                                        selectedShas = if (asset.sha256 in selectedShas) {
+                                            selectedShas - asset.sha256
+                                        } else {
+                                            selectedShas + asset.sha256
+                                        }
+                                    } else {
+                                        val idx = indexBySha[asset.sha256] ?: 0
+                                        onOpenPhoto(orderedVisibleAssets, idx)
+                                    }
+                                }
+                            }
+                            val handleLongClick = remember(asset.sha256, selectedShas) {
+                                {
+                                    selectedShas = selectedShas + asset.sha256
+                                }
+                            }
+                            PhotoGridTile(
+                                asset = asset,
+                                imageModel = model,
+                                alreadyMaterialized = alreadyBaked,
+                                onClick = handleClick,
+                                selectionMode = selectionMode,
+                                selected = isSelected,
+                                onLongClick = handleLongClick,
                             )
                         }
                     }
+                }
 
-                    items(
-                        items = monthAssets,
-                        key = { it.sha256 },
-                        contentType = { "photo" },
-                    ) { asset ->
-                        val resolved = thumbModels[asset.sha256]
-                        val model = resolved?.first ?: remember(asset.sha256, asset.pinnedLocalPath) {
-                            repo.resolveThumbnailModel(asset)
-                        }
-                        val alreadyBaked = resolved?.second ?: false
-                        val openTile = remember(asset.sha256, indexBySha) {
-                            {
-                                val idx = indexBySha[asset.sha256] ?: 0
-                                onOpenPhoto(orderedVisibleAssets, idx)
+                // iOS Photos-style right-edge fast scrollbar (touch/long-press & drag to scrub rapidly)
+                if (gridItemMonthKeys.size > 18) {
+                    IosFastScrollbar(
+                        gridState = gridState,
+                        itemMonthKeys = gridItemMonthKeys,
+                        bottomPadding = if (selectionMode) bottomPadding + 68.dp else bottomPadding,
+                        modifier = Modifier.align(Alignment.CenterEnd),
+                    )
+                }
+            }
+        }
+        }
+
+        // Floating frosted batch-action dock in Select Mode (quick Delete)
+        AnimatedVisibility(
+            visible = selectionMode,
+            enter = fadeIn(tween(150)) + slideInVertically { it / 2 },
+            exit = fadeOut(tween(130)) + slideOutVertically { it / 2 },
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(bottom = bottomPadding + 10.dp),
+        ) {
+            FrostedGlassPill(
+                hazeState = null,
+                cornerRadius = 999.dp,
+                darkGlass = c.isDark,
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(Color(0xFFE05D5D).copy(alpha = if (c.isDark) 0.22f else 0.14f))
+                            .orbPressClickable {
+                                val toDelete = selectedShas.toList()
+                                selectedShas = emptySet()
+                                repo.deleteAssets(toDelete)
                             }
-                        }
-                        PhotoGridTile(
-                            asset = asset,
-                            imageModel = model,
-                            alreadyMaterialized = alreadyBaked,
-                            onClick = openTile,
+                            .padding(horizontal = 16.dp, vertical = 9.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.DeleteOutline,
+                            contentDescription = "Delete selected",
+                            tint = Color(0xFFE05D5D),
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Text(
+                            text = "Delete (${selectedShas.size})",
+                            fontFamily = FolioBodySans,
+                            fontSize = 13.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = Color(0xFFE05D5D),
                         )
                     }
                 }
             }
-        }
         }
 
         if (filtered.isEmpty()) {
@@ -629,6 +808,156 @@ private fun EmptyLibraryState(
                         .padding(horizontal = 10.dp, vertical = 4.dp),
                 )
             }
+        }
+    }
+}
+
+/**
+ * iOS Photos-style right-edge fast scrollbar:
+ * - Tracks current scroll position with a calm frosted pill thumb.
+ * - Touching / long-pressing and dragging along the right edge grabs the handle with haptic
+ *   feedback, expands the pill, shows a floating month label, and scrubs at 120 Hz.
+ */
+@Composable
+private fun IosFastScrollbar(
+    gridState: LazyGridState,
+    itemMonthKeys: List<String>,
+    bottomPadding: Dp,
+    modifier: Modifier = Modifier,
+) {
+    val c = FolioThemeTokens.colors
+    val scope = rememberCoroutineScope()
+    val haptics = LocalHapticFeedback.current
+    val density = LocalDensity.current
+
+    var isDragging by remember { mutableStateOf(false) }
+    var dragFraction by remember { mutableFloatStateOf(0f) }
+    var trackHeightPx by remember { mutableIntStateOf(1) }
+    var recentlyScrolled by remember { mutableStateOf(false) }
+
+    val totalItems = itemMonthKeys.size.coerceAtLeast(1)
+    val thumbHeightDp = 46.dp
+    val thumbHeightPx = with(density) { thumbHeightDp.toPx() }
+
+    LaunchedEffect(gridState.isScrollInProgress, isDragging) {
+        if (gridState.isScrollInProgress || isDragging) {
+            recentlyScrolled = true
+        } else {
+            delay(1400L)
+            recentlyScrolled = false
+        }
+    }
+
+    val scrollFraction by remember(totalItems) {
+        derivedStateOf {
+            val layout = gridState.layoutInfo
+            val visibleCount = layout.visibleItemsInfo.size.coerceAtLeast(1)
+            val maxFirst = (totalItems - visibleCount).coerceAtLeast(1)
+            (gridState.firstVisibleItemIndex.toFloat() / maxFirst.toFloat()).coerceIn(0f, 1f)
+        }
+    }
+
+    val activeFraction = if (isDragging) dragFraction else scrollFraction
+    val activeItemIdx = (activeFraction * (totalItems - 1)).roundToInt().coerceIn(0, totalItems - 1)
+    val activeMonthLabel = remember(activeItemIdx, itemMonthKeys) {
+        formatMonthHeader(itemMonthKeys.getOrElse(activeItemIdx) { "1970-01" })
+    }
+
+    val thumbAlpha by animateFloatAsState(
+        targetValue = when {
+            isDragging -> 1f
+            recentlyScrolled -> 0.85f
+            else -> 0.28f
+        },
+        animationSpec = tween(220),
+        label = "scrollbarAlpha",
+    )
+    val thumbWidth by animateDpAsState(
+        targetValue = if (isDragging) 6.dp else 3.5.dp,
+        animationSpec = tween(140),
+        label = "scrollbarWidth",
+    )
+
+    val usableTrackPx = (trackHeightPx - thumbHeightPx).coerceAtLeast(1f)
+    val thumbOffsetY = (activeFraction * usableTrackPx).roundToInt()
+
+    Box(
+        modifier = modifier
+            .fillMaxHeight()
+            .padding(top = 8.dp, bottom = bottomPadding + 8.dp),
+        contentAlignment = Alignment.TopEnd,
+    ) {
+        // Floating iOS-style month pill beside the thumb while scrubbing
+        AnimatedVisibility(
+            visible = isDragging,
+            enter = fadeIn(tween(110)),
+            exit = fadeOut(tween(150)),
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .padding(end = 26.dp)
+                .offset { IntOffset(0, (thumbOffsetY - 4).coerceAtLeast(0)) },
+        ) {
+            FrostedGlassPill(
+                hazeState = null,
+                cornerRadius = 999.dp,
+                darkGlass = c.isDark,
+            ) {
+                Text(
+                    text = activeMonthLabel,
+                    fontFamily = FolioBodySans,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = c.ink,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                )
+            }
+        }
+
+        // Right-edge interactive scrub track
+        Box(
+            modifier = Modifier
+                .fillMaxHeight()
+                .width(28.dp)
+                .onSizeChanged { trackHeightPx = it.height.coerceAtLeast(1) }
+                .pointerInput(totalItems) {
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = false)
+                        isDragging = true
+                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+
+                        fun scrubTo(yPx: Float) {
+                            val usable = (trackHeightPx - thumbHeightPx).coerceAtLeast(1f)
+                            val frac = ((yPx - thumbHeightPx / 2f) / usable).coerceIn(0f, 1f)
+                            dragFraction = frac
+                            val target = (frac * (totalItems - 1)).roundToInt().coerceIn(0, totalItems - 1)
+                            scope.launch { gridState.scrollToItem(target) }
+                        }
+
+                        scrubTo(down.position.y)
+                        down.consume()
+
+                        do {
+                            val event = awaitPointerEvent()
+                            val change = event.changes.firstOrNull { it.pressed } ?: break
+                            scrubTo(change.position.y)
+                            change.consume()
+                        } while (event.changes.any { it.pressed })
+
+                        isDragging = false
+                    }
+                },
+            contentAlignment = Alignment.TopEnd,
+        ) {
+            Box(
+                modifier = Modifier
+                    .padding(end = 3.dp)
+                    .offset { IntOffset(0, thumbOffsetY) }
+                    .width(thumbWidth)
+                    .height(thumbHeightDp)
+                    .alpha(thumbAlpha)
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(if (isDragging) c.ink else c.secondary),
+            )
         }
     }
 }

@@ -20,8 +20,8 @@ import java.util.concurrent.TimeUnit
 class FolioApplication : Application(), ImageLoaderFactory {
     override fun newImageLoader(): ImageLoader {
         val dispatcher = Dispatcher().apply {
-            maxRequests = 16
-            maxRequestsPerHost = 6
+            maxRequests = 24
+            maxRequestsPerHost = 8
         }
         val httpClient = OkHttpClient.Builder()
             .dispatcher(dispatcher)
@@ -35,13 +35,13 @@ class FolioApplication : Application(), ImageLoaderFactory {
             .okHttpClient(httpClient)
             .memoryCache {
                 MemoryCache.Builder(this)
-                    .maxSizePercent(0.30)
+                    .maxSizePercent(0.35)
                     .build()
             }
             .diskCache {
                 DiskCache.Builder()
                     .directory(cacheDir.resolve("coil_thumbs"))
-                    .maxSizeBytes(192L * 1024L * 1024L)
+                    .maxSizeBytes(512L * 1024L * 1024L)
                     .build()
             }
             .allowHardware(true)

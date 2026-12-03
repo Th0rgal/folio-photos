@@ -91,6 +91,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import coil.Coil
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import dev.chrisbanes.haze.HazeState
@@ -153,6 +154,8 @@ fun ViewerScreen(
 
     var chromeVisible by remember { mutableStateOf(true) }
     var isCurrentPageZoomed by remember { mutableStateOf(false) }
+    val dismissOffsetY = remember { Animatable(0f) }
+    var isDismissDragging by remember { mutableStateOf(false) }
 
     var cropMode by remember { mutableStateOf(false) }
     var draftRotate by remember(currentAsset.sha256, currentAsset.rotateCw) {
@@ -171,6 +174,30 @@ fun ViewerScreen(
 
     LaunchedEffect(currentAsset.sha256) {
         isCurrentPageZoomed = false
+    }
+
+    // Prefetch adjacent full-res viewer images into Coil RAM + 512MiB disk cache,
+    // and ensure liked/favorited photos are pinned locally offline.
+    LaunchedEffect(currentPage, assets) {
+        val loader = Coil.imageLoader(context)
+        val start = (currentPage - 2).coerceAtLeast(0)
+        val end = (currentPage + 3).coerceAtMost(assets.lastIndex)
+        for (i in start..end) {
+            val a = assets[i]
+            if (a.favorite && !a.isPinnedOffline) {
+                repo.ensureFavoriteCached(a.sha256)
+            }
+            if (i == currentPage) continue
+            val m = repo.resolveViewerModel(a)
+            val key = "v1_${a.sha256}_${a.editSignature}"
+            loader.enqueue(
+                ImageRequest.Builder(context)
+                    .data(m)
+                    .memoryCacheKey(key)
+                    .diskCacheKey(key)
+                    .build(),
+            )
+        }
     }
 
     LaunchedEffect(cropMode) {
@@ -193,10 +220,13 @@ fun ViewerScreen(
         repo.resolveThumbnailModel(currentAsset)
     }
 
+    val dismissProgress = (dismissOffsetY.value / 420f).coerceIn(0f, 1f)
+    val backdropAlpha = (1f - dismissProgress * 0.85f).coerceIn(0.15f, 1f)
+
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(dark.darkroom),
+            .background(dark.darkroom.copy(alpha = backdropAlpha)),
     ) {
         // Real-time Haze source layer blurred by all floating frosted-glass pills & buttons
         Box(
@@ -209,7 +239,9 @@ fun ViewerScreen(
                 visible = !cropMode,
                 enter = fadeIn(tween(220)),
                 exit = fadeOut(tween(180)),
-                modifier = Modifier.fillMaxSize(),
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer { alpha = backdropAlpha },
             ) {
                 Crossfade(
                     targetState = ambientModel,
@@ -319,10 +351,15 @@ fun ViewerScreen(
                                 },
                             )
                         }
-                        .pointerInput(pageAsset.sha256, pageCropMode) {
+                        .pointerInput(pageAsset.sha256, pageCropMode, infoExpanded) {
                             if (pageCropMode) return@pointerInput
                             awaitEachGesture {
                                 awaitFirstDown(requireUnconsumed = false)
+                                var verticalDismissLocked = false
+                                var horizontalPagerLocked = false
+                                var accumDx = 0f
+                                var accumDy = 0f
+                                var lastStepDy = 0f
                                 do {
                                     val event = awaitPointerEvent()
                                     val pressedCount = event.changes.count { it.pressed }
@@ -331,6 +368,11 @@ fun ViewerScreen(
                                     val currentlyZoomed = scaleAnim.value > 1.05f
 
                                     if (pressedCount >= 2 || currentlyZoomed) {
+                                        if (verticalDismissLocked) {
+                                            verticalDismissLocked = false
+                                            isDismissDragging = false
+                                            scope.launch { dismissOffsetY.snapTo(0f) }
+                                        }
                                         val nextScale = (scaleAnim.value * zoomChange).coerceIn(1f, 5f)
                                         scope.launch { scaleAnim.snapTo(nextScale) }
                                         if (nextScale <= 1.02f) {
@@ -348,8 +390,50 @@ fun ViewerScreen(
                                         if (pressedCount >= 2 || (currentlyZoomed && panChange != Offset.Zero)) {
                                             event.changes.forEach { it.consume() }
                                         }
+                                    } else if (isCurrent && !infoExpanded && !horizontalPagerLocked) {
+                                        accumDx += panChange.x
+                                        accumDy += panChange.y
+                                        if (!verticalDismissLocked) {
+                                            val touchSlop = 18f
+                                            if (accumDy > touchSlop && abs(accumDy) > abs(accumDx) * 1.25f) {
+                                                verticalDismissLocked = true
+                                                isDismissDragging = true
+                                            } else if (abs(accumDx) > touchSlop && abs(accumDx) >= abs(accumDy)) {
+                                                horizontalPagerLocked = true
+                                            }
+                                        }
+                                        if (verticalDismissLocked) {
+                                            lastStepDy = panChange.y
+                                            val nextY = (dismissOffsetY.value + panChange.y).coerceAtLeast(0f)
+                                            scope.launch { dismissOffsetY.snapTo(nextY) }
+                                            event.changes.forEach { it.consume() }
+                                        }
                                     }
                                 } while (event.changes.any { it.pressed })
+
+                                if (verticalDismissLocked) {
+                                    val draggedY = dismissOffsetY.value
+                                    val shouldClose = draggedY > 170f || (draggedY > 65f && lastStepDy > 24f)
+                                    if (shouldClose) {
+                                        scope.launch {
+                                            val target = (containerSize.height * 0.6f).coerceAtLeast(480f)
+                                            dismissOffsetY.animateTo(target, tween(130))
+                                            isDismissDragging = false
+                                            onClose()
+                                        }
+                                    } else {
+                                        isDismissDragging = false
+                                        scope.launch {
+                                            dismissOffsetY.animateTo(
+                                                0f,
+                                                spring(
+                                                    dampingRatio = Spring.DampingRatioNoBouncy,
+                                                    stiffness = Spring.StiffnessMediumLow,
+                                                ),
+                                            )
+                                        }
+                                    }
+                                }
 
                                 if (scaleAnim.value <= 1.05f) {
                                     offset = Offset.Zero
@@ -366,20 +450,27 @@ fun ViewerScreen(
                         isCurrent -> draftRotate.toFloat()
                         else -> pageAsset.rotateCw.toFloat()
                     }
+                    val viewerCacheKey = "v1_${pageAsset.sha256}_${pageAsset.editSignature}"
+                    val thumbPlaceholderKey = "t320_${pageAsset.sha256}_${pageAsset.editSignature}"
+                    val dragScale = if (isCurrent && !pageCropMode) (1f - dismissProgress * 0.16f) else 1f
+                    val dragY = if (isCurrent && !pageCropMode) dismissOffsetY.value else 0f
                     AsyncImage(
                         model = ImageRequest.Builder(context)
                             .data(imageModel)
-                            .crossfade(160)
+                            .memoryCacheKey(viewerCacheKey)
+                            .diskCacheKey(viewerCacheKey)
+                            .placeholderMemoryCacheKey(thumbPlaceholderKey)
+                            .crossfade(false)
                             .build(),
                         contentDescription = pageAsset.filename,
                         contentScale = ContentScale.Fit,
                         modifier = Modifier
                             .fillMaxSize()
                             .graphicsLayer {
-                                scaleX = scaleAnim.value
-                                scaleY = scaleAnim.value
+                                scaleX = scaleAnim.value * dragScale
+                                scaleY = scaleAnim.value * dragScale
                                 translationX = offset.x
-                                translationY = offset.y
+                                translationY = offset.y + dragY
                                 rotationZ = visualRotation
                             },
                     )
@@ -404,7 +495,7 @@ fun ViewerScreen(
 
         // Floating Top Frosted-Glass Pill Bar
         AnimatedVisibility(
-            visible = chromeVisible || cropMode,
+            visible = (chromeVisible || cropMode) && !isDismissDragging,
             enter = fadeIn() + slideInVertically { -it / 2 },
             exit = fadeOut() + slideOutVertically { -it / 2 },
             modifier = Modifier

@@ -773,6 +773,71 @@ class FolioRepository private constructor(private val appContext: Context) {
         }
     }
 
+    /**
+     * Soft-deletes a batch of photos via CRDT `SetHidden(true)` ops, evicts their local
+     * vault/cache copies to immediately reclaim storage, and syncs the ops to the hub.
+     */
+    fun deleteAssets(sha256s: Collection<String>) {
+        if (sha256s.isEmpty()) return
+        val targets = sha256s.distinct()
+        scope.launch {
+            val ops = targets.map { sha ->
+                SyncOp(
+                    hlc = clock.tick(),
+                    asset = sha,
+                    kind = OpKind.SetHidden(true),
+                )
+            }
+            db.applyOps(ops, syncedHub = false)
+            for (sha in targets) {
+                vaultManager.unpinFavorite(sha)
+                runCatching { vaultManager.tier0File(sha).delete() }
+                runCatching { vaultManager.tier1File(sha).delete() }
+            }
+            reloadLocalState()
+            pushPendingOpsQuietly()
+        }
+    }
+
+    /**
+     * Ensures a liked/favorited photo is downloaded and pinned locally in the offline vault
+     * so reopening or browsing favorites is always instant even without network.
+     */
+    fun ensureFavoriteCached(sha256: String) {
+        scope.launch {
+            val asset = db.getAsset(sha256) ?: return@launch
+            if (!asset.favorite) return@launch
+            val existing = db.getVaultEntry(sha256)
+            if (existing != null && File(existing.localPath).exists() && existing.editSignature == asset.editSignature) {
+                return@launch
+            }
+            val settings = _settings.value
+            val tier = vaultManager.desiredTier(asset, settings)
+            val bytes = if (tier == "t2") {
+                vaultManager.readLocalPathBytes(asset.localPath)
+                    ?: syncClient.downloadOriginal(settings.hubUrl, sha256)
+                    ?: syncClient.downloadTier1(settings.hubUrl, sha256)
+                    ?: vaultManager.loadBestLocalBytes(asset)
+            } else {
+                vaultManager.tier1File(sha256).takeIf(File::exists)?.readBytes()
+                    ?: vaultManager.readLocalPathBytes(asset.localPath)
+                    ?: syncClient.downloadTier1(settings.hubUrl, sha256)?.also { downloaded ->
+                        runCatching { vaultManager.tier1File(sha256).writeBytes(downloaded) }
+                    }
+                    ?: vaultManager.loadBestLocalBytes(asset)
+            }
+            if (bytes != null) {
+                vaultManager.pinFavorite(
+                    asset = asset,
+                    rawBytes = bytes,
+                    tier = if (tier == "t2" && bytes.size > 400_000) "t2" else "t1",
+                    mirrorToGallery = settings.mirrorFavoritesToGallery,
+                )
+                reloadLocalState()
+            }
+        }
+    }
+
     fun setEdit(sha256: String, rotateCw: Int, crop: CropRect?) {
         scope.launch {
             val op = SyncOp(
