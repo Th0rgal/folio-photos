@@ -40,7 +40,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Collections
 import androidx.compose.material.icons.rounded.CloudOff
@@ -165,14 +164,13 @@ fun LibraryScreen(
             } else {
                 when (activeFilter) {
                     LibraryFilter.ALL -> true
-                    LibraryFilter.FUJI -> a.source == PhotoSource.FUJI
-                    LibraryFilter.CANON -> a.source == PhotoSource.CANON
                     LibraryFilter.PHONE -> a.source == PhotoSource.PHONE
                     LibraryFilter.SCREENSHOT -> a.source == PhotoSource.SCREENSHOT
+                    LibraryFilter.CAMERA -> a.source == PhotoSource.FUJI || a.source == PhotoSource.CANON
                     LibraryFilter.OTHER -> a.source == PhotoSource.OTHER
                 }
             }
-            val recMatch = if (activeFilter == LibraryFilter.FUJI && activeRecipe != null) {
+            val recMatch = if (activeFilter == LibraryFilter.CAMERA && activeRecipe != null) {
                 a.recipeFilm?.trim().equals(activeRecipe, ignoreCase = true)
             } else {
                 true
@@ -262,10 +260,9 @@ fun LibraryScreen(
     val counts = remember(assets) {
         mapOf(
             LibraryFilter.ALL to assets.size,
-            LibraryFilter.FUJI to assets.count { it.source == PhotoSource.FUJI },
-            LibraryFilter.CANON to assets.count { it.source == PhotoSource.CANON },
             LibraryFilter.PHONE to assets.count { it.source == PhotoSource.PHONE },
             LibraryFilter.SCREENSHOT to assets.count { it.source == PhotoSource.SCREENSHOT },
+            LibraryFilter.CAMERA to assets.count { it.source == PhotoSource.FUJI || it.source == PhotoSource.CANON },
             LibraryFilter.OTHER to assets.count { it.source == PhotoSource.OTHER },
         )
     }
@@ -463,7 +460,7 @@ fun LibraryScreen(
             }
         }
 
-        // Calm capture-source filter pills: All · Fuji · Canon · Phone · Screenshots · Other (+ Fuji-only recipe strip)
+        // Calm capture-source filter pills: All · Phone · Screenshots · Camera · Other (+ Fuji recipe strip under Camera)
         if (!favoritesMode) {
             Row(
                 modifier = Modifier
@@ -475,10 +472,9 @@ fun LibraryScreen(
                 LibraryFilter.entries.forEach { filter ->
                     val filterIcon = when (filter) {
                         LibraryFilter.ALL -> Icons.Rounded.PhotoLibrary
-                        LibraryFilter.FUJI -> Icons.Rounded.PhotoCamera
-                        LibraryFilter.CANON -> Icons.Rounded.CameraAlt
                         LibraryFilter.PHONE -> Icons.Rounded.Smartphone
                         LibraryFilter.SCREENSHOT -> Icons.Rounded.Screenshot
+                        LibraryFilter.CAMERA -> Icons.Rounded.PhotoCamera
                         LibraryFilter.OTHER -> Icons.Rounded.Collections
                     }
                     SourceFilterPill(
@@ -488,13 +484,13 @@ fun LibraryScreen(
                         icon = filterIcon,
                         onClick = {
                             activeFilter = filter
-                            if (filter != LibraryFilter.FUJI) activeRecipe = null
+                            if (filter != LibraryFilter.CAMERA) activeRecipe = null
                         },
                     )
                 }
             }
             AnimatedVisibility(
-                visible = activeFilter == LibraryFilter.FUJI && fujiRecipes.isNotEmpty(),
+                visible = activeFilter == LibraryFilter.CAMERA && fujiRecipes.isNotEmpty(),
                 enter = expandVertically(tween(180)) + fadeIn(tween(150)),
                 exit = shrinkVertically(tween(150)) + fadeOut(tween(120)),
             ) {

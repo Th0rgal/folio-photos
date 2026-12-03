@@ -164,10 +164,9 @@ enum class PhotoSource(val wireName: String, val label: String) {
 
 enum class LibraryFilter(val label: String) {
     ALL("All"),
-    FUJI("Fuji"),
-    CANON("Canon"),
     PHONE("Phone"),
     SCREENSHOT("Screenshots"),
+    CAMERA("Camera"),
     OTHER("Other"),
 }
 
