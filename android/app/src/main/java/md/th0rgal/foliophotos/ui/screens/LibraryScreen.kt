@@ -11,6 +11,7 @@ import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -72,6 +73,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
@@ -133,10 +135,16 @@ fun LibraryScreen(
     onOpenVaultTab: () -> Unit,
 ) {
     val c = FolioThemeTokens.colors
+    val haptics = LocalHapticFeedback.current
     var activeFilter by remember(favoritesMode) { mutableStateOf(LibraryFilter.ALL) }
     var activeRecipe by remember(favoritesMode) { mutableStateOf<String?>(null) }
     var searchExpanded by remember(favoritesMode) { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
+    var gridColumns by remember {
+        mutableIntStateOf(
+            (repo.db.getSyncValue("ui.grid_columns")?.toIntOrNull() ?: 3).coerceIn(2, 5),
+        )
+    }
     val selectionMode = selectedShas.isNotEmpty()
     val isTrashMode = !favoritesMode && activeFilter == LibraryFilter.TRASH
 
@@ -548,31 +556,72 @@ fun LibraryScreen(
         val latestOrderedAssets by rememberUpdatedState(orderedVisibleAssets)
         val latestIndexBySha by rememberUpdatedState(indexBySha)
 
-        // Photo grid when non-empty (with iOS-style right-edge fast scrollbar)
+        // Photo grid when non-empty (with 2-finger pinch-to-zoom tile density + iOS-style fast scrollbar)
         if (filtered.isNotEmpty()) {
+            val tileSpacing = if (gridColumns >= 4) 2.5.dp else 4.dp
+            val edgePadding = if (gridColumns >= 4) 8.dp else 12.dp
             Box(
                 modifier = Modifier
                     .weight(1f)
-                    .fillMaxWidth(),
+                    .fillMaxWidth()
+                    .pointerInput(Unit) {
+                        awaitEachGesture {
+                            awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                            var accumZoom = 1f
+                            var pinching = false
+                            do {
+                                val event = awaitPointerEvent(PointerEventPass.Initial)
+                                val pressedCount = event.changes.count { it.pressed }
+                                if (pressedCount >= 2) {
+                                    pinching = true
+                                    val z = event.calculateZoom()
+                                    if (z.isFinite() && z > 0f) {
+                                        accumZoom *= z
+                                        if (accumZoom >= 1.24f) {
+                                            val next = (gridColumns - 1).coerceAtLeast(2)
+                                            if (next != gridColumns) {
+                                                gridColumns = next
+                                                repo.db.setSyncValue("ui.grid_columns", next.toString())
+                                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            }
+                                            accumZoom = 1f
+                                        } else if (accumZoom <= 0.80f) {
+                                            val next = (gridColumns + 1).coerceAtMost(5)
+                                            if (next != gridColumns) {
+                                                gridColumns = next
+                                                repo.db.setSyncValue("ui.grid_columns", next.toString())
+                                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            }
+                                            accumZoom = 1f
+                                        }
+                                    }
+                                    event.changes.forEach { it.consume() }
+                                } else if (pinching) {
+                                    // Finish pinching cleanly without triggering accidental tap
+                                    event.changes.forEach { it.consume() }
+                                }
+                            } while (event.changes.any { it.pressed })
+                        }
+                    },
             ) {
                 LazyVerticalGrid(
-                    columns = GridCells.Fixed(3),
+                    columns = GridCells.Fixed(gridColumns),
                     state = gridState,
                     modifier = Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(
-                        start = 12.dp,
-                        end = 12.dp,
+                        start = edgePadding,
+                        end = edgePadding,
                         top = 4.dp,
                         bottom = bottomPadding,
                     ),
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(tileSpacing),
+                    verticalArrangement = Arrangement.spacedBy(tileSpacing),
                 ) {
                     groupedByMonth.forEach { (monthKey, monthAssets) ->
                         item(
                             key = "header_$monthKey",
                             contentType = "header",
-                            span = { GridItemSpan(3) },
+                            span = { GridItemSpan(gridColumns) },
                         ) {
                             Row(
                                 modifier = Modifier
