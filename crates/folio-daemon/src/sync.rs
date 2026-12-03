@@ -176,9 +176,11 @@ pub async fn sync_all(
         }
     }
 
-    // Reconcile local Offline Favorites Vault (Tier-1 2048px + optional originals)
+    // Auto-purge trashed assets older than 30 days (using synced CRDT hidden_hlc.wall_ms)
+    // and reconcile local Offline Favorites Vault (Tier-1 2048px + optional originals)
     {
         let cat = catalog.lock().map_err(|_| "catalog lock poisoned")?;
+        let _ = cat.purge_expired_trash(30);
         report.vault =
             reconcile_favorites_vault(&cat, store, vault_dir, b2, pin_originals_default)?;
     }

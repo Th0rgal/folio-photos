@@ -43,6 +43,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Collections
 import androidx.compose.material.icons.rounded.CloudOff
+import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.FavoriteBorder
 import androidx.compose.material.icons.rounded.PhotoCamera
 import androidx.compose.material.icons.rounded.PhotoLibrary
@@ -114,6 +115,7 @@ import md.th0rgal.foliophotos.ui.theme.orbPressClickable
 fun LibraryScreen(
     repo: FolioRepository,
     assets: List<PhotoAsset>,
+    trashedAssets: List<PhotoAsset>,
     stats: VaultStats,
     hubHealth: HubHealth,
     isSyncing: Boolean,
@@ -124,6 +126,7 @@ fun LibraryScreen(
     onToggleSelect: (String) -> Unit,
     onSelectAll: (Set<String>) -> Unit,
     onClearSelection: () -> Unit,
+    onTrashFilterChanged: (Boolean) -> Unit,
     onOpenPhoto: (List<PhotoAsset>, Int) -> Unit,
     onSyncNow: () -> Unit,
     onRequestMediaPermission: () -> Unit,
@@ -135,6 +138,11 @@ fun LibraryScreen(
     var searchExpanded by remember(favoritesMode) { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
     val selectionMode = selectedShas.isNotEmpty()
+    val isTrashMode = !favoritesMode && activeFilter == LibraryFilter.TRASH
+
+    LaunchedEffect(isTrashMode) {
+        onTrashFilterChanged(isTrashMode)
+    }
 
     // Automatically ensure liked/favorited photos are downloaded and pinned locally offline
     LaunchedEffect(assets) {
@@ -155,9 +163,10 @@ fun LibraryScreen(
             .map { it.key to it.value }
     }
 
-    val filtered = remember(assets, activeFilter, activeRecipe, searchQuery, favoritesMode) {
+    val filtered = remember(assets, trashedAssets, activeFilter, activeRecipe, searchQuery, favoritesMode) {
         val q = searchQuery.trim().lowercase()
-        assets.filter { a ->
+        val sourceList = if (!favoritesMode && activeFilter == LibraryFilter.TRASH) trashedAssets else assets
+        sourceList.filter { a ->
             val favMatch = if (favoritesMode) a.favorite else true
             val srcMatch = if (favoritesMode) {
                 true
@@ -168,6 +177,7 @@ fun LibraryScreen(
                     LibraryFilter.SCREENSHOT -> a.source == PhotoSource.SCREENSHOT
                     LibraryFilter.CAMERA -> a.source == PhotoSource.FUJI || a.source == PhotoSource.CANON
                     LibraryFilter.OTHER -> a.source == PhotoSource.OTHER
+                    LibraryFilter.TRASH -> true
                 }
             }
             val recMatch = if (activeFilter == LibraryFilter.CAMERA && activeRecipe != null) {
@@ -257,13 +267,14 @@ fun LibraryScreen(
             }
     }
 
-    val counts = remember(assets) {
+    val counts = remember(assets, trashedAssets) {
         mapOf(
             LibraryFilter.ALL to assets.size,
             LibraryFilter.PHONE to assets.count { it.source == PhotoSource.PHONE },
             LibraryFilter.SCREENSHOT to assets.count { it.source == PhotoSource.SCREENSHOT },
             LibraryFilter.CAMERA to assets.count { it.source == PhotoSource.FUJI || it.source == PhotoSource.CANON },
             LibraryFilter.OTHER to assets.count { it.source == PhotoSource.OTHER },
+            LibraryFilter.TRASH to trashedAssets.size,
         )
     }
 
@@ -460,7 +471,7 @@ fun LibraryScreen(
             }
         }
 
-        // Calm capture-source filter pills: All · Phone · Screenshots · Camera · Other (+ Fuji recipe strip under Camera)
+        // Calm capture-source filter pills: All · Phone · Screenshots · Camera · Other · Trash
         if (!favoritesMode) {
             Row(
                 modifier = Modifier
@@ -476,6 +487,7 @@ fun LibraryScreen(
                         LibraryFilter.SCREENSHOT -> Icons.Rounded.Screenshot
                         LibraryFilter.CAMERA -> Icons.Rounded.PhotoCamera
                         LibraryFilter.OTHER -> Icons.Rounded.Collections
+                        LibraryFilter.TRASH -> Icons.Rounded.DeleteOutline
                     }
                     SourceFilterPill(
                         label = filter.label,
@@ -483,11 +495,25 @@ fun LibraryScreen(
                         count = counts[filter],
                         icon = filterIcon,
                         onClick = {
+                            if ((filter == LibraryFilter.TRASH) != (activeFilter == LibraryFilter.TRASH)) {
+                                onClearSelection()
+                            }
                             activeFilter = filter
                             if (filter != LibraryFilter.CAMERA) activeRecipe = null
                         },
                     )
                 }
+            }
+            AnimatedVisibility(
+                visible = isTrashMode,
+                enter = expandVertically(tween(160)) + fadeIn(tween(140)),
+                exit = shrinkVertically(tween(140)) + fadeOut(tween(110)),
+            ) {
+                Text(
+                    text = "Auto-deleted after 30 days · synced across devices · long-press to restore",
+                    style = folioMonoStyle(size = 10.sp, color = c.muted),
+                    modifier = Modifier.padding(start = 20.dp, end = 20.dp, top = 8.dp),
+                )
             }
             AnimatedVisibility(
                 visible = activeFilter == LibraryFilter.CAMERA && fujiRecipes.isNotEmpty(),
@@ -622,6 +648,7 @@ fun LibraryScreen(
         if (filtered.isEmpty()) {
             EmptyLibraryState(
                 favoritesMode = favoritesMode,
+                trashMode = isTrashMode,
                 hasAnyAssets = assets.isNotEmpty(),
                 hubConnected = hubHealth.ok,
                 isSyncing = isSyncing,
@@ -640,6 +667,7 @@ fun LibraryScreen(
 @Composable
 private fun EmptyLibraryState(
     favoritesMode: Boolean,
+    trashMode: Boolean,
     hasAnyAssets: Boolean,
     hubConnected: Boolean,
     isSyncing: Boolean,
@@ -675,6 +703,7 @@ private fun EmptyLibraryState(
             ) {
                 Icon(
                     imageVector = when {
+                        trashMode -> Icons.Rounded.DeleteOutline
                         favoritesMode -> Icons.Rounded.FavoriteBorder
                         !hubConnected && !hasAnyAssets -> Icons.Rounded.CloudOff
                         else -> Icons.Rounded.PhotoLibrary
@@ -685,6 +714,7 @@ private fun EmptyLibraryState(
                 )
                 Text(
                     text = when {
+                        trashMode -> "Trash is empty"
                         favoritesMode -> "No favorites yet"
                         hasAnyAssets -> "No matching photos"
                         else -> "Library is empty"
@@ -698,6 +728,7 @@ private fun EmptyLibraryState(
                 )
                 Text(
                     text = when {
+                        trashMode -> "Deleted photos stay here for 30 days before being removed permanently."
                         favoritesMode -> "Heart any photo to keep an offline copy here and on your cover screen."
                         hasAnyAssets -> "Try clearing your search or switching source filters."
                         offerMediaGrant -> "Allow camera roll access or sync with dgx-spark to load your library."

@@ -168,6 +168,7 @@ enum class LibraryFilter(val label: String) {
     SCREENSHOT("Screenshots"),
     CAMERA("Camera"),
     OTHER("Other"),
+    TRASH("Trash"),
 }
 
 enum class FolioTab(val label: String) {

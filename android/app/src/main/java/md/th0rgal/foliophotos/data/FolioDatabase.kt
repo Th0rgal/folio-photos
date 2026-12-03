@@ -327,6 +327,62 @@ class FolioDatabase(context: Context) : SQLiteOpenHelper(
     }
 
     @Synchronized
+    fun listTrashedAssets(): List<PhotoAsset> {
+        val db = readableDatabase
+        val sql = "$ASSET_SELECT_SQL WHERE COALESCE(e.hidden, 0) = 1 ORDER BY a.captured_at DESC, a.stem DESC"
+        val out = mutableListOf<PhotoAsset>()
+        db.rawQuery(sql, null).use { c ->
+            while (c.moveToNext()) {
+                out.add(readAssetRow(c))
+            }
+        }
+        return out
+    }
+
+    /**
+     * Returns asset SHA-256s currently in Trash (`hidden = 1`) whose CRDT `hidden_hlc.wall_ms`
+     * is older than `cutoffWallMs` (e.g. 30 days ago).
+     */
+    @Synchronized
+    fun findExpiredTrashShas(cutoffWallMs: Long): List<String> {
+        val out = mutableListOf<String>()
+        readableDatabase.rawQuery(
+            "SELECT asset_sha, state_json FROM asset_edits WHERE hidden = 1",
+            null,
+        ).use { c ->
+            while (c.moveToNext()) {
+                val sha = c.getString(0)
+                val stateJson = if (c.isNull(1)) null else c.getString(1)
+                val hiddenAt = EditRecipe.fromJsonString(stateJson).hiddenHlc?.wallMs ?: 0L
+                if (hiddenAt in 1L..cutoffWallMs) {
+                    out.add(sha)
+                }
+            }
+        }
+        return out
+    }
+
+    @Synchronized
+    fun permanentlyDeleteAssets(shas: Collection<String>) {
+        if (shas.isEmpty()) return
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            for (sha in shas) {
+                val args = arrayOf(sha)
+                db.delete("assets", "sha256 = ?", args)
+                db.delete("asset_edits", "asset_sha = ?", args)
+                db.delete("favorites_vault", "asset_sha = ?", args)
+                db.delete("dcim_uploads", "sha256 = ?", args)
+                db.delete("local_media_map", "sha256 = ?", args)
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    @Synchronized
     fun getAsset(sha256: String): PhotoAsset? {
         val db = readableDatabase
         db.rawQuery("$ASSET_SELECT_SQL WHERE a.sha256 = ?", arrayOf(sha256)).use { c ->

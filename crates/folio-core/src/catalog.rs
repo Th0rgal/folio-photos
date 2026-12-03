@@ -846,6 +846,45 @@ impl Catalog {
         })
     }
 
+    /// Permanently removes trashed (`hidden = 1`) catalog rows whose CRDT `hidden_hlc.wall_ms`
+    /// is older than `retention_days` (default 30 days), preserving `crdt_ops` tombstones.
+    pub fn purge_expired_trash(&self, retention_days: u64) -> Result<usize, CatalogError> {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let cutoff_ms = now_ms.saturating_sub(retention_days.saturating_mul(86_400_000));
+        let mut stmt = self
+            .conn
+            .prepare("SELECT asset_sha, state_json FROM asset_edits WHERE hidden = 1")?;
+        let mut expired = Vec::new();
+        let rows = stmt.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (sha, state_json) = row?;
+            if let Ok(state) = serde_json::from_str::<AssetEditState>(&state_json) {
+                if let Some(hlc) = state.hidden_hlc {
+                    if hlc.wall_ms > 0 && hlc.wall_ms <= cutoff_ms {
+                        expired.push(sha);
+                    }
+                }
+            }
+        }
+        drop(stmt);
+        for sha in &expired {
+            self.conn
+                .execute("DELETE FROM favorites_vault WHERE asset_sha = ?1", params![sha])?;
+            self.conn
+                .execute("DELETE FROM asset_tags WHERE asset_sha = ?1", params![sha])?;
+            self.conn
+                .execute("DELETE FROM asset_edits WHERE asset_sha = ?1", params![sha])?;
+            self.conn
+                .execute("DELETE FROM assets WHERE sha256 = ?1", params![sha])?;
+        }
+        Ok(expired.len())
+    }
+
     pub fn get_sync_value(&self, key: &str) -> Result<Option<String>, CatalogError> {
         self.conn
             .query_row(

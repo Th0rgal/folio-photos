@@ -21,6 +21,7 @@ import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FavoriteBorder
 import androidx.compose.material.icons.rounded.PhotoLibrary
+import androidx.compose.material.icons.rounded.RestoreFromTrash
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -273,6 +274,139 @@ fun SelectionDeletePill(
             color = accentRed,
             maxLines = 1,
         )
+    }
+}
+
+/**
+ * Clean single-border action pills shown in the bottom dock when selecting photos inside Trash:
+ * Restore (reverts CRDT `SetHidden(false)`) and Delete Forever.
+ */
+@Composable
+fun SelectionTrashActionsPill(
+    selectedCount: Int,
+    onRestore: () -> Unit,
+    onDeleteForever: () -> Unit,
+    modifier: Modifier = Modifier,
+    hazeState: HazeState? = null,
+) {
+    val c = FolioThemeTokens.colors
+    val accentRed = Color(0xFFE55B5B)
+    val redShape = RoundedCornerShape(999.dp)
+    val redBorder = accentRed.copy(alpha = if (c.isDark) 0.42f else 0.35f)
+
+    Row(
+        modifier = modifier,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        FrostedGlassPill(
+            hazeState = hazeState,
+            cornerRadius = 999.dp,
+            darkGlass = c.isDark,
+            modifier = Modifier.orbPressClickable(onClick = onRestore),
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 18.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.RestoreFromTrash,
+                    contentDescription = "Restore selected",
+                    tint = c.green,
+                    modifier = Modifier.size(18.dp),
+                )
+                Text(
+                    text = "Restore ($selectedCount)",
+                    fontFamily = FolioBodySans,
+                    fontSize = 13.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = c.ink,
+                    maxLines = 1,
+                )
+            }
+        }
+
+        Row(
+            modifier = Modifier
+                .clip(redShape)
+                .background(
+                    if (c.isDark) Color(0xFF3A1515).copy(alpha = 0.88f)
+                    else Color(0xFFFDE8E8).copy(alpha = 0.94f),
+                )
+                .border(0.75.dp, redBorder, redShape)
+                .orbPressClickable(onClick = onDeleteForever)
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.DeleteOutline,
+                contentDescription = "Delete forever",
+                tint = accentRed,
+                modifier = Modifier.size(18.dp),
+            )
+            Text(
+                text = "Delete",
+                fontFamily = FolioBodySans,
+                fontSize = 13.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = accentRed,
+                maxLines = 1,
+            )
+        }
+    }
+}
+
+/**
+ * Transient frosted-glass Undo/Cancel toast shown for a few seconds after moving photos to Trash.
+ */
+@Composable
+fun UndoTrashToastPill(
+    count: Int,
+    onCancel: () -> Unit,
+    modifier: Modifier = Modifier,
+    hazeState: HazeState? = null,
+) {
+    val c = FolioThemeTokens.colors
+    val label = if (count == 1) "Moved 1 photo to Trash" else "Moved $count photos to Trash"
+    FrostedGlassPill(
+        hazeState = hazeState,
+        cornerRadius = 999.dp,
+        darkGlass = c.isDark,
+        modifier = modifier,
+    ) {
+        Row(
+            modifier = Modifier.padding(start = 16.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Text(
+                text = label,
+                fontFamily = FolioBodySans,
+                fontSize = 12.5.sp,
+                fontWeight = FontWeight.Medium,
+                color = c.ink,
+                maxLines = 1,
+            )
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(c.ink)
+                    .orbPressClickable(onClick = onCancel)
+                    .padding(horizontal = 14.dp, vertical = 6.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = "Cancel",
+                    fontFamily = FolioBodySans,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = c.canvas,
+                    maxLines = 1,
+                )
+            }
+        }
     }
 }
 

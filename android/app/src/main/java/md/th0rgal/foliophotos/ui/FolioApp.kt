@@ -14,8 +14,10 @@ import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.calculateEndPadding
@@ -38,12 +40,15 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.max
 import dev.chrisbanes.haze.HazeState
 import dev.chrisbanes.haze.hazeSource
+import kotlinx.coroutines.delay
 import md.th0rgal.foliophotos.data.FolioDatabase
 import md.th0rgal.foliophotos.data.FolioRepository
 import md.th0rgal.foliophotos.data.FolioTab
 import md.th0rgal.foliophotos.data.PhotoAsset
 import md.th0rgal.foliophotos.ui.components.FolioBottomPillBar
 import md.th0rgal.foliophotos.ui.components.SelectionDeletePill
+import md.th0rgal.foliophotos.ui.components.SelectionTrashActionsPill
+import md.th0rgal.foliophotos.ui.components.UndoTrashToastPill
 import md.th0rgal.foliophotos.ui.screens.LibraryScreen
 import md.th0rgal.foliophotos.ui.screens.VaultSyncScreen
 import md.th0rgal.foliophotos.ui.screens.ViewerScreen
@@ -53,6 +58,7 @@ import md.th0rgal.foliophotos.ui.theme.FolioThemeTokens
 fun FolioApp(repo: FolioRepository) {
     val c = FolioThemeTokens.colors
     val assets by repo.assets.collectAsState()
+    val trashedAssets by repo.trashedAssets.collectAsState()
     val stats by repo.stats.collectAsState()
     val settings by repo.settings.collectAsState()
     val hubHealth by repo.hubHealth.collectAsState()
@@ -61,6 +67,8 @@ fun FolioApp(repo: FolioRepository) {
 
     var activeTab by remember { mutableStateOf(FolioTab.FAVORITES) }
     var selectedShas by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var inTrashFilter by remember { mutableStateOf(false) }
+    var undoTrashShas by remember { mutableStateOf<List<String>>(emptyList()) }
     var viewerOpen by remember { mutableStateOf(false) }
     var viewerShas by remember { mutableStateOf<List<String>>(emptyList()) }
     var viewerInitialIndex by remember { mutableIntStateOf(0) }
@@ -69,6 +77,13 @@ fun FolioApp(repo: FolioRepository) {
     val selectionMode = selectedShas.isNotEmpty() && activeTab != FolioTab.VAULT
     BackHandler(enabled = selectionMode && !viewerOpen) {
         selectedShas = emptySet()
+    }
+
+    LaunchedEffect(undoTrashShas) {
+        if (undoTrashShas.isNotEmpty()) {
+            delay(6000L)
+            undoTrashShas = emptyList()
+        }
     }
 
     val mediaPermission = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -110,13 +125,15 @@ fun FolioApp(repo: FolioRepository) {
         }
     }
 
-    // Resolve live PhotoAssets against current repo StateFlow so stars, rotations, crops, and tags
-    // update immediately while swiping inside the viewer without abruptly shifting pager indices.
-    val viewerAssets = remember(viewerShas, assets) {
+    // Resolve live PhotoAssets against current repo StateFlows (including Trash) so stars,
+    // rotations, crops, and tags update immediately while swiping inside the viewer.
+    val viewerAssets = remember(viewerShas, assets, trashedAssets) {
         if (viewerShas.isEmpty()) {
             emptyList()
         } else {
-            val bySha = assets.associateBy { it.sha256 }
+            val bySha = HashMap<String, PhotoAsset>(assets.size + trashedAssets.size)
+            assets.forEach { bySha[it.sha256] = it }
+            trashedAssets.forEach { bySha[it.sha256] = it }
             viewerShas.mapNotNull { bySha[it] }
         }
     }
@@ -145,6 +162,7 @@ fun FolioApp(repo: FolioRepository) {
                 FolioTab.LIBRARY -> LibraryScreen(
                     repo = repo,
                     assets = assets,
+                    trashedAssets = trashedAssets,
                     stats = stats,
                     hubHealth = hubHealth,
                     isSyncing = isSyncing,
@@ -157,11 +175,13 @@ fun FolioApp(repo: FolioRepository) {
                     },
                     onSelectAll = { all -> selectedShas = all },
                     onClearSelection = { selectedShas = emptySet() },
+                    onTrashFilterChanged = { inTrashFilter = it },
                     onOpenPhoto = openViewer,
                     onSyncNow = { repo.syncNow() },
                     onRequestMediaPermission = { mediaPermLauncher.launch(mediaPermission) },
                     onOpenVaultTab = {
                         selectedShas = emptySet()
+                        inTrashFilter = false
                         activeTab = FolioTab.VAULT
                     },
                 )
@@ -169,6 +189,7 @@ fun FolioApp(repo: FolioRepository) {
                 FolioTab.FAVORITES -> LibraryScreen(
                     repo = repo,
                     assets = assets,
+                    trashedAssets = trashedAssets,
                     stats = stats,
                     hubHealth = hubHealth,
                     isSyncing = isSyncing,
@@ -181,11 +202,13 @@ fun FolioApp(repo: FolioRepository) {
                     },
                     onSelectAll = { all -> selectedShas = all },
                     onClearSelection = { selectedShas = emptySet() },
+                    onTrashFilterChanged = { inTrashFilter = false },
                     onOpenPhoto = openViewer,
                     onSyncNow = { repo.syncNow() },
                     onRequestMediaPermission = { mediaPermLauncher.launch(mediaPermission) },
                     onOpenVaultTab = {
                         selectedShas = emptySet()
+                        inTrashFilter = false
                         activeTab = FolioTab.VAULT
                     },
                 )
@@ -204,7 +227,7 @@ fun FolioApp(repo: FolioRepository) {
             }
         }
 
-        // Floating bottom dock: swaps cleanly between navigation pill and single red Delete pill in Select Mode
+        // Floating bottom dock + transient Undo/Cancel toast when moving photos to Trash
         AnimatedVisibility(
             visible = !viewerOpen,
             enter = fadeIn(tween(160)),
@@ -220,33 +243,71 @@ fun FolioApp(repo: FolioRepository) {
                     .padding(bottom = 14.dp)
             },
         ) {
-            AnimatedContent(
-                targetState = selectionMode,
-                transitionSpec = {
-                    fadeIn(tween(140)) togetherWith fadeOut(tween(110))
-                },
-                label = "bottomDockMode",
-            ) { inSelection ->
-                if (inSelection) {
-                    SelectionDeletePill(
-                        selectedCount = selectedShas.size,
-                        onDelete = {
-                            val toDelete = selectedShas.toList()
-                            selectedShas = emptySet()
-                            repo.deleteAssets(toDelete)
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                AnimatedVisibility(
+                    visible = undoTrashShas.isNotEmpty() && !selectionMode,
+                    enter = fadeIn(tween(140)),
+                    exit = fadeOut(tween(140)),
+                ) {
+                    UndoTrashToastPill(
+                        count = undoTrashShas.size,
+                        onCancel = {
+                            val toRestore = undoTrashShas
+                            undoTrashShas = emptyList()
+                            repo.restoreAssets(toRestore)
                         },
                         hazeState = appHazeState,
                     )
-                } else {
-                    FolioBottomPillBar(
-                        activeTab = activeTab,
-                        favoritesCount = stats.favorites,
-                        onSelect = { tab ->
-                            selectedShas = emptySet()
-                            activeTab = tab
-                        },
-                        hazeState = appHazeState,
-                    )
+                }
+
+                AnimatedContent(
+                    targetState = Pair(selectionMode, inTrashFilter),
+                    transitionSpec = {
+                        fadeIn(tween(140)) togetherWith fadeOut(tween(110))
+                    },
+                    label = "bottomDockMode",
+                ) { (inSelection, isTrash) ->
+                    when {
+                        inSelection && isTrash -> SelectionTrashActionsPill(
+                            selectedCount = selectedShas.size,
+                            onRestore = {
+                                val toRestore = selectedShas.toList()
+                                selectedShas = emptySet()
+                                repo.restoreAssets(toRestore)
+                            },
+                            onDeleteForever = {
+                                val toPurge = selectedShas.toList()
+                                selectedShas = emptySet()
+                                repo.permanentlyDeleteAssets(toPurge)
+                            },
+                            hazeState = appHazeState,
+                        )
+
+                        inSelection -> SelectionDeletePill(
+                            selectedCount = selectedShas.size,
+                            onDelete = {
+                                val toDelete = selectedShas.toList()
+                                selectedShas = emptySet()
+                                repo.deleteAssets(toDelete)
+                                undoTrashShas = toDelete
+                            },
+                            hazeState = appHazeState,
+                        )
+
+                        else -> FolioBottomPillBar(
+                            activeTab = activeTab,
+                            favoritesCount = stats.favorites,
+                            onSelect = { tab ->
+                                selectedShas = emptySet()
+                                if (tab != FolioTab.LIBRARY) inTrashFilter = false
+                                activeTab = tab
+                            },
+                            hazeState = appHazeState,
+                        )
+                    }
                 }
             }
         }

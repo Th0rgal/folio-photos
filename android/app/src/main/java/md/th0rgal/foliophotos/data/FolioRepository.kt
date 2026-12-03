@@ -52,6 +52,9 @@ class FolioRepository private constructor(private val appContext: Context) {
     private val _assets = MutableStateFlow<List<PhotoAsset>>(emptyList())
     val assets: StateFlow<List<PhotoAsset>> = _assets.asStateFlow()
 
+    private val _trashedAssets = MutableStateFlow<List<PhotoAsset>>(emptyList())
+    val trashedAssets: StateFlow<List<PhotoAsset>> = _trashedAssets.asStateFlow()
+
     private val _stats = MutableStateFlow(VaultStats())
     val stats: StateFlow<VaultStats> = _stats.asStateFlow()
 
@@ -71,6 +74,7 @@ class FolioRepository private constructor(private val appContext: Context) {
 
     init {
         reloadLocalState()
+        scope.launch { purgeExpiredTrashInternal() }
         scanDeviceCameraRollAsync()
         if (_settings.value.autoBackupDcim) {
             schedulePeriodicDcimBackup()
@@ -396,6 +400,7 @@ class FolioRepository private constructor(private val appContext: Context) {
 
     fun reloadLocalState() {
         _assets.value = db.listAssets()
+        _trashedAssets.value = db.listTrashedAssets()
         _stats.value = db.computeVaultStats()
         _settings.value = db.loadSettings()
     }
@@ -820,8 +825,8 @@ class FolioRepository private constructor(private val appContext: Context) {
     }
 
     /**
-     * Soft-deletes a batch of photos via CRDT `SetHidden(true)` ops, evicts their local
-     * vault/cache copies to immediately reclaim storage, and syncs the ops to the hub.
+     * Soft-deletes a batch of photos into Trash via CRDT `SetHidden(true)` ops (with HLC
+     * timestamp for 30-day cross-device retention) and syncs the ops to the hub.
      */
     fun deleteAssets(sha256s: Collection<String>) {
         if (sha256s.isEmpty()) return
@@ -837,12 +842,66 @@ class FolioRepository private constructor(private val appContext: Context) {
             db.applyOps(ops, syncedHub = false)
             for (sha in targets) {
                 vaultManager.unpinFavorite(sha)
-                runCatching { vaultManager.tier0File(sha).delete() }
-                runCatching { vaultManager.tier1File(sha).delete() }
             }
             reloadLocalState()
             pushPendingOpsQuietly()
         }
+    }
+
+    /**
+     * Restores a batch of photos from Trash via CRDT `SetHidden(false)` ops and syncs to the hub.
+     */
+    fun restoreAssets(sha256s: Collection<String>) {
+        if (sha256s.isEmpty()) return
+        val targets = sha256s.distinct()
+        scope.launch {
+            val ops = targets.map { sha ->
+                SyncOp(
+                    hlc = clock.tick(),
+                    asset = sha,
+                    kind = OpKind.SetHidden(false),
+                )
+            }
+            db.applyOps(ops, syncedHub = false)
+            reloadLocalState()
+            pushPendingOpsQuietly()
+        }
+    }
+
+    /**
+     * Permanently removes photos from local storage & catalog immediately (keeping the CRDT
+     * `SetHidden(true)` tombstone synced across devices).
+     */
+    fun permanentlyDeleteAssets(sha256s: Collection<String>) {
+        if (sha256s.isEmpty()) return
+        val targets = sha256s.distinct()
+        scope.launch {
+            for (sha in targets) {
+                vaultManager.unpinFavorite(sha)
+                runCatching { vaultManager.tier0File(sha).delete() }
+                runCatching { vaultManager.tier1File(sha).delete() }
+            }
+            db.permanentlyDeleteAssets(targets)
+            reloadLocalState()
+            pushPendingOpsQuietly()
+        }
+    }
+
+    /**
+     * Auto-purges Trash items whose CRDT `hidden_hlc.wall_ms` is older than 30 days.
+     */
+    private fun purgeExpiredTrashInternal(retentionDays: Long = TRASH_RETENTION_DAYS): Int {
+        val cutoffMs = System.currentTimeMillis() - retentionDays * 86_400_000L
+        val expired = db.findExpiredTrashShas(cutoffMs)
+        if (expired.isEmpty()) return 0
+        for (sha in expired) {
+            vaultManager.unpinFavorite(sha)
+            runCatching { vaultManager.tier0File(sha).delete() }
+            runCatching { vaultManager.tier1File(sha).delete() }
+        }
+        db.permanentlyDeleteAssets(expired)
+        reloadLocalState()
+        return expired.size
     }
 
     /**
@@ -1086,6 +1145,7 @@ class FolioRepository private constructor(private val appContext: Context) {
                 }
 
                 db.setSyncValue(FolioDatabase.KEY_LAST_SYNC_AT, System.currentTimeMillis().toString())
+                purgeExpiredTrashInternal()
                 reloadLocalState()
                 _syncMessage.value = "Synced · ${_stats.value.totalAssets} photos (${_stats.value.archivedB2} in B2)"
 
@@ -1170,6 +1230,7 @@ class FolioRepository private constructor(private val appContext: Context) {
         private const val PERIODIC_DCIM_WORK = "folio_dcim_periodic_backup"
         private const val ONESHOT_DCIM_WORK = "folio_dcim_oneshot_backup"
         private const val KEY_SOURCE_CLASSIFIER_V2 = "migration.source_classifier_v2"
+        const val TRASH_RETENTION_DAYS = 30L
 
         @Volatile
         private var instance: FolioRepository? = null
