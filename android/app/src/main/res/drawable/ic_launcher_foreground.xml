@@ -4,28 +4,19 @@
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-    <!-- Outer Alabaster Monolith frame (52x44 centered at 54,54 -> 28..80, 32..76) -->
+    <!-- Minimalist polaroid print frame (warm parchment) -->
     <path
-        android:fillColor="#FFFFFF"
-        android:pathData="M36,32 L72,32 Q80,32 80,40 L80,68 Q80,76 72,76 L36,76 Q28,76 28,68 L28,40 Q28,32 36,32 Z"
-        android:strokeWidth="1.6"
-        android:strokeColor="#DCE0E6" />
-    <!-- Inner dark monolith viewfinder plate -->
+        android:fillColor="#F4E9CF"
+        android:pathData="M34,30 L74,30 C76.8,30 79,32.2 79,35 L79,73 C79,75.8 76.8,78 74,78 L34,78 C31.2,78 29,75.8 29,73 L29,35 C29,32.2 31.2,30 34,30 Z" />
+    <!-- Espresso photo window -->
     <path
-        android:fillColor="#171614"
-        android:pathData="M39,38 L69,38 Q74,38 74,43 L74,65 Q74,70 69,70 L39,70 Q34,70 34,65 L34,43 Q34,38 39,38 Z" />
-    <!-- Crisp carved viewfinder aperture ring -->
+        android:fillColor="#1B1510"
+        android:pathData="M36,36 L72,36 C73.1,36 74,36.9 74,38 L74,64 C74,65.1 73.1,66 72,66 L36,66 C34.9,66 34,65.1 34,64 L34,38 C34,36.9 34.9,36 36,36 Z" />
+    <!-- Sun & peak inside the frame (warm parchment) -->
     <path
-        android:fillColor="#00000000"
-        android:pathData="M54,45.5 A8.5,8.5 0 1,0 54,62.5 A8.5,8.5 0 1,0 54,45.5 Z"
-        android:strokeWidth="2.2"
-        android:strokeColor="#FBFAF6" />
-    <!-- Inner shutter dot -->
+        android:fillColor="#F4E9CF"
+        android:pathData="M62,45 m-4,0 a4,4 0 1,0 8,0 a4,4 0 1,0 -8,0" />
     <path
-        android:fillColor="#FBFAF6"
-        android:pathData="M54,51.6 A2.4,2.4 0 1,0 54,56.4 A2.4,2.4 0 1,0 54,51.6 Z" />
-    <!-- Top-right B2 / Vault green status indicator dot -->
-    <path
-        android:fillColor="#10855B"
-        android:pathData="M67.5,42.3 A2.3,2.3 0 1,0 67.5,46.9 A2.3,2.3 0 1,0 67.5,42.3 Z" />
+        android:fillColor="#F4E9CF"
+        android:pathData="M36,64 L49,49 L58,59 L63,54 L72,64 Z" />
 </vector>
