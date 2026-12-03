@@ -486,18 +486,31 @@ fun ViewerScreen(
                         animationSpec = tween(180),
                         label = "viewerRotation",
                     )
-                    val viewerCacheKey = "v1_${pageAsset.sha256}_${pageAsset.editSignature}"
-                    val thumbPlaceholderKey = "t320_${pageAsset.sha256}_${pageAsset.editSignature}"
-                    val dragScale = if (isCurrent && !pageCropMode) (1f - dismissProgress * 0.16f) else 1f
-                    val dragY = if (isCurrent && !pageCropMode) dismissOffsetY.value else 0f
-                    AsyncImage(
-                        model = ImageRequest.Builder(context)
+                    val viewerCacheKey = if (alreadyBaked) {
+                        "v1_${pageAsset.sha256}_${pageAsset.editSignature}"
+                    } else {
+                        "v1_${pageAsset.sha256}"
+                    }
+                    val thumbPlaceholderKey = if (alreadyBaked) {
+                        "t320_${pageAsset.sha256}_${pageAsset.editSignature}"
+                    } else {
+                        "t320_${pageAsset.sha256}"
+                    }
+                    var lastLoadedKey by remember(pageAsset.sha256) { mutableStateOf<String?>(null) }
+                    val imageRequest = remember(imageModel, viewerCacheKey, thumbPlaceholderKey) {
+                        ImageRequest.Builder(context)
                             .data(imageModel)
                             .memoryCacheKey(viewerCacheKey)
                             .diskCacheKey(viewerCacheKey)
-                            .placeholderMemoryCacheKey(thumbPlaceholderKey)
+                            .placeholderMemoryCacheKey(lastLoadedKey ?: thumbPlaceholderKey)
                             .crossfade(false)
-                            .build(),
+                            .build()
+                    }
+                    val dragScale = if (isCurrent && !pageCropMode) (1f - dismissProgress * 0.16f) else 1f
+                    val dragY = if (isCurrent && !pageCropMode) dismissOffsetY.value else 0f
+                    AsyncImage(
+                        model = imageRequest,
+                        onSuccess = { lastLoadedKey = viewerCacheKey },
                         contentDescription = pageAsset.filename,
                         contentScale = ContentScale.Fit,
                         modifier = Modifier

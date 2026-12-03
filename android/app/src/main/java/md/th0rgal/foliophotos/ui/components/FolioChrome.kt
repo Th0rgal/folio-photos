@@ -561,8 +561,12 @@ fun PhotoGridTile(
     val context = LocalContext.current
     val haptics = LocalHapticFeedback.current
     val rot = if (alreadyMaterialized) 0f else asset.rotateCw.toFloat()
-    val request = remember(asset.sha256, asset.editSignature, imageModel) {
-        val cacheKey = "t320_${asset.sha256}_${asset.editSignature}"
+    val cacheKey = if (alreadyMaterialized) {
+        "t320_${asset.sha256}_${asset.editSignature}"
+    } else {
+        "t320_${asset.sha256}"
+    }
+    val request = remember(cacheKey, imageModel) {
         ImageRequest.Builder(context)
             .data(imageModel)
             .size(320, 320)
