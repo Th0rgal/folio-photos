@@ -863,7 +863,7 @@ impl Catalog {
         })?;
         for row in rows {
             let (sha, state_json) = row?;
-            if let Ok(state) = serde_json::from_str::<AssetEditState>(&state_json) {
+            if let Ok(state) = serde_json::from_str::<EditRecipe>(&state_json) {
                 if let Some(hlc) = state.hidden_hlc {
                     if hlc.wall_ms > 0 && hlc.wall_ms <= cutoff_ms {
                         expired.push(sha);
