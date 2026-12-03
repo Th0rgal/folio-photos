@@ -5,6 +5,7 @@ import coil.ImageLoader
 import coil.ImageLoaderFactory
 import coil.disk.DiskCache
 import coil.memory.MemoryCache
+import md.th0rgal.foliophotos.data.FolioDatabase
 import okhttp3.Dispatcher
 import okhttp3.OkHttpClient
 import java.util.concurrent.TimeUnit
@@ -31,6 +32,10 @@ class FolioApplication : Application(), ImageLoaderFactory {
             .retryOnConnectionFailure(true)
             .build()
 
+        val cacheMaxMb = runCatching {
+            FolioDatabase(this).loadSettings().cacheMaxMb
+        }.getOrDefault(512).coerceIn(128, 4096)
+
         return ImageLoader.Builder(this)
             .okHttpClient(httpClient)
             .memoryCache {
@@ -41,7 +46,7 @@ class FolioApplication : Application(), ImageLoaderFactory {
             .diskCache {
                 DiskCache.Builder()
                     .directory(cacheDir.resolve("coil_thumbs"))
-                    .maxSizeBytes(512L * 1024L * 1024L)
+                    .maxSizeBytes(cacheMaxMb.toLong() * 1024L * 1024L)
                     .build()
             }
             .allowHardware(true)

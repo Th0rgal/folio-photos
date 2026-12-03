@@ -28,10 +28,13 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CloudSync
+import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.HighQuality
 import androidx.compose.material.icons.rounded.PhoneAndroid
 import androidx.compose.material.icons.rounded.PhotoCamera
+import androidx.compose.material.icons.rounded.Storage
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -39,7 +42,9 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -54,11 +59,14 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import md.th0rgal.foliophotos.CoverFavoritesActivity
 import md.th0rgal.foliophotos.data.FolioRepository
 import md.th0rgal.foliophotos.data.HubHealth
 import md.th0rgal.foliophotos.data.SyncSettings
 import md.th0rgal.foliophotos.data.VaultStats
+import md.th0rgal.foliophotos.data.ViewerQuality
 import md.th0rgal.foliophotos.ui.components.FrostedGlassPill
 import md.th0rgal.foliophotos.ui.components.formatBytes
 import md.th0rgal.foliophotos.ui.components.formatLastSync
@@ -94,6 +102,12 @@ fun VaultSyncScreen(
     var advancedExpanded by remember { mutableStateOf(false) }
     var hubUrlDraft by remember(settings.hubUrl) { mutableStateOf(settings.hubUrl) }
     var deviceIdDraft by remember(settings.deviceId) { mutableStateOf(settings.deviceId) }
+    var cacheBytes by remember { mutableLongStateOf(0L) }
+    var clearingCache by remember { mutableStateOf(false) }
+
+    LaunchedEffect(stats.totalAssets, stats.pinnedBytes) {
+        cacheBytes = withContext(Dispatchers.IO) { repo.computeCacheUsageBytes() }
+    }
 
     LazyColumn(
         modifier = Modifier
@@ -113,11 +127,12 @@ fun VaultSyncScreen(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(bottom = 4.dp),
+                    .padding(bottom = 4.dp)
+                    .height(42.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    text = "Sync",
+                    text = "Settings",
                     fontFamily = FolioDisplaySerif,
                     fontSize = 30.sp,
                     fontWeight = FontWeight.Normal,
@@ -161,6 +176,11 @@ fun VaultSyncScreen(
                     }
                 }
             }
+        }
+
+        // Section: Sync
+        item {
+            SettingsSectionLabel(title = "SYNC")
         }
 
         // Primary Sync Card
@@ -253,6 +273,184 @@ fun VaultSyncScreen(
                     )
                 }
             }
+        }
+
+        // Section: Storage & Cache
+        item {
+            SettingsSectionLabel(title = "STORAGE & CACHE")
+        }
+
+        item {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(c.surface)
+                    .border(1.dp, c.hairline, RoundedCornerShape(16.dp))
+                    .padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Storage,
+                            contentDescription = null,
+                            tint = c.secondary,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Column {
+                            Text(
+                                text = "Local Image Cache",
+                                fontFamily = FolioBodySans,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = c.ink,
+                            )
+                            Text(
+                                text = "${formatBytes(cacheBytes)} cached · ${formatBytes(stats.pinnedBytes)} favorites",
+                                fontFamily = FolioBodySans,
+                                fontSize = 12.sp,
+                                color = c.muted,
+                            )
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(c.elevated)
+                            .border(1.dp, c.hairline, RoundedCornerShape(999.dp))
+                            .orbPressClickable(enabled = !clearingCache && cacheBytes > 0L) {
+                                clearingCache = true
+                                repo.clearImageCache { remaining ->
+                                    cacheBytes = remaining
+                                    clearingCache = false
+                                }
+                            }
+                            .padding(horizontal = 12.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.DeleteSweep,
+                            contentDescription = null,
+                            tint = c.secondary,
+                            modifier = Modifier.size(14.dp),
+                        )
+                        Text(
+                            text = if (clearingCache) "Clearing…" else "Clear",
+                            fontFamily = FolioBodySans,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = c.ink,
+                        )
+                    }
+                }
+
+                HorizontalDivider(color = c.hairline, thickness = 1.dp)
+
+                // Cache storage limit selector
+                Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
+                    Text(
+                        text = "Cache storage limit",
+                        fontFamily = FolioBodySans,
+                        fontSize = 13.sp,
+                        color = c.ink,
+                    )
+                    SegmentedOptionRow(
+                        options = listOf(256 to "256 MB", 512 to "512 MB", 1024 to "1 GB", 2048 to "2 GB"),
+                        selectedValue = settings.cacheMaxMb,
+                        onSelect = { mb -> repo.updateSettings { it.copy(cacheMaxMb = mb) } },
+                    )
+                }
+
+                // Max cached photos selector
+                Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
+                    Text(
+                        text = "Photos to keep cached",
+                        fontFamily = FolioBodySans,
+                        fontSize = 13.sp,
+                        color = c.ink,
+                    )
+                    SegmentedOptionRow(
+                        options = listOf(250 to "250", 500 to "500", 1000 to "1000", 0 to "All"),
+                        selectedValue = settings.maxCachedPhotos,
+                        onSelect = { count -> repo.updateSettings { it.copy(maxCachedPhotos = count) } },
+                    )
+                }
+
+                HorizontalDivider(color = c.hairline, thickness = 1.dp)
+
+                CompactToggleRow(
+                    title = "Always keep favorites offline",
+                    checked = settings.autoCacheFavorites,
+                    onCheckedChange = { checked ->
+                        repo.updateSettings { it.copy(autoCacheFavorites = checked) }
+                    },
+                )
+            }
+        }
+
+        // Section: Image Quality
+        item {
+            SettingsSectionLabel(title = "IMAGE QUALITY")
+        }
+
+        item {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(c.surface)
+                    .border(1.dp, c.hairline, RoundedCornerShape(16.dp))
+                    .padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.HighQuality,
+                        contentDescription = null,
+                        tint = c.secondary,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Column {
+                        Text(
+                            text = "Viewer Quality",
+                            fontFamily = FolioBodySans,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = c.ink,
+                        )
+                        Text(
+                            text = settings.viewerQuality.summary,
+                            fontFamily = FolioBodySans,
+                            fontSize = 12.sp,
+                            color = c.muted,
+                        )
+                    }
+                }
+                SegmentedOptionRow(
+                    options = ViewerQuality.entries.map { it to it.label },
+                    selectedValue = settings.viewerQuality,
+                    onSelect = { q -> repo.updateSettings { it.copy(viewerQuality = q) } },
+                )
+            }
+        }
+
+        // Section: Camera Roll
+        item {
+            SettingsSectionLabel(title = "CAMERA ROLL")
         }
 
         // Camera Roll Card
@@ -556,6 +754,61 @@ fun VaultSyncScreen(
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingsSectionLabel(title: String) {
+    val c = FolioThemeTokens.colors
+    Text(
+        text = title,
+        style = folioMonoStyle(
+            size = 10.sp,
+            weight = FontWeight.Medium,
+            color = c.muted,
+        ),
+        modifier = Modifier.padding(start = 4.dp, top = 4.dp),
+    )
+}
+
+@Composable
+private fun <T> SegmentedOptionRow(
+    options: List<Pair<T, String>>,
+    selectedValue: T,
+    onSelect: (T) -> Unit,
+) {
+    val c = FolioThemeTokens.colors
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        options.forEach { (value, label) ->
+            val selected = value == selectedValue
+            val shape = RoundedCornerShape(10.dp)
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .clip(shape)
+                    .background(if (selected) c.ink else c.elevated)
+                    .border(
+                        width = if (selected) 0.dp else 1.dp,
+                        color = if (selected) c.ink else c.hairline,
+                        shape = shape,
+                    )
+                    .orbPressClickable { onSelect(value) }
+                    .padding(vertical = 8.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = label,
+                    fontFamily = FolioBodySans,
+                    fontSize = 12.sp,
+                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                    color = if (selected) c.canvas else c.secondary,
+                    maxLines = 1,
+                )
             }
         }
     }

@@ -2,14 +2,17 @@ package md.th0rgal.foliophotos.ui
 
 import android.Manifest
 import android.os.Build
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -40,6 +43,7 @@ import md.th0rgal.foliophotos.data.FolioRepository
 import md.th0rgal.foliophotos.data.FolioTab
 import md.th0rgal.foliophotos.data.PhotoAsset
 import md.th0rgal.foliophotos.ui.components.FolioBottomPillBar
+import md.th0rgal.foliophotos.ui.components.SelectionDeletePill
 import md.th0rgal.foliophotos.ui.screens.LibraryScreen
 import md.th0rgal.foliophotos.ui.screens.VaultSyncScreen
 import md.th0rgal.foliophotos.ui.screens.ViewerScreen
@@ -56,10 +60,16 @@ fun FolioApp(repo: FolioRepository) {
     val syncMessage by repo.syncMessage.collectAsState()
 
     var activeTab by remember { mutableStateOf(FolioTab.FAVORITES) }
+    var selectedShas by remember { mutableStateOf<Set<String>>(emptySet()) }
     var viewerOpen by remember { mutableStateOf(false) }
     var viewerShas by remember { mutableStateOf<List<String>>(emptyList()) }
     var viewerInitialIndex by remember { mutableIntStateOf(0) }
     var hasMediaPerm by remember { mutableStateOf(repo.hasMediaPermission()) }
+
+    val selectionMode = selectedShas.isNotEmpty() && activeTab != FolioTab.VAULT
+    BackHandler(enabled = selectionMode && !viewerOpen) {
+        selectedShas = emptySet()
+    }
 
     val mediaPermission = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
         Manifest.permission.READ_MEDIA_IMAGES
@@ -141,10 +151,19 @@ fun FolioApp(repo: FolioRepository) {
                     hasMediaPerm = hasMediaPerm,
                     favoritesMode = false,
                     bottomPadding = contentBottomPadding,
+                    selectedShas = selectedShas,
+                    onToggleSelect = { sha ->
+                        selectedShas = if (sha in selectedShas) selectedShas - sha else selectedShas + sha
+                    },
+                    onSelectAll = { all -> selectedShas = all },
+                    onClearSelection = { selectedShas = emptySet() },
                     onOpenPhoto = openViewer,
                     onSyncNow = { repo.syncNow() },
                     onRequestMediaPermission = { mediaPermLauncher.launch(mediaPermission) },
-                    onOpenVaultTab = { activeTab = FolioTab.VAULT },
+                    onOpenVaultTab = {
+                        selectedShas = emptySet()
+                        activeTab = FolioTab.VAULT
+                    },
                 )
 
                 FolioTab.FAVORITES -> LibraryScreen(
@@ -156,10 +175,19 @@ fun FolioApp(repo: FolioRepository) {
                     hasMediaPerm = hasMediaPerm,
                     favoritesMode = true,
                     bottomPadding = contentBottomPadding,
+                    selectedShas = selectedShas,
+                    onToggleSelect = { sha ->
+                        selectedShas = if (sha in selectedShas) selectedShas - sha else selectedShas + sha
+                    },
+                    onSelectAll = { all -> selectedShas = all },
+                    onClearSelection = { selectedShas = emptySet() },
                     onOpenPhoto = openViewer,
                     onSyncNow = { repo.syncNow() },
                     onRequestMediaPermission = { mediaPermLauncher.launch(mediaPermission) },
-                    onOpenVaultTab = { activeTab = FolioTab.VAULT },
+                    onOpenVaultTab = {
+                        selectedShas = emptySet()
+                        activeTab = FolioTab.VAULT
+                    },
                 )
 
                 FolioTab.VAULT -> VaultSyncScreen(
@@ -176,7 +204,7 @@ fun FolioApp(repo: FolioRepository) {
             }
         }
 
-        // Floating Monolith frosted-glass bottom pill bar (adapts cleanly left of twin cameras on Razr cover display)
+        // Floating bottom dock: swaps cleanly between navigation pill and single red Delete pill in Select Mode
         AnimatedVisibility(
             visible = !viewerOpen,
             enter = fadeIn(tween(160)),
@@ -192,12 +220,35 @@ fun FolioApp(repo: FolioRepository) {
                     .padding(bottom = 14.dp)
             },
         ) {
-            FolioBottomPillBar(
-                activeTab = activeTab,
-                favoritesCount = stats.favorites,
-                onSelect = { activeTab = it },
-                hazeState = appHazeState,
-            )
+            AnimatedContent(
+                targetState = selectionMode,
+                transitionSpec = {
+                    fadeIn(tween(140)) togetherWith fadeOut(tween(110))
+                },
+                label = "bottomDockMode",
+            ) { inSelection ->
+                if (inSelection) {
+                    SelectionDeletePill(
+                        selectedCount = selectedShas.size,
+                        onDelete = {
+                            val toDelete = selectedShas.toList()
+                            selectedShas = emptySet()
+                            repo.deleteAssets(toDelete)
+                        },
+                        hazeState = appHazeState,
+                    )
+                } else {
+                    FolioBottomPillBar(
+                        activeTab = activeTab,
+                        favoritesCount = stats.favorites,
+                        onSelect = { tab ->
+                            selectedShas = emptySet()
+                            activeTab = tab
+                        },
+                        hazeState = appHazeState,
+                    )
+                }
+            }
         }
 
         // Fullscreen Monolith Frosted-Glass Swipeable Photo Viewer Overlay (matching Fuji Bridge)

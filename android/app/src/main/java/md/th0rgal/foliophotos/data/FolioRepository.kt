@@ -17,6 +17,7 @@ import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
+import coil.Coil
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -458,7 +459,52 @@ class FolioRepository private constructor(private val appContext: Context) {
             return File(asset.pinnedLocalPath)
         }
         val base = _settings.value.hubUrl.trimEnd('/')
-        return "$base/v1/deriv/t1/${asset.sha256}"
+        return when (_settings.value.viewerQuality) {
+            ViewerQuality.DATA_SAVER -> "$base/v1/deriv/t0/${asset.sha256}"
+            ViewerQuality.BALANCED, ViewerQuality.HIGH -> "$base/v1/deriv/t1/${asset.sha256}"
+            ViewerQuality.ORIGINAL -> "$base/v1/original/${asset.sha256}"
+        }
+    }
+
+    /**
+     * Computes total disk bytes used by Coil's thumbnail/viewer disk cache plus local
+     * non-favorite derivative cache (`files/deriv`).
+     */
+    fun computeCacheUsageBytes(): Long {
+        fun dirSize(dir: File): Long {
+            if (!dir.exists()) return 0L
+            var total = 0L
+            dir.walkTopDown().forEach { f ->
+                if (f.isFile) total += f.length()
+            }
+            return total
+        }
+        return dirSize(appContext.cacheDir.resolve("coil_thumbs")) +
+            dirSize(appContext.filesDir.resolve("deriv"))
+    }
+
+    /**
+     * Clears Coil memory + disk caches and temporary non-favorite derivatives while
+     * keeping all pinned offline Favorites untouched.
+     */
+    @OptIn(coil.annotation.ExperimentalCoilApi::class)
+    fun clearImageCache(onDone: ((Long) -> Unit)? = null) {
+        scope.launch {
+            runCatching {
+                val loader = Coil.imageLoader(appContext)
+                loader.memoryCache?.clear()
+                loader.diskCache?.clear()
+            }
+            runCatching {
+                appContext.filesDir.resolve("deriv").walkBottomUp().forEach { f ->
+                    if (f.isFile) f.delete()
+                }
+            }
+            val remaining = computeCacheUsageBytes()
+            withContext(Dispatchers.Main) {
+                onDone?.invoke(remaining)
+            }
+        }
     }
 
     /**
@@ -804,6 +850,7 @@ class FolioRepository private constructor(private val appContext: Context) {
      * so reopening or browsing favorites is always instant even without network.
      */
     fun ensureFavoriteCached(sha256: String) {
+        if (!_settings.value.autoCacheFavorites) return
         scope.launch {
             val asset = db.getAsset(sha256) ?: return@launch
             if (!asset.favorite) return@launch
@@ -1054,16 +1101,22 @@ class FolioRepository private constructor(private val appContext: Context) {
                             }
                         }
                     }
+                    val warmLimit = when (val maxPhotos = settings.maxCachedPhotos) {
+                        0 -> 120
+                        else -> maxPhotos.coerceAtMost(120)
+                    }
                     val missingT0 = snapshotAssets
                         .filter { it.localPath.isNullOrBlank() && !vaultManager.tier0File(it.sha256).exists() }
-                        .take(40)
+                        .take(warmLimit)
                     for (a in missingT0) {
                         val bytes = syncClient.downloadTier0(activeHubUrl, a.sha256)
                         if (bytes != null && bytes.isNotEmpty()) {
                             runCatching { vaultManager.tier0File(a.sha256).writeBytes(bytes) }
                         }
                     }
-                    vaultManager.reconcile(syncClient, settings, allowNetwork = true)
+                    if (settings.autoCacheFavorites) {
+                        vaultManager.reconcile(syncClient, settings, allowNetwork = true)
+                    }
                     reloadLocalState()
                 }
                 if (settings.autoBackupDcim && hasMediaPermission()) {

@@ -174,7 +174,19 @@ enum class LibraryFilter(val label: String) {
 enum class FolioTab(val label: String) {
     LIBRARY("Library"),
     FAVORITES("Favorites"),
-    VAULT("Sync"),
+    VAULT("Settings"),
+}
+
+enum class ViewerQuality(val wireName: String, val label: String, val summary: String) {
+    DATA_SAVER("saver", "Saver", "Fast 512px preview · minimal bandwidth"),
+    BALANCED("balanced", "Balanced", "Sharp 2048px preview · instant loading"),
+    HIGH("high", "High", "2048px full-detail decode"),
+    ORIGINAL("original", "Original", "Full camera original from hub when available");
+
+    companion object {
+        fun fromWire(raw: String?): ViewerQuality =
+            entries.firstOrNull { it.wireName.equals(raw?.trim(), ignoreCase = true) } ?: BALANCED
+    }
 }
 
 data class CropRect(
@@ -775,6 +787,10 @@ data class SyncSettings(
     val pinOriginalsOnWifi: Boolean = false,
     val mirrorFavoritesToGallery: Boolean = true,
     val autoBackupDcim: Boolean = true,
+    val cacheMaxMb: Int = 512,
+    val maxCachedPhotos: Int = 500,
+    val viewerQuality: ViewerQuality = ViewerQuality.BALANCED,
+    val autoCacheFavorites: Boolean = true,
 )
 
 data class HubHealth(

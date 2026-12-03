@@ -583,6 +583,10 @@ class FolioDatabase(context: Context) : SQLiteOpenHelper(
         pinOriginalsOnWifi = getSyncValue(KEY_PIN_ORIGINALS_WIFI)?.toBooleanStrictOrNull() ?: false,
         mirrorFavoritesToGallery = getSyncValue(KEY_MIRROR_GALLERY)?.toBooleanStrictOrNull() ?: true,
         autoBackupDcim = getSyncValue(KEY_AUTO_BACKUP_DCIM)?.toBooleanStrictOrNull() ?: true,
+        cacheMaxMb = (getSyncValue(KEY_CACHE_MAX_MB)?.toIntOrNull() ?: 512).coerceIn(128, 4096),
+        maxCachedPhotos = (getSyncValue(KEY_MAX_CACHED_PHOTOS)?.toIntOrNull() ?: 500).coerceAtLeast(0),
+        viewerQuality = ViewerQuality.fromWire(getSyncValue(KEY_VIEWER_QUALITY)),
+        autoCacheFavorites = getSyncValue(KEY_AUTO_CACHE_FAVORITES)?.toBooleanStrictOrNull() ?: true,
     )
 
     @Synchronized
@@ -592,6 +596,10 @@ class FolioDatabase(context: Context) : SQLiteOpenHelper(
         setSyncValue(KEY_PIN_ORIGINALS_WIFI, settings.pinOriginalsOnWifi.toString())
         setSyncValue(KEY_MIRROR_GALLERY, settings.mirrorFavoritesToGallery.toString())
         setSyncValue(KEY_AUTO_BACKUP_DCIM, settings.autoBackupDcim.toString())
+        setSyncValue(KEY_CACHE_MAX_MB, settings.cacheMaxMb.coerceIn(128, 4096).toString())
+        setSyncValue(KEY_MAX_CACHED_PHOTOS, settings.maxCachedPhotos.coerceAtLeast(0).toString())
+        setSyncValue(KEY_VIEWER_QUALITY, settings.viewerQuality.wireName)
+        setSyncValue(KEY_AUTO_CACHE_FAVORITES, settings.autoCacheFavorites.toString())
     }
 
     @Synchronized
@@ -699,6 +707,10 @@ class FolioDatabase(context: Context) : SQLiteOpenHelper(
         const val KEY_PIN_ORIGINALS_WIFI = "settings.pin_originals_wifi"
         const val KEY_MIRROR_GALLERY = "settings.mirror_gallery"
         const val KEY_AUTO_BACKUP_DCIM = "settings.auto_backup_dcim"
+        const val KEY_CACHE_MAX_MB = "settings.cache_max_mb"
+        const val KEY_MAX_CACHED_PHOTOS = "settings.max_cached_photos"
+        const val KEY_VIEWER_QUALITY = "settings.viewer_quality"
+        const val KEY_AUTO_CACHE_FAVORITES = "settings.auto_cache_favorites"
         const val KEY_REMOTE_HLC_CURSOR = "sync.remote_hlc_cursor"
         const val KEY_LAST_SYNC_AT = "sync.last_sync_at"
         const val KEY_MEDIA_PERM_ASKED = "ui.media_perm_asked"

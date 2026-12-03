@@ -1,6 +1,5 @@
 package md.th0rgal.foliophotos.ui.screens
 
-import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
@@ -9,8 +8,6 @@ import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
-import androidx.compose.animation.slideInVertically
-import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
@@ -47,7 +44,6 @@ import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Collections
 import androidx.compose.material.icons.rounded.CloudOff
-import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.FavoriteBorder
 import androidx.compose.material.icons.rounded.PhotoCamera
 import androidx.compose.material.icons.rounded.PhotoLibrary
@@ -66,6 +62,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
@@ -124,6 +121,10 @@ fun LibraryScreen(
     hasMediaPerm: Boolean,
     favoritesMode: Boolean,
     bottomPadding: Dp,
+    selectedShas: Set<String>,
+    onToggleSelect: (String) -> Unit,
+    onSelectAll: (Set<String>) -> Unit,
+    onClearSelection: () -> Unit,
     onOpenPhoto: (List<PhotoAsset>, Int) -> Unit,
     onSyncNow: () -> Unit,
     onRequestMediaPermission: () -> Unit,
@@ -134,12 +135,7 @@ fun LibraryScreen(
     var activeRecipe by remember(favoritesMode) { mutableStateOf<String?>(null) }
     var searchExpanded by remember(favoritesMode) { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
-    var selectedShas by remember(favoritesMode) { mutableStateOf<Set<String>>(emptySet()) }
     val selectionMode = selectedShas.isNotEmpty()
-
-    BackHandler(enabled = selectionMode) {
-        selectedShas = emptySet()
-    }
 
     // Automatically ensure liked/favorited photos are downloaded and pinned locally offline
     LaunchedEffect(assets) {
@@ -283,18 +279,19 @@ fun LibraryScreen(
         Column(
             modifier = Modifier.fillMaxSize(),
         ) {
-        // Calm top header (switches cleanly to Selection Bar when long-pressing a photo)
+        // Calm top header (fixed height so entering/exiting selection mode never shifts the grid)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(start = 18.dp, end = 18.dp, top = 14.dp, bottom = 10.dp),
+                .padding(start = 18.dp, end = 18.dp, top = 14.dp, bottom = 10.dp)
+                .height(42.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             if (selectionMode) {
                 Text(
                     text = "${selectedShas.size} selected",
                     fontFamily = FolioDisplaySerif,
-                    fontSize = 26.sp,
+                    fontSize = 30.sp,
                     fontWeight = FontWeight.Normal,
                     color = c.ink,
                 )
@@ -309,10 +306,10 @@ fun LibraryScreen(
                         cornerRadius = 999.dp,
                         darkGlass = c.isDark,
                         modifier = Modifier.orbPressClickable {
-                            selectedShas = if (allSelected) {
-                                emptySet()
+                            if (allSelected) {
+                                onClearSelection()
                             } else {
-                                orderedVisibleAssets.mapTo(LinkedHashSet()) { it.sha256 }
+                                onSelectAll(orderedVisibleAssets.mapTo(LinkedHashSet()) { it.sha256 })
                             }
                         },
                     ) {
@@ -326,7 +323,7 @@ fun LibraryScreen(
                         hazeState = null,
                         cornerRadius = 999.dp,
                         darkGlass = c.isDark,
-                        modifier = Modifier.orbPressClickable { selectedShas = emptySet() },
+                        modifier = Modifier.orbPressClickable(onClick = onClearSelection),
                     ) {
                         Text(
                             text = "Cancel",
@@ -523,6 +520,12 @@ fun LibraryScreen(
             Spacer(modifier = Modifier.height(8.dp))
         }
 
+        val latestSelectionMode by rememberUpdatedState(selectionMode)
+        val latestOnToggleSelect by rememberUpdatedState(onToggleSelect)
+        val latestOnOpenPhoto by rememberUpdatedState(onOpenPhoto)
+        val latestOrderedAssets by rememberUpdatedState(orderedVisibleAssets)
+        val latestIndexBySha by rememberUpdatedState(indexBySha)
+
         // Photo grid when non-empty (with iOS-style right-edge fast scrollbar)
         if (filtered.isNotEmpty()) {
             Box(
@@ -538,7 +541,7 @@ fun LibraryScreen(
                         start = 12.dp,
                         end = 12.dp,
                         top = 4.dp,
-                        bottom = if (selectionMode) bottomPadding + 68.dp else bottomPadding,
+                        bottom = bottomPadding,
                     ),
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp),
@@ -580,23 +583,19 @@ fun LibraryScreen(
                             }
                             val alreadyBaked = resolved?.second ?: false
                             val isSelected = asset.sha256 in selectedShas
-                            val handleClick = remember(asset.sha256, indexBySha, selectionMode, selectedShas) {
+                            val handleClick = remember(asset.sha256) {
                                 {
-                                    if (selectionMode) {
-                                        selectedShas = if (asset.sha256 in selectedShas) {
-                                            selectedShas - asset.sha256
-                                        } else {
-                                            selectedShas + asset.sha256
-                                        }
+                                    if (latestSelectionMode) {
+                                        latestOnToggleSelect(asset.sha256)
                                     } else {
-                                        val idx = indexBySha[asset.sha256] ?: 0
-                                        onOpenPhoto(orderedVisibleAssets, idx)
+                                        val idx = latestIndexBySha[asset.sha256] ?: 0
+                                        latestOnOpenPhoto(latestOrderedAssets, idx)
                                     }
                                 }
                             }
-                            val handleLongClick = remember(asset.sha256, selectedShas) {
+                            val handleLongClick = remember(asset.sha256) {
                                 {
-                                    selectedShas = selectedShas + asset.sha256
+                                    latestOnToggleSelect(asset.sha256)
                                 }
                             }
                             PhotoGridTile(
@@ -604,7 +603,6 @@ fun LibraryScreen(
                                 imageModel = model,
                                 alreadyMaterialized = alreadyBaked,
                                 onClick = handleClick,
-                                selectionMode = selectionMode,
                                 selected = isSelected,
                                 onLongClick = handleLongClick,
                             )
@@ -617,62 +615,12 @@ fun LibraryScreen(
                     IosFastScrollbar(
                         gridState = gridState,
                         itemMonthKeys = gridItemMonthKeys,
-                        bottomPadding = if (selectionMode) bottomPadding + 68.dp else bottomPadding,
+                        bottomPadding = bottomPadding,
                         modifier = Modifier.align(Alignment.CenterEnd),
                     )
                 }
             }
         }
-        }
-
-        // Floating frosted batch-action dock in Select Mode (quick Delete)
-        AnimatedVisibility(
-            visible = selectionMode,
-            enter = fadeIn(tween(150)) + slideInVertically { it / 2 },
-            exit = fadeOut(tween(130)) + slideOutVertically { it / 2 },
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .padding(bottom = bottomPadding + 10.dp),
-        ) {
-            FrostedGlassPill(
-                hazeState = null,
-                cornerRadius = 999.dp,
-                darkGlass = c.isDark,
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(999.dp))
-                            .background(Color(0xFFE05D5D).copy(alpha = if (c.isDark) 0.22f else 0.14f))
-                            .orbPressClickable {
-                                val toDelete = selectedShas.toList()
-                                selectedShas = emptySet()
-                                repo.deleteAssets(toDelete)
-                            }
-                            .padding(horizontal = 16.dp, vertical = 9.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.DeleteOutline,
-                            contentDescription = "Delete selected",
-                            tint = Color(0xFFE05D5D),
-                            modifier = Modifier.size(18.dp),
-                        )
-                        Text(
-                            text = "Delete (${selectedShas.size})",
-                            fontFamily = FolioBodySans,
-                            fontSize = 13.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = Color(0xFFE05D5D),
-                        )
-                    }
-                }
-            }
         }
 
         if (filtered.isEmpty()) {

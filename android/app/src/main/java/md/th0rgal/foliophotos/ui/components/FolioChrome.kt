@@ -17,10 +17,11 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Check
-import androidx.compose.material.icons.rounded.CloudDone
+import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FavoriteBorder
 import androidx.compose.material.icons.rounded.PhotoLibrary
+import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -194,7 +195,7 @@ fun FolioBottomPillBar(
             )
             PillTabItem(
                 label = FolioTab.VAULT.label,
-                icon = Icons.Rounded.CloudDone,
+                icon = Icons.Rounded.Settings,
                 selected = activeTab == FolioTab.VAULT,
                 badge = null,
                 accentTint = null,
@@ -202,6 +203,76 @@ fun FolioBottomPillBar(
                 onClick = { onSelect(FolioTab.VAULT) },
             )
         }
+    }
+}
+
+/**
+ * Single clean red frosted pill that replaces the bottom navigation bar in Select Mode
+ * (no outer container / no double border).
+ */
+@Composable
+fun SelectionDeletePill(
+    selectedCount: Int,
+    onDelete: () -> Unit,
+    modifier: Modifier = Modifier,
+    hazeState: HazeState? = null,
+) {
+    val c = FolioThemeTokens.colors
+    val shape = RoundedCornerShape(999.dp)
+    val accentRed = Color(0xFFE55B5B)
+    val borderRed = accentRed.copy(alpha = if (c.isDark) 0.42f else 0.35f)
+    val darkStyle = remember {
+        HazeStyle(
+            backgroundColor = Color(0xFF281212),
+            tint = HazeTint(Color(0xFF3A1515).copy(alpha = 0.72f)),
+            blurRadius = 22.dp,
+            noiseFactor = 0.02f,
+        )
+    }
+    val lightStyle = remember {
+        HazeStyle(
+            backgroundColor = Color(0xFFFDF0F0),
+            tint = HazeTint(Color(0xFFFDE8E8).copy(alpha = 0.82f)),
+            blurRadius = 22.dp,
+            noiseFactor = 0.02f,
+        )
+    }
+    val surfaceModifier = if (hazeState != null) {
+        Modifier
+            .clip(shape)
+            .hazeEffect(state = hazeState, style = if (c.isDark) darkStyle else lightStyle)
+            .border(0.75.dp, borderRed, shape)
+    } else {
+        Modifier
+            .clip(shape)
+            .background(
+                if (c.isDark) Color(0xFF3A1515).copy(alpha = 0.88f)
+                else Color(0xFFFDE8E8).copy(alpha = 0.94f),
+            )
+            .border(0.75.dp, borderRed, shape)
+    }
+    Row(
+        modifier = modifier
+            .then(surfaceModifier)
+            .orbPressClickable(onClick = onDelete)
+            .padding(horizontal = 20.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(7.dp),
+    ) {
+        Icon(
+            imageVector = Icons.Rounded.DeleteOutline,
+            contentDescription = "Delete selected",
+            tint = accentRed,
+            modifier = Modifier.size(18.dp),
+        )
+        Text(
+            text = "Delete ($selectedCount)",
+            fontFamily = FolioBodySans,
+            fontSize = 13.5.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = accentRed,
+            maxLines = 1,
+        )
     }
 }
 
@@ -349,7 +420,6 @@ fun PhotoGridTile(
     alreadyMaterialized: Boolean,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
-    selectionMode: Boolean = false,
     selected: Boolean = false,
     onLongClick: (() -> Unit)? = null,
 ) {
@@ -439,30 +509,28 @@ fun PhotoGridTile(
             }
         }
 
-        // iOS-style selection indicator badge in top-right when in select mode
-        if (selectionMode) {
+        // Minimal selection checkmark badge on selected tiles only (zero redraw on unselected tiles)
+        if (selected) {
             Box(
                 modifier = Modifier
                     .align(Alignment.TopEnd)
                     .padding(6.dp)
                     .size(22.dp)
                     .clip(CircleShape)
-                    .background(if (selected) c.blue else Color(0xFF141414).copy(alpha = 0.45f))
+                    .background(c.blue)
                     .border(
-                        width = if (selected) 1.5.dp else 1.dp,
-                        color = if (selected) Color.White else Color.White.copy(alpha = 0.72f),
+                        width = 1.5.dp,
+                        color = Color.White,
                         shape = CircleShape,
                     ),
                 contentAlignment = Alignment.Center,
             ) {
-                if (selected) {
-                    Icon(
-                        imageVector = Icons.Rounded.Check,
-                        contentDescription = "Selected",
-                        tint = Color.White,
-                        modifier = Modifier.size(14.dp),
-                    )
-                }
+                Icon(
+                    imageVector = Icons.Rounded.Check,
+                    contentDescription = "Selected",
+                    tint = Color.White,
+                    modifier = Modifier.size(14.dp),
+                )
             }
         }
 
