@@ -2,6 +2,7 @@ package md.th0rgal.foliophotos.ui.screens
 
 import android.content.Intent
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.animateContentSize
@@ -13,6 +14,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -53,8 +55,11 @@ import androidx.compose.material.icons.rounded.ChevronLeft
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Crop
+import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FavoriteBorder
+import androidx.compose.material.icons.rounded.RestartAlt
+import androidx.compose.material.icons.rounded.Rotate90DegreesCcw
 import androidx.compose.material.icons.rounded.Rotate90DegreesCw
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Tune
@@ -81,10 +86,12 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -142,6 +149,7 @@ fun ViewerScreen(
     if (assets.isEmpty()) return
 
     val context = LocalContext.current
+    val haptics = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
     val dark = ObsidianDarkColors
 
@@ -157,6 +165,7 @@ fun ViewerScreen(
     val dismissOffsetY = remember { Animatable(0f) }
     var isDismissDragging by remember { mutableStateOf(false) }
 
+    var toolsBarOpen by remember { mutableStateOf(false) }
     var cropMode by remember { mutableStateOf(false) }
     var draftRotate by remember(currentAsset.sha256, currentAsset.rotateCw) {
         mutableIntStateOf(currentAsset.rotateCw)
@@ -174,6 +183,8 @@ fun ViewerScreen(
 
     LaunchedEffect(currentAsset.sha256) {
         isCurrentPageZoomed = false
+        toolsBarOpen = false
+        cropMode = false
     }
 
     // Prefetch adjacent full-res viewer images into Coil RAM + 512MiB disk cache,
@@ -211,6 +222,7 @@ fun ViewerScreen(
     BackHandler {
         when {
             cropMode -> cropMode = false
+            toolsBarOpen -> toolsBarOpen = false
             infoExpanded -> infoExpanded = false
             else -> onClose()
         }
@@ -319,10 +331,18 @@ fun ViewerScreen(
                             if (pageCropMode) return@pointerInput
                             detectTapGestures(
                                 onTap = {
-                                    if (infoExpanded) {
+                                    when {
+                                        infoExpanded -> infoExpanded = false
+                                        toolsBarOpen -> toolsBarOpen = false
+                                        else -> chromeVisible = !chromeVisible
+                                    }
+                                },
+                                onLongPress = {
+                                    if (isCurrent && scaleAnim.value <= 1.05f && !isDismissDragging) {
+                                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                                         infoExpanded = false
-                                    } else {
-                                        chromeVisible = !chromeVisible
+                                        chromeVisible = true
+                                        toolsBarOpen = !toolsBarOpen
                                     }
                                 },
                                 onDoubleTap = {
@@ -749,6 +769,7 @@ fun ViewerScreen(
                                             selectedAspect = CropAspect.FREE
                                             repo.setEdit(currentAsset.sha256, 0, null)
                                             cropMode = false
+                                            toolsBarOpen = false
                                         }
                                         .padding(horizontal = 14.dp, vertical = 8.dp),
                                 )
@@ -766,6 +787,7 @@ fun ViewerScreen(
                                             val cropToSave = if (cropTouched) draftCrop.clamped() else null
                                             repo.setEdit(currentAsset.sha256, draftRotate, cropToSave)
                                             cropMode = false
+                                            toolsBarOpen = false
                                         }
                                         .padding(horizontal = 18.dp, vertical = 8.dp),
                                 )
@@ -783,126 +805,235 @@ fun ViewerScreen(
                     )
                 }
 
-                // 4-Control Sleek Monolith Frosted Bottom Dock:
-                // 1. Heart  2. Recipe/Info Pill  3. Edit (Crop/Rotate)  4. Share
-                val pillLabel = remember(currentAsset) { formatInfoPillLabel(currentAsset) }
+                // Bottom dock: swaps cleanly between the 4-control base dock
+                // (Heart · Info · Delete · Share) and the long-press Edit Tools bar
+                // (Rotate CCW · Rotate CW · Crop · Reset · Close). Hidden while interactive crop card is open.
+                if (!cropMode) {
+                    val pillLabel = remember(currentAsset) { formatInfoPillLabel(currentAsset) }
+                    val hasEdit = currentAsset.crop != null || currentAsset.rotateCw != 0
 
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
-                ) {
-                    // 1. Clean Minimalist Heart (warm coral-rose #EF7F8B when liked)
-                    FrostedCircleButton(
-                        hazeState = hazeState,
-                        icon = if (currentAsset.favorite) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
-                        contentDescription = if (currentAsset.favorite) "Remove favorite" else "Favorite",
-                        size = 42.dp,
-                        iconSize = 20.dp,
-                        tint = if (currentAsset.favorite) MonolithHeartRose else Color(0xFFF4F4F5),
-                        borderColor = if (currentAsset.favorite) {
-                            MonolithHeartRose.copy(alpha = 0.45f)
-                        } else {
-                            MonolithFrostedHairline
+                    AnimatedContent(
+                        targetState = toolsBarOpen,
+                        transitionSpec = {
+                            fadeIn(tween(150)) togetherWith fadeOut(tween(110))
                         },
-                        onClick = { repo.toggleFavorite(currentAsset.sha256) },
-                    )
-
-                    // 2. Recipe / Info Frosted Pill
-                    FrostedGlassPill(
-                        hazeState = hazeState,
-                        borderColor = if (infoExpanded) {
-                            Color(0xFF86AEE4).copy(alpha = 0.55f)
-                        } else {
-                            MonolithFrostedHairline
-                        },
-                        modifier = Modifier
-                            .weight(1f, fill = false)
-                            .clickable(
-                                interactionSource = remember { MutableInteractionSource() },
-                                indication = null,
+                        label = "viewerBottomDock",
+                    ) { showTools ->
+                        if (showTools) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
                             ) {
-                                if (cropMode) cropMode = false
-                                infoExpanded = !infoExpanded
-                            },
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(7.dp),
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Tune,
-                                contentDescription = "Info & Recipe",
-                                tint = if (infoExpanded) Color(0xFF86AEE4) else Color(0xFFF0ECE4),
-                                modifier = Modifier.size(16.dp),
-                            )
-                            Text(
-                                text = pillLabel,
-                                fontFamily = FolioBodySans,
-                                color = Color(0xFFF4F4F5),
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.Medium,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                    }
+                                // Rotate 90° CCW (immediate save)
+                                FrostedCircleButton(
+                                    hazeState = hazeState,
+                                    icon = Icons.Rounded.Rotate90DegreesCcw,
+                                    contentDescription = "Rotate left 90°",
+                                    size = 42.dp,
+                                    iconSize = 20.dp,
+                                    tint = Color(0xFFF4F4F5),
+                                    onClick = {
+                                        val nextRot = (currentAsset.rotateCw + 270) % 360
+                                        draftRotate = nextRot
+                                        repo.setEdit(currentAsset.sha256, nextRot, currentAsset.crop)
+                                    },
+                                )
 
-                    // 3. Edit (Crop & Rotate inline frosted bar)
-                    val hasEdit = cropMode || currentAsset.crop != null || currentAsset.rotateCw != 0
-                    FrostedCircleButton(
-                        hazeState = hazeState,
-                        icon = Icons.Rounded.Crop,
-                        contentDescription = "Edit photo",
-                        size = 42.dp,
-                        iconSize = 20.dp,
-                        tint = if (hasEdit) Color(0xFF86AEE4) else Color(0xFFF4F4F5),
-                        borderColor = if (cropMode) {
-                            Color(0xFF86AEE4).copy(alpha = 0.60f)
-                        } else {
-                            MonolithFrostedHairline
-                        },
-                        onClick = {
-                            if (cropMode) {
-                                cropMode = false
-                            } else {
-                                draftRotate = currentAsset.rotateCw
-                                draftCrop = currentAsset.crop ?: CropRect(0.08f, 0.08f, 0.84f, 0.84f)
-                                cropTouched = currentAsset.crop != null
-                                selectedAspect = CropAspect.FREE
-                                cropMode = true
-                            }
-                        },
-                    )
+                                // Rotate 90° CW (immediate save)
+                                FrostedCircleButton(
+                                    hazeState = hazeState,
+                                    icon = Icons.Rounded.Rotate90DegreesCw,
+                                    contentDescription = "Rotate right 90°",
+                                    size = 42.dp,
+                                    iconSize = 20.dp,
+                                    tint = Color(0xFFF4F4F5),
+                                    onClick = {
+                                        val nextRot = (currentAsset.rotateCw + 90) % 360
+                                        draftRotate = nextRot
+                                        repo.setEdit(currentAsset.sha256, nextRot, currentAsset.crop)
+                                    },
+                                )
 
-                    // 4. Share (FileProvider)
-                    FrostedCircleButton(
-                        hazeState = hazeState,
-                        icon = Icons.Rounded.Share,
-                        contentDescription = "Share photo",
-                        size = 42.dp,
-                        iconSize = 20.dp,
-                        tint = if (isSharing) Color(0xFF86AEE4) else Color(0xFFF4F4F5),
-                        enabled = !isSharing,
-                        onClick = {
-                            if (!isSharing) {
-                                isSharing = true
-                                scope.launch {
-                                    val uri = repo.prepareShareUri(currentAsset)
-                                    isSharing = false
-                                    if (uri != null) {
-                                        val sendIntent = Intent(Intent.ACTION_SEND).apply {
-                                            type = "image/jpeg"
-                                            putExtra(Intent.EXTRA_STREAM, uri)
-                                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                        }
-                                        context.startActivity(Intent.createChooser(sendIntent, "Share photo"))
+                                // Crop (opens interactive crop overlay & aspect presets)
+                                FrostedGlassPill(
+                                    hazeState = hazeState,
+                                    borderColor = if (currentAsset.crop != null) {
+                                        Color(0xFF86AEE4).copy(alpha = 0.55f)
+                                    } else {
+                                        MonolithFrostedHairline
+                                    },
+                                    modifier = Modifier.orbPressClickable {
+                                        draftRotate = currentAsset.rotateCw
+                                        draftCrop = currentAsset.crop ?: CropRect(0.08f, 0.08f, 0.84f, 0.84f)
+                                        cropTouched = currentAsset.crop != null
+                                        selectedAspect = CropAspect.FREE
+                                        cropMode = true
+                                    },
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(7.dp),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Crop,
+                                            contentDescription = "Crop photo",
+                                            tint = if (currentAsset.crop != null) Color(0xFF86AEE4) else Color(0xFFF4F4F5),
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                        Text(
+                                            text = "Crop",
+                                            fontFamily = FolioBodySans,
+                                            color = Color(0xFFF4F4F5),
+                                            fontSize = 13.sp,
+                                            fontWeight = FontWeight.Medium,
+                                        )
                                     }
                                 }
+
+                                // Reset edits (shown when rotated or cropped)
+                                if (hasEdit) {
+                                    FrostedCircleButton(
+                                        hazeState = hazeState,
+                                        icon = Icons.Rounded.RestartAlt,
+                                        contentDescription = "Reset edits",
+                                        size = 42.dp,
+                                        iconSize = 20.dp,
+                                        tint = dark.danger,
+                                        borderColor = dark.danger.copy(alpha = 0.40f),
+                                        onClick = {
+                                            draftRotate = 0
+                                            draftCrop = CropRect(0f, 0f, 1f, 1f)
+                                            cropTouched = false
+                                            selectedAspect = CropAspect.FREE
+                                            repo.setEdit(currentAsset.sha256, 0, null)
+                                        },
+                                    )
+                                }
+
+                                // Close tools bar back to base dock
+                                FrostedCircleButton(
+                                    hazeState = hazeState,
+                                    icon = Icons.Rounded.Close,
+                                    contentDescription = "Close tools",
+                                    size = 42.dp,
+                                    iconSize = 20.dp,
+                                    tint = Color(0xFFF4F4F5),
+                                    onClick = { toolsBarOpen = false },
+                                )
                             }
-                        },
-                    )
+                        } else {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
+                            ) {
+                                // 1. Clean Minimalist Heart (warm coral-rose #EF7F8B when liked)
+                                FrostedCircleButton(
+                                    hazeState = hazeState,
+                                    icon = if (currentAsset.favorite) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
+                                    contentDescription = if (currentAsset.favorite) "Remove favorite" else "Favorite",
+                                    size = 42.dp,
+                                    iconSize = 20.dp,
+                                    tint = if (currentAsset.favorite) MonolithHeartRose else Color(0xFFF4F4F5),
+                                    borderColor = if (currentAsset.favorite) {
+                                        MonolithHeartRose.copy(alpha = 0.45f)
+                                    } else {
+                                        MonolithFrostedHairline
+                                    },
+                                    onClick = { repo.toggleFavorite(currentAsset.sha256) },
+                                )
+
+                                // 2. Recipe / Info Frosted Pill
+                                FrostedGlassPill(
+                                    hazeState = hazeState,
+                                    borderColor = if (infoExpanded) {
+                                        Color(0xFF86AEE4).copy(alpha = 0.55f)
+                                    } else {
+                                        MonolithFrostedHairline
+                                    },
+                                    modifier = Modifier
+                                        .weight(1f, fill = false)
+                                        .clickable(
+                                            interactionSource = remember { MutableInteractionSource() },
+                                            indication = null,
+                                        ) {
+                                            if (cropMode) cropMode = false
+                                            infoExpanded = !infoExpanded
+                                        },
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(7.dp),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Tune,
+                                            contentDescription = "Info & Recipe",
+                                            tint = if (infoExpanded) Color(0xFF86AEE4) else Color(0xFFF0ECE4),
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                        Text(
+                                            text = pillLabel,
+                                            fontFamily = FolioBodySans,
+                                            color = Color(0xFFF4F4F5),
+                                            fontSize = 13.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                }
+
+                                // 3. Delete (replaces Crop in base bar; long-press photo for Edit tools)
+                                FrostedCircleButton(
+                                    hazeState = hazeState,
+                                    icon = Icons.Rounded.DeleteOutline,
+                                    contentDescription = "Delete photo",
+                                    size = 42.dp,
+                                    iconSize = 20.dp,
+                                    tint = dark.danger,
+                                    borderColor = dark.danger.copy(alpha = 0.35f),
+                                    onClick = {
+                                        val shaToDelete = currentAsset.sha256
+                                        val isLast = assets.size <= 1
+                                        infoExpanded = false
+                                        repo.deleteAssets(listOf(shaToDelete))
+                                        if (isLast) onClose()
+                                    },
+                                )
+
+                                // 4. Share (FileProvider)
+                                FrostedCircleButton(
+                                    hazeState = hazeState,
+                                    icon = Icons.Rounded.Share,
+                                    contentDescription = "Share photo",
+                                    size = 42.dp,
+                                    iconSize = 20.dp,
+                                    tint = if (isSharing) Color(0xFF86AEE4) else Color(0xFFF4F4F5),
+                                    enabled = !isSharing,
+                                    onClick = {
+                                        if (!isSharing) {
+                                            isSharing = true
+                                            scope.launch {
+                                                val uri = repo.prepareShareUri(currentAsset)
+                                                isSharing = false
+                                                if (uri != null) {
+                                                    val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                                                        type = "image/jpeg"
+                                                        putExtra(Intent.EXTRA_STREAM, uri)
+                                                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                                    }
+                                                    context.startActivity(Intent.createChooser(sendIntent, "Share photo"))
+                                                }
+                                            }
+                                        }
+                                    },
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }
