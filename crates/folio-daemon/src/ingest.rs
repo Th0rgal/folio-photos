@@ -96,7 +96,9 @@ pub fn ingest_photo_bytes(
         .unwrap_or_else(|| b2_original_key(captured_at, &sha, &ext));
 
     let mut archived_b2 = existing_b2_key.is_some();
-    if !dry_run && existing_b2_key.is_none()
+    if !dry_run
+        && existing_b2_key.is_none()
+        && resolved_source != PhotoSource::Screenshot
         && let Some(client) = b2
     {
         let upload_res = if let Some(lp) = local_path {
@@ -361,7 +363,6 @@ pub const DEFAULT_B2_PHOTO_PREFIXES: &[(&str, PhotoSource)] = &[
     ("pictures/canon", PhotoSource::Canon),
     ("canon", PhotoSource::Canon),
     ("pictures/phone", PhotoSource::Phone),
-    ("pictures/screenshots", PhotoSource::Screenshot),
     ("pictures/icloud", PhotoSource::Other),
     ("pictures/google", PhotoSource::Other),
     ("photos/originals", PhotoSource::Other),

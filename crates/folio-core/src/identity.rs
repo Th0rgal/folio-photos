@@ -109,6 +109,12 @@ pub fn classify_photo_source(
     if path_lower.contains("screenshot")
         || path_lower.contains("screen_shot")
         || path_lower.contains("screen shot")
+        || path_lower.starts_with("download/")
+        || path_lower.contains("/download/")
+        || path_lower.starts_with("downloads/")
+        || path_lower.contains("/downloads/")
+        || path_lower == "download"
+        || path_lower == "downloads"
         || file_lower.starts_with("screenshot")
         || file_lower.starts_with("screen_shot")
         || file_lower.starts_with("screen shot")
@@ -435,6 +441,18 @@ mod tests {
                 None,
             ),
             PhotoSource::Phone
+        );
+        // Downloaded boarding pass / web image in Download/ classifies as Local (Screenshot)
+        assert_eq!(
+            classify_photo_source(
+                None,
+                None,
+                Some("Download/transavia-boardingpass-Thomas-Marchand-TO7648-20261204.png"),
+                "transavia-boardingpass-Thomas-Marchand-TO7648-20261204.png",
+                "png",
+                None,
+            ),
+            PhotoSource::Screenshot
         );
         // WhatsApp / web download without camera EXIF classifies as Other
         assert_eq!(

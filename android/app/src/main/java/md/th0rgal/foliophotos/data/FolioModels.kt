@@ -18,7 +18,7 @@ enum class PhotoSource(val wireName: String, val label: String) {
     FUJI("fuji", "FUJI"),
     CANON("canon", "CANON"),
     PHONE("phone", "PHONE"),
-    SCREENSHOT("screenshot", "SCREENSHOT"),
+    SCREENSHOT("screenshot", "LOCAL"),
     OTHER("other", "OTHER");
 
     companion object {
@@ -105,6 +105,12 @@ enum class PhotoSource(val wireName: String, val label: String) {
             if (pathLower.contains("screenshot") ||
                 pathLower.contains("screen_shot") ||
                 pathLower.contains("screen shot") ||
+                pathLower.startsWith("download/") ||
+                pathLower.contains("/download/") ||
+                pathLower.startsWith("downloads/") ||
+                pathLower.contains("/downloads/") ||
+                pathLower == "download" ||
+                pathLower == "downloads" ||
                 stemLower.startsWith("screenshot") ||
                 stemLower.startsWith("screen_shot") ||
                 stemLower.startsWith("screen shot") ||
@@ -165,7 +171,7 @@ enum class PhotoSource(val wireName: String, val label: String) {
 enum class LibraryFilter(val label: String) {
     ALL("All"),
     PHONE("Phone"),
-    SCREENSHOT("Screenshots"),
+    SCREENSHOT("Local"),
     CAMERA("Camera"),
     OTHER("Other"),
     TRASH("Trash"),

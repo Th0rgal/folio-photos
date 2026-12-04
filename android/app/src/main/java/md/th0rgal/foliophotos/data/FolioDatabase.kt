@@ -616,6 +616,7 @@ class FolioDatabase(context: Context) : SQLiteOpenHelper(
             $ASSET_SELECT_SQL
             WHERE a.local_path LIKE 'content://%'
               AND a.archived_b2 = 0
+              AND a.source != 'screenshot'
               AND a.sha256 NOT IN (SELECT sha256 FROM dcim_uploads)
               AND COALESCE(e.hidden, 0) = 0
             ORDER BY a.captured_at DESC

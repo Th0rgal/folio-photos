@@ -26,7 +26,7 @@ def SourceFilter.label : SourceFilter → String
   | .fuji => "Fuji"
   | .canon => "Canon"
   | .phone => "Phone"
-  | .screenshot => "Screenshots"
+  | .screenshot => "Local"
   | .other => "Other"
 
 def SourceFilter.matchesSource (f : SourceFilter) (src : String) : Bool :=

@@ -147,7 +147,7 @@ def paletteActions : List (String × String) :=
   , ("Filter Source: Fujifilm", "F")
   , ("Filter Source: Canon", "")
   , ("Filter Source: Phone", "")
-  , ("Filter Source: Screenshots", "")
+  , ("Filter Source: Local", "")
   , ("Filter Source: Other", "")
   , ("Clear All Filters", "Esc")
   , ("Sync Now with Hub & B2", "R")
@@ -1067,7 +1067,7 @@ def buildFrame (rt : Runtime.RuntimeState FolioState) (fonts : ExtraFonts)
       [ (idSideSrcFuji, .fuji, "Fuji")
       , (idSideSrcCanon, .canon, "Canon")
       , (idSideSrcPhone, .phone, "Phone")
-      , (idSideSrcScreenshot, .screenshot, "Screenshots")
+      , (idSideSrcScreenshot, .screenshot, "Local")
       , (idSideSrcOther, .other, "Other")
       ]
     for (sid, sf, lbl) in sources do
@@ -1153,7 +1153,7 @@ def buildFrame (rt : Runtime.RuntimeState FolioState) (fonts : ExtraFonts)
     , (idSrcFuji, .fuji, 48)
     , (idSrcCanon, .canon, 58)
     , (idSrcPhone, .phone, 58)
-    , (idSrcScreenshot, .screenshot, 92)
+    , (idSrcScreenshot, .screenshot, 56)
     , (idSrcOther, .other, 56)
     ]
   let rightReserve : Int := 124

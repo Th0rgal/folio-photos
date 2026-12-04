@@ -171,9 +171,12 @@ class FolioRepository private constructor(private val appContext: Context) {
                 MediaStore.Images.Media.DATE_MODIFIED,
             )
             val selection =
-                "(${MediaStore.Images.Media.RELATIVE_PATH} LIKE ? OR ${MediaStore.Images.Media.RELATIVE_PATH} LIKE ?) " +
+                "(${MediaStore.Images.Media.RELATIVE_PATH} LIKE ? OR " +
+                    "${MediaStore.Images.Media.RELATIVE_PATH} LIKE ? OR " +
+                    "${MediaStore.Images.Media.RELATIVE_PATH} LIKE ? OR " +
+                    "${MediaStore.Images.Media.RELATIVE_PATH} LIKE ?) " +
                     "AND ${MediaStore.Images.Media.RELATIVE_PATH} NOT LIKE ?"
-            val selectionArgs = arrayOf("DCIM/%", "Pictures/%", "%Folio Favorites%")
+            val selectionArgs = arrayOf("DCIM/%", "Pictures/%", "Download/%", "Downloads/%", "%Folio Favorites%")
             val sortOrder = "${MediaStore.Images.Media.DATE_ADDED} DESC"
 
             val cachedIndex = db.loadLocalMediaIndex()
@@ -1305,7 +1308,7 @@ class FolioRepository private constructor(private val appContext: Context) {
     companion object {
         private const val PERIODIC_DCIM_WORK = "folio_dcim_periodic_backup"
         private const val ONESHOT_DCIM_WORK = "folio_dcim_oneshot_backup"
-        private const val KEY_SOURCE_CLASSIFIER_V2 = "migration.source_classifier_v2"
+        private const val KEY_SOURCE_CLASSIFIER_V2 = "migration.source_classifier_v3"
         const val TRASH_RETENTION_DAYS = 30L
 
         @Volatile
