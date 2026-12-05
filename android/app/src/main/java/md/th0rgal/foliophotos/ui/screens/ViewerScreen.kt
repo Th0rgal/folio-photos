@@ -154,6 +154,7 @@ fun ViewerScreen(
     repo: FolioRepository,
     assets: List<PhotoAsset>,
     initialIndex: Int,
+    onDeleteAsset: (PhotoAsset) -> Unit = { repo.deleteAssets(listOf(it.sha256)) },
     onClose: () -> Unit,
 ) {
     if (assets.isEmpty()) return
@@ -298,9 +299,10 @@ fun ViewerScreen(
                 beyondViewportPageCount = 1,
                 pageSpacing = 16.dp,
                 userScrollEnabled = !cropMode && !isCurrentPageZoomed,
+                key = { idx -> assets.getOrNull(idx)?.sha256 ?: idx },
                 modifier = Modifier.fillMaxSize(),
             ) { page ->
-                val pageAsset = assets[page]
+                val pageAsset = assets.getOrNull(page) ?: return@HorizontalPager
                 val isCurrent = page == currentPage
                 val pageCropMode = cropMode && isCurrent
 
@@ -1018,16 +1020,19 @@ fun ViewerScreen(
                                 FrostedCircleButton(
                                     hazeState = hazeState,
                                     icon = Icons.Rounded.DeleteOutline,
-                                    contentDescription = "Delete photo",
+                                    contentDescription = if (currentAsset.hidden) "Delete forever" else "Move to Trash",
                                     size = 42.dp,
                                     iconSize = 20.dp,
                                     tint = dark.danger,
                                     borderColor = dark.danger.copy(alpha = 0.35f),
                                     onClick = {
-                                        val shaToDelete = currentAsset.sha256
+                                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        val target = currentAsset
                                         val isLast = assets.size <= 1
                                         infoExpanded = false
-                                        repo.deleteAssets(listOf(shaToDelete))
+                                        toolsBarOpen = false
+                                        cropMode = false
+                                        onDeleteAsset(target)
                                         if (isLast) onClose()
                                     },
                                 )

@@ -324,6 +324,20 @@ fun FolioApp(repo: FolioRepository) {
                     repo = repo,
                     assets = viewerAssets,
                     initialIndex = viewerInitialIndex.coerceIn(0, viewerAssets.lastIndex),
+                    onDeleteAsset = { asset ->
+                        val sha = asset.sha256
+                        val remaining = viewerShas.filterNot { it == sha }
+                        viewerShas = remaining
+                        if (remaining.isEmpty()) {
+                            viewerOpen = false
+                        }
+                        if (asset.hidden) {
+                            repo.permanentlyDeleteAssets(listOf(sha))
+                        } else {
+                            repo.deleteAssets(listOf(sha))
+                            undoTrashShas = listOf(sha)
+                        }
+                    },
                     onClose = { viewerOpen = false },
                 )
             }
