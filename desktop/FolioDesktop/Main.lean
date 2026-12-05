@@ -260,12 +260,17 @@ private def populateDemoBank (bankRef : IO.Ref ImageBank) (tiles : List PhotoTil
     idx := idx + 1
   return out.toList
 
-private def attachThumbsToTiles (bankRef : IO.Ref ImageBank) (tiles : List PhotoTile) :
-    IO (List PhotoTile) := do
-  let mut out : Array PhotoTile := #[]
+private def attachThumbsToTiles (bankRef : IO.Ref ImageBank) (tiles : List PhotoTile)
+    (maxLoad : Nat := 360) : IO (List PhotoTile) := do
+  let mut out : Array PhotoTile := Array.mkEmpty tiles.length
+  let mut loaded : Nat := 0
   for t in tiles do
-    let tid ← loadRgbaIntoBank bankRef t.thumbPath t.thumbW t.thumbH false
-    out := out.push { t with texId := tid, thumbRotateCw := t.rotateCw }
+    if loaded < maxLoad && !t.thumbPath.isEmpty && t.thumbW > 0 && t.thumbH > 0 then
+      let tid ← loadRgbaIntoBank bankRef t.thumbPath t.thumbW t.thumbH false
+      if tid.isSome then loaded := loaded + 1
+      out := out.push { t with texId := tid, thumbRotateCw := t.rotateCw }
+    else
+      out := out.push { t with texId := none, thumbRotateCw := t.rotateCw }
   return out.toList
 
 private def demoStateWithBank (mode : ThemeMode) (bankRef : IO.Ref ImageBank) : IO FolioState := do
@@ -328,18 +333,25 @@ private def spawnCommand (cmd : BgCommand) (qRef : IO.Ref (Array BgUpdate))
         match ← fetchStatus with
         | .ok st =>
           pushUpdate qRef notify (.status st)
+          -- Stage 1: instant first screen (120 newest tiles, <150ms) so the grid renders immediately.
+          match ← fetchLibrary .all false "" "" "" 120 320 with
+          | .ok fastLib =>
+            let fastTiles ← attachThumbsToTiles bankRef fastLib.tiles 120
+            pushUpdate qRef notify (.library { fastLib with tiles := fastTiles } false)
+          | .error _ => pure ()
+          -- Stage 2: load full catalog (capped to 360 pre-loaded textures so the 512-slot LRU never evicts top tiles).
           match ← fetchLibrary .all false "" "" "" 5000 320 with
           | .ok lib =>
-            let tiles ← attachThumbsToTiles bankRef lib.tiles
+            let tiles ← attachThumbsToTiles bankRef lib.tiles 360
             pushUpdate qRef notify (.library { lib with tiles := tiles } false)
             -- If any top tiles were still warming thumbnails in the background, do up to 2 quiet
-            -- follow-up passes so freshly hydrated B2 thumbnails appear automatically.
+            -- follow-up passes so freshly hydrated B2/local thumbnails appear automatically.
             let mut missing := (tiles.take 40).filter (·.thumbPath.isEmpty) |>.length
             for _ in [0:2] do
               if missing > 0 then
-                IO.sleep 3000
+                IO.sleep 2000
                 if let .ok lib2 ← fetchLibrary .all false "" "" "" 5000 320 then
-                  let tiles2 ← attachThumbsToTiles bankRef lib2.tiles
+                  let tiles2 ← attachThumbsToTiles bankRef lib2.tiles 360
                   let missing2 := (tiles2.take 40).filter (·.thumbPath.isEmpty) |>.length
                   if missing2 < missing then
                     pushUpdate qRef notify (.library { lib2 with tiles := tiles2 } false)

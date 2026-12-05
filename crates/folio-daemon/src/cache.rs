@@ -252,6 +252,17 @@ impl MediaStore {
         }
     }
 
+    /// Zero-decode lookup of an already-materialized RGBA thumbnail frame on disk.
+    pub fn get_cached_rgba_frame(
+        &self,
+        asset: &AssetRecord,
+        recipe: &EditRecipe,
+        max_edge: u32,
+    ) -> Option<DecodedFrameRef> {
+        let (rgba_path, meta_path) = self.rgba_paths(&asset.sha256, recipe, max_edge);
+        read_rgba_meta(&rgba_path, &meta_path)
+    }
+
     /// Instant local-only RGBA frame decode (zero network I/O; returns Err if media not yet cached).
     pub fn ensure_rgba_frame_local_only(
         &self,

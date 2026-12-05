@@ -220,9 +220,9 @@ async fn dispatch(req: RpcRequest, ctx: &DaemonCtx) -> RpcResponse {
                 (pairs, tags, recipes, months, stats)
             };
 
-            // Instant pass: NEVER block the `library` RPC on remote network hydrations (hub/B2)!
-            // Return all catalog tiles immediately using locally cached frames (<20ms for 5,000+ photos)
-            // and hydrate missing remote thumbnails concurrently in the background.
+            // Instant pass: NEVER block the `library` RPC on synchronous image decodes or remote
+            // network hydrations! Return all catalog tiles immediately using already-cached RGBA
+            // frames (<50ms for 5,000+ photos) and decode/hydrate missing thumbnails concurrently.
             let mut tiles = Vec::with_capacity(assets_with_edits.len());
             let mut dim_updates: Vec<(String, u32, u32)> = Vec::new();
             let mut bg_warm: Vec<(folio_core::AssetRecord, folio_core::crdt::EditRecipe)> = Vec::new();
@@ -230,11 +230,11 @@ async fn dispatch(req: RpcRequest, ctx: &DaemonCtx) -> RpcResponse {
             for (mut a, edit) in assets_with_edits {
                 let thumb = match ctx
                     .store
-                    .ensure_rgba_frame_local_only(&a, &edit, thumb_edge)
+                    .get_cached_rgba_frame(&a, &edit, thumb_edge)
                 {
-                    Ok(hit) => Some(hit),
-                    Err(_) => {
-                        if bg_warm.len() < 80 {
+                    Some(hit) => Some(hit),
+                    None => {
+                        if bg_warm.len() < 120 {
                             bg_warm.push((a.clone(), edit.clone()));
                         }
                         None

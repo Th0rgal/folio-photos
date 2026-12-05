@@ -1234,9 +1234,18 @@ def buildFrame (rt : Runtime.RuntimeState FolioState) (fonts : ExtraFonts)
   else
     let vis := visibleTiles st
     if vis.isEmpty then
-      b ← drawText b headFont 22 (bodyX + 12) (bodyY + 48) pal.fgStrong "No photos match the current view"
-      b ← drawText b rt.primaryFont 13 (bodyX + 12) (bodyY + 76) pal.fgMuted
-            "Press Esc to clear active filters or switch sources in the top bar."
+      let stillLoading :=
+        st.tiles.isEmpty && st.stats.totalAssets > 0 && st.sourceFilter == .all &&
+        st.navSection == .allPhotos && st.activeTag.isEmpty && st.activeRecipe.isEmpty &&
+        st.searchQuery.isEmpty
+      if stillLoading then
+        b ← drawText b headFont 22 (bodyX + 12) (bodyY + 48) pal.fgStrong s!"Loading {st.stats.totalAssets} photos…"
+        b ← drawText b rt.primaryFont 13 (bodyX + 12) (bodyY + 76) pal.fgMuted
+              "Connecting to local catalog & thumbnail cache…"
+      else
+        b ← drawText b headFont 22 (bodyX + 12) (bodyY + 48) pal.fgStrong "No photos match the current view"
+        b ← drawText b rt.primaryFont 13 (bodyX + 12) (bodyY + 76) pal.fgMuted
+              "Press Esc to clear active filters or switch sources in the top bar."
     else
       let gridRes := layoutGroupedGrid vis st.rowHeightPx 10 42 22 bodyW.toNat
       let totalContentH := gridRes.totalHeight + 24

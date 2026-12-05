@@ -159,7 +159,7 @@ private def parseJsonAux (fuel : Nat) (cs : Array Char) (pos : Nat) : Option (Js
         none
 
 def parseJson (raw : String) : Option JsonVal :=
-  let cs := raw.toList.toArray
+  let cs := raw.foldl (fun acc c => acc.push c) (Array.mkEmpty raw.utf8ByteSize)
   (parseJsonAux (cs.size + 32) cs 0).map (·.1)
 
 namespace JsonVal
