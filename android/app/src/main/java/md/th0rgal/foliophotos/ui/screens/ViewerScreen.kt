@@ -239,7 +239,7 @@ fun ViewerScreen(
         }
     }
 
-    val ambientModel = remember(currentAsset.sha256, currentAsset.pinnedLocalPath, currentAsset.editSignature) {
+    val ambientModel = remember(currentAsset.sha256, currentAsset.editSignature) {
         repo.resolveThumbnailModel(currentAsset)
     }
 
@@ -308,7 +308,6 @@ fun ViewerScreen(
 
                 val imageModel = remember(
                     pageAsset.sha256,
-                    pageAsset.pinnedLocalPath,
                     pageAsset.editSignature,
                     pageCropMode,
                 ) {

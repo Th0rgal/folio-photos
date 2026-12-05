@@ -28,6 +28,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
@@ -37,6 +39,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
@@ -76,6 +79,10 @@ class FolioRepository private constructor(private val appContext: Context) {
 
     private val isScanningCameraRoll = AtomicBoolean(false)
     private val lastAutoSyncMs = AtomicLong(0L)
+    private val pendingFavorites = ConcurrentHashMap<String, Boolean>()
+    private val pendingFavoriteSeq = ConcurrentHashMap<String, Long>()
+    private val favoriteSeq = AtomicLong(0L)
+    private val favoriteMutex = Mutex()
 
     init {
         reloadLocalState()
@@ -456,9 +463,32 @@ class FolioRepository private constructor(private val appContext: Context) {
     }.getOrNull()
 
     fun reloadLocalState() {
-        _assets.value = db.listAssets()
-        _trashedAssets.value = db.listTrashedAssets()
-        _stats.value = db.computeVaultStats()
+        val rawAssets = db.listAssets()
+        val rawTrashed = db.listTrashedAssets()
+        val rawStats = db.computeVaultStats()
+        if (pendingFavorites.isEmpty()) {
+            _assets.value = rawAssets
+            _trashedAssets.value = rawTrashed
+            _stats.value = rawStats
+        } else {
+            var favDelta = 0
+            val patchedAssets = rawAssets.map { a ->
+                val override = pendingFavorites[a.sha256]
+                if (override != null && override != a.favorite) {
+                    favDelta += if (override) 1 else -1
+                    a.copy(favorite = override)
+                } else {
+                    a
+                }
+            }
+            val patchedTrashed = rawTrashed.map { a ->
+                val override = pendingFavorites[a.sha256]
+                if (override != null && override != a.favorite) a.copy(favorite = override) else a
+            }
+            _assets.value = patchedAssets
+            _trashedAssets.value = patchedTrashed
+            _stats.value = rawStats.copy(favorites = (rawStats.favorites + favDelta).coerceAtLeast(0))
+        }
         _settings.value = db.loadSettings()
     }
 
@@ -837,42 +867,58 @@ class FolioRepository private constructor(private val appContext: Context) {
     }
 
     /**
-     * Optimistic 0ms favorite toggle: updates in-memory StateFlow immediately so the heart icon
-     * responds on the very next frame, persists the CRDT op locally in SQLite, then pins the
-     * offline copy and pushes to the hub asynchronously in the background.
+     * Optimistic 0ms favorite toggle: updates in-memory StateFlow immediately and records a
+     * pending override so concurrent background reloads never revert the heart state, then
+     * serializes CRDT persistence in tap order and pushes to the hub asynchronously.
      */
     fun toggleFavorite(sha256: String) {
         val currentList = _assets.value
         val idx = currentList.indexOfFirst { it.sha256 == sha256 }
-        val optimisticNextFav = if (idx >= 0) {
-            val nextFav = !currentList[idx].favorite
+        val nextFav = if (idx >= 0) {
+            val next = !currentList[idx].favorite
             val mutable = currentList.toMutableList()
-            mutable[idx] = currentList[idx].copy(favorite = nextFav)
+            mutable[idx] = currentList[idx].copy(favorite = next)
             _assets.value = mutable
             val s = _stats.value
-            _stats.value = s.copy(favorites = (s.favorites + if (nextFav) 1 else -1).coerceAtLeast(0))
-            nextFav
+            _stats.value = s.copy(favorites = (s.favorites + if (next) 1 else -1).coerceAtLeast(0))
+            next
         } else {
-            null
+            val trashedList = _trashedAssets.value
+            val tIdx = trashedList.indexOfFirst { it.sha256 == sha256 }
+            if (tIdx >= 0) {
+                val next = !trashedList[tIdx].favorite
+                val mutable = trashedList.toMutableList()
+                mutable[tIdx] = trashedList[tIdx].copy(favorite = next)
+                _trashedAssets.value = mutable
+                next
+            } else {
+                !(pendingFavorites[sha256] ?: false)
+            }
         }
 
+        val seq = favoriteSeq.incrementAndGet()
+        pendingFavorites[sha256] = nextFav
+        pendingFavoriteSeq[sha256] = seq
+
         scope.launch {
-            val current = db.getAsset(sha256) ?: return@launch
-            val nextFav = optimisticNextFav ?: !current.favorite
-            val op = SyncOp(
-                hlc = clock.tick(),
-                asset = sha256,
-                kind = OpKind.SetFavorite(nextFav),
-            )
-            db.applyOps(listOf(op), syncedHub = false)
+            favoriteMutex.withLock {
+                // If a newer tap already superseded this one, skip writing the stale value.
+                if (pendingFavoriteSeq[sha256] != seq) return@withLock
+                val op = SyncOp(
+                    hlc = clock.tick(),
+                    asset = sha256,
+                    kind = OpKind.SetFavorite(nextFav),
+                )
+                db.applyOps(listOf(op), syncedHub = false)
+                if (pendingFavoriteSeq[sha256] == seq) {
+                    pendingFavorites.remove(sha256, nextFav)
+                    pendingFavoriteSeq.remove(sha256, seq)
+                }
+            }
             if (!nextFav) {
                 vaultManager.unpinFavorite(sha256)
-                reloadLocalState()
-            } else {
-                // Keep UI fast: pin offline copy in a separate non-blocking coroutine
-                if (_settings.value.autoCacheFavorites) {
-                    ensureFavoriteCached(sha256)
-                }
+            } else if (_settings.value.autoCacheFavorites) {
+                ensureFavoriteCached(sha256)
             }
             pushPendingOpsQuietly()
         }
@@ -1275,7 +1321,8 @@ class FolioRepository private constructor(private val appContext: Context) {
         val hubUrl = _settings.value.hubUrl
         if (syncClient.pushOps(hubUrl, pending.map { it.second })) {
             db.markOpsSynced(pending.map { it.first })
-            reloadLocalState()
+            val rawStats = db.computeVaultStats()
+            _stats.value = rawStats.copy(favorites = _stats.value.favorites)
         }
     }
 
