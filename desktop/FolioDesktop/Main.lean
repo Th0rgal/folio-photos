@@ -1,4 +1,5 @@
 import Std.Data.HashMap
+import Std.Data.HashSet
 import LeanUI.Defs
 import LeanUI.Kernel
 import LeanUI.Text
@@ -125,8 +126,8 @@ def ImageLruCache.insertOrTouchBuffer (c : ImageLruCache) (key : String) (buf : 
 Lookups always resolve by exact string cache key via `keyToSlot` so recycled slots never corrupt tiles. -/
 structure ImageBank where
   thumbOffset : Nat := 2
-  thumbLru : ImageLruSpec := { maxSlots := 512 }
-  viewerOffset : Nat := 514
+  thumbLru : ImageLruSpec := { maxSlots := 768 }
+  viewerOffset : Nat := 770
   viewerLru : ImageLruSpec := { maxSlots := 24 }
   buffers : Array Text.ImageBuffer := #[makeGlassHeartBuffer 96, makeOutlineHeartBuffer 96]
   keyToSlot : Std.HashMap String Nat := {}
@@ -306,12 +307,17 @@ inductive BgCommand where
   | copyText (txt : String)
   | setHidden (sha : String) (hidden : Bool)
   | syncNow
+  | loadViewportThumbs (shas : List String)
+  | clearCache
+  | warmThumbs
   deriving Repr
 
 inductive BgUpdate where
   | status (st : StatusResponse)
   | library (lib : LibraryResponse) (isDemo : Bool)
   | photoRendered (sha : String) (texKey : String) (texSlot : Option Nat) (asset : Option PhotoTile)
+  | thumbsReady (items : List (String × String × Nat × Nat × Option Nat))
+  | cacheUpdated (cache : CacheStats) (msg : String)
   | syncFinished (msg : String)
   | message (msg : String)
   | syncBusy (busy : Bool)
@@ -321,7 +327,8 @@ private def pushUpdate (qRef : IO.Ref (Array BgUpdate)) (notify : IO Unit) (u : 
   notify
 
 private def spawnCommand (cmd : BgCommand) (qRef : IO.Ref (Array BgUpdate))
-    (bankRef : IO.Ref ImageBank) (notify : IO Unit) : IO Unit := do
+    (bankRef : IO.Ref ImageBank) (inFlightRef : IO.Ref (Std.HashSet String))
+    (failedRef : IO.Ref (Std.HashSet String)) (notify : IO Unit) : IO Unit := do
   let _ ← IO.asTask (prio := .dedicated) do
     match cmd with
     | .refreshAll demoForced =>
@@ -420,12 +427,51 @@ private def spawnCommand (cmd : BgCommand) (qRef : IO.Ref (Array BgUpdate))
         pushUpdate qRef notify (.syncFinished summary)
         if let .ok st ← fetchStatus then
           pushUpdate qRef notify (.status st)
+        failedRef.set {}
         if let .ok lib ← fetchLibrary .all false "" "" "" 5000 320 then
-          let tiles ← attachThumbsToTiles bankRef lib.tiles
+          let tiles ← attachThumbsToTiles bankRef lib.tiles 360
           pushUpdate qRef notify (.library { lib with tiles := tiles } false)
       | .error err =>
         pushUpdate qRef notify (.syncBusy false)
         pushUpdate qRef notify (.message s!"Sync offline: {err}")
+    | .loadViewportThumbs shas =>
+      match ← rpcRenderThumbs shas 320 with
+      | .ok items =>
+        let mut ready : Array (String × String × Nat × Nat × Option Nat) := #[]
+        let mut okSet : Std.HashSet String := {}
+        for it in items do
+          let slot ← loadRgbaIntoBank bankRef it.thumbPath it.thumbW it.thumbH false
+          if slot.isSome then
+            okSet := okSet.insert it.sha256
+            ready := ready.push (it.sha256, it.thumbPath, it.thumbW, it.thumbH, slot)
+        inFlightRef.modify fun s => shas.foldl (fun acc x => acc.erase x) s
+        failedRef.modify fun s =>
+          shas.foldl (fun acc x => if okSet.contains x then acc else acc.insert x) s
+        if !ready.isEmpty then
+          pushUpdate qRef notify (.thumbsReady ready.toList)
+      | .error _ =>
+        inFlightRef.modify fun s => shas.foldl (fun acc x => acc.erase x) s
+        failedRef.modify fun s => shas.foldl (fun acc x => acc.insert x) s
+    | .clearCache =>
+      match ← rpcClearCache with
+      | .ok cache =>
+        bankRef.set {}
+        failedRef.set {}
+        pushUpdate qRef notify (.cacheUpdated cache "Cleared volatile viewer & RAM cache (t0 thumbnails & Favorites kept)")
+      | .error err =>
+        pushUpdate qRef notify (.message s!"Clear cache failed: {err}")
+    | .warmThumbs =>
+      match ← rpcWarmThumbs 1000 320 with
+      | .ok queued =>
+        failedRef.set {}
+        let msg :=
+          if queued == 0 then "All thumbnails are already cached in RAM"
+          else s!"Warming {queued} thumbnails in background (8 workers)…"
+        pushUpdate qRef notify (.message msg)
+        if let .ok st ← fetchStatus then
+          pushUpdate qRef notify (.status st)
+      | .error err =>
+        pushUpdate qRef notify (.message s!"Warm thumbs failed: {err}")
 
 -- =============================================================================
 -- Interactive Event Loop Model & Shortcuts
@@ -484,7 +530,8 @@ private def applyUpdateModel (m : LiveModel) (u : BgUpdate) : LiveModel :=
         hubUrl := s.hubUrl
         b2Remote := s.b2Remote
         turbojpeg := s.turbojpeg
-        stats := s.stats } }
+        stats := s.stats
+        cache := s.cache } }
   | .library lib isDemo =>
     { m with ui := { st with
         daemonOnline := !isDemo
@@ -513,6 +560,18 @@ private def applyUpdateModel (m : LiveModel) (u : BgUpdate) : LiveModel :=
         ui := { st with tiles := tiles', viewerTexId := slotOpt.orElse (fun _ => st.viewerTexId) } }
     else
       { m with ui := { st with tiles := tiles' } }
+  | .thumbsReady items =>
+    let bySha : Std.HashMap String (String × Nat × Nat × Option Nat) :=
+      items.foldl (fun acc (sha, tp, tw, th, slot) => acc.insert sha (tp, tw, th, slot)) {}
+    let tiles' := st.tiles.map fun t =>
+      match bySha[t.sha256]? with
+      | some (tp, tw, th, slot) =>
+        { t with thumbPath := tp, thumbW := tw, thumbH := th, texId := slot, thumbRotateCw := t.rotateCw }
+      | none => t
+    { m with ui := { st with tiles := tiles' } }
+  | .cacheUpdated cache msg =>
+    let tiles' := st.tiles.map fun t => { t with thumbPath := "", texId := none }
+    { m with ui := { st with cache := cache, tiles := tiles', statusMessage := msg } }
   | .syncFinished msg => { m with ui := { st with syncBusy := false, statusMessage := msg } }
   | .message msg => { m with ui := { st with statusMessage := msg } }
   | .syncBusy b => { m with ui := { st with syncBusy := b } }
@@ -706,6 +765,10 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
       onlyUi (reduce st .toggleTheme)
     else if eid == Ui.idBtnSync || eid == Ui.idBtnSyncNowBig then
       withCmd { st with statusMessage := "Syncing with hub & Backblaze B2..." } .syncNow
+    else if eid == Ui.idBtnWarmThumbs then
+      withCmd { st with statusMessage := "Warming thumbnail cache..." } .warmThumbs
+    else if eid == Ui.idBtnClearCache then
+      withCmd { st with statusMessage := "Clearing volatile image cache..." } .clearCache
     else if eid == Ui.idBtnClearFilter then
       onlyUi { st with activeTag := "", activeRecipe := "", navSection := .allPhotos }
     -- Lightbox controls
@@ -1235,7 +1298,7 @@ def runSelfTest : IO UInt32 := do
   let mut bank : ImageBank := {}
   let (bank1, tSlot) := bank.insertBuffer "thumb://1" dummyBuf false
   let (bank2, vSlot) := bank1.insertBuffer "viewer://1" dummyBuf true
-  if tSlot != 2 || vSlot != 514 || bank2.lookup "thumb://1" != some 2 || bank2.lookup "viewer://1" != some 514 then
+  if tSlot != bank.thumbOffset || vSlot != bank.viewerOffset || bank2.lookup "thumb://1" != some bank.thumbOffset || bank2.lookup "viewer://1" != some bank.viewerOffset then
     IO.eprintln "FAIL: ImageBank separated thumb/viewer slots failed"
     return 1
 
@@ -1322,7 +1385,9 @@ def main (args : List String) : IO UInt32 := do
     let extraFonts ← openExtraFonts
     let qRef ← IO.mkRef (#[] : Array BgUpdate)
     let bankRef ← IO.mkRef ({} : ImageBank)
-    let hitMapsRef ← IO.mkRef ((#[] : Array String), (#[] : Array String))
+    let inFlightThumbsRef ← IO.mkRef ({} : Std.HashSet String)
+    let failedThumbsRef ← IO.mkRef ({} : Std.HashSet String)
+    let hitMapsRef ← IO.mkRef ((#[] : Array String), (#[] : Array String), (#[] : Array String))
     let lastActSeqRef ← IO.mkRef (0 : Nat)
     let lastActMsRef ← IO.mkRef (← IO.monoMsNow)
     let hudTimerGenRef ← IO.mkRef (0 : Nat)
@@ -1331,7 +1396,7 @@ def main (args : List String) : IO UInt32 := do
     let sharpenTimerGenRef ← IO.mkRef (0 : Nat)
 
     let rt ← Runtime.withProducerWake fun wakeFd notify => do
-      spawnCommand (.refreshAll demoForced) qRef bankRef notify
+      spawnCommand (.refreshAll demoForced) qRef bankRef inFlightThumbsRef failedThumbsRef notify
       Runtime.runWindow rt0
         handleEvent
         (fun rt => do
@@ -1359,14 +1424,26 @@ def main (args : List String) : IO UInt32 := do
               focusableOrder := rt.focusableOrder
               pressedEntity := rt.pressedEntity }
           let res ← Ui.buildFrame rtUi extraFonts bank.lookup rt.app.viewerTexKey
-          hitMapsRef.set (res.gridHitShas, res.filmstripHitShas)
+          hitMapsRef.set (res.gridHitShas, res.filmstripHitShas, res.missingThumbShas)
           return (res.view, res.scrollRegions))
         (fun rt => do
           let mut model := rt.app
           let mut dmg : Damage := none
           -- Sync exact SHA hit maps emitted by the previous rendered frame before event dispatch
-          let (gShas, fShas) ← hitMapsRef.get
+          let (gShas, fShas, missingShas) ← hitMapsRef.get
           model := { model with gridHitShas := gShas, filmstripHitShas := fShas }
+
+          -- Viewport-driven lazy thumbnail loading: decode & load visible + lookahead tiles on demand
+          if !missingShas.isEmpty && !model.ui.demoMode && model.ui.daemonOnline then
+            let inFlight ← inFlightThumbsRef.get
+            let failed ← failedThumbsRef.get
+            let mut batch : Array String := #[]
+            for sha in missingShas do
+              if batch.size < 48 && !inFlight.contains sha && !failed.contains sha then
+                batch := batch.push sha
+            if !batch.isEmpty then
+              inFlightThumbsRef.modify fun s => batch.foldl (fun acc x => acc.insert x) s
+              spawnCommand (.loadViewportThumbs batch.toList) qRef bankRef inFlightThumbsRef failedThumbsRef notify
 
           let nowMs ← IO.monoMsNow
           -- Debounce 3864px sharpen until 220ms after the last Ctrl+Scroll / key zoom step
@@ -1398,7 +1475,7 @@ def main (args : List String) : IO UInt32 := do
 
           if !model.pendingCmds.isEmpty then
             for c in model.pendingCmds do
-              spawnCommand c qRef bankRef notify
+              spawnCommand c qRef bankRef inFlightThumbsRef failedThumbsRef notify
             model := { model with pendingCmds := [] }
           let ups ← qRef.modifyGet (fun arr => (arr, #[]))
           if !ups.isEmpty then

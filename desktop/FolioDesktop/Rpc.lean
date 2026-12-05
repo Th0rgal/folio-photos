@@ -323,6 +323,14 @@ structure StatusResponse where
   b2Remote : String := ""
   turbojpeg : Bool := false
   stats : CatalogStats := {}
+  cache : CacheStats := {}
+  deriving Repr, Inhabited
+
+structure ThumbReady where
+  sha256 : String := ""
+  thumbPath : String := ""
+  thumbW : Nat := 0
+  thumbH : Nat := 0
   deriving Repr, Inhabited
 
 structure LibraryResponse where
@@ -501,18 +509,58 @@ private def parseAsset (v : JsonVal) (thumbPath : String := "") (thumbW thumbH :
     thumbH := thumbH
     thumbRotateCw := rotCw }
 
+def parseCacheStats (v : JsonVal) : CacheStats :=
+  { tier0Count := v.getNat "tier0_count" 0
+    tier0Bytes := v.getNat "tier0_bytes" 0
+    tier1Count := v.getNat "tier1_count" 0
+    tier1Bytes := v.getNat "tier1_bytes" 0
+    origBytes := v.getNat "orig_bytes" 0
+    rgbaCount := v.getNat "rgba_count" 0
+    rgbaBytes := v.getNat "rgba_bytes" 0
+    maxRgbaBytes := v.getNat "max_rgba_bytes" (1024 * 1024 * 1024)
+    maxOrigBytes := v.getNat "max_orig_bytes" (2048 * 1024 * 1024) }
+
 def fetchStatus : IO (Except String StatusResponse) := do
   match ← runRpcRaw "status" "{}" with
   | .error e => return .error e
   | .ok res =>
     let stats := (res.getField "stats").map parseStats |>.getD {}
+    let cache := (res.getField "cache").map parseCacheStats |>.getD {}
     return .ok
       { online := res.getBool "online" true
         deviceId := res.getStr "device_id" "folio-desktop"
         hubUrl := res.getStr "hub_url" ""
         b2Remote := res.getStr "b2_remote" ""
         turbojpeg := res.getBool "turbojpeg" false
-        stats := stats }
+        stats := stats
+        cache := cache }
+
+def rpcRenderThumbs (shas : List String) (thumbEdge : Nat := 320) : IO (Except String (List ThumbReady)) := do
+  if shas.isEmpty then return .ok []
+  let params := s!"\{\"shas\":{strListToJson shas},\"thumb_edge\":{thumbEdge}}"
+  match ← runRpcRaw "render_thumbs" params with
+  | .error e => return .error e
+  | .ok res =>
+    let items := ((res.getField "thumbs").map (·.asList) |>.getD []).filterMap fun tv =>
+      let sha := tv.getStr "sha256" ""
+      let tp := tv.getStr "thumb_path" ""
+      let tw := tv.getNat "thumb_w" 0
+      let th := tv.getNat "thumb_h" 0
+      if sha.isEmpty || tp.isEmpty || tw == 0 || th == 0 then none
+      else some { sha256 := sha, thumbPath := tp, thumbW := tw, thumbH := th }
+    return .ok items
+
+def rpcClearCache : IO (Except String CacheStats) := do
+  match ← runRpcRaw "clear_cache" "{}" with
+  | .error e => return .error e
+  | .ok res =>
+    return .ok ((res.getField "cache").map parseCacheStats |>.getD {})
+
+def rpcWarmThumbs (limit : Nat := 500) (thumbEdge : Nat := 320) : IO (Except String Nat) := do
+  let params := s!"\{\"limit\":{limit},\"thumb_edge\":{thumbEdge}}"
+  match ← runRpcRaw "warm_thumbs" params with
+  | .error e => return .error e
+  | .ok res => return .ok (res.getNat "queued" 0)
 
 def fetchLibrary (source : SourceFilter := .all) (favoritesOnly : Bool := false)
     (tag recipe search : String := "") (limit : Nat := 200) (thumbEdge : Nat := 320) :

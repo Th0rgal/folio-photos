@@ -69,6 +69,8 @@ def idBtnSync : EntityId := 43
 def idBtnClearFilter : EntityId := 44
 def idBtnSyncPill : EntityId := 45
 def idBtnSyncNowBig : EntityId := 46
+def idBtnWarmThumbs : EntityId := 47
+def idBtnClearCache : EntityId := 48
 
 -- Lightbox controls
 def idViewerPrev : EntityId := 60
@@ -278,6 +280,7 @@ structure BuildFrameResult where
   scrollRegions : List Runtime.ScrollRegion
   gridHitShas : Array String
   filmstripHitShas : Array String
+  missingThumbShas : Array String := #[]
 
 private def px (sc : Nat) (n : Int) : Int := (n * (sc : Int)) / (scaleDen : Int)
 private def pxN (sc : Nat) (n : Nat) : Nat := (n * sc) / scaleDen
@@ -532,6 +535,7 @@ def buildFrame (rt : Runtime.RuntimeState FolioState) (fonts : ExtraFonts)
   let mut scrollRegions : List Runtime.ScrollRegion := []
   let mut gridHitShas : Array String := #[]
   let mut filmstripHitShas : Array String := #[]
+  let mut missingThumbShas : Array String := #[]
 
   -- ===========================================================================
   -- A. FULLSCREEN DARKROOM LIGHTBOX (isolated: skips grid/sidebar build & hits!)
@@ -1230,14 +1234,29 @@ def buildFrame (rt : Runtime.RuntimeState FolioState) (fonts : ExtraFonts)
     b ← drawText b rt.monoFont 20 (m3X + 14) (mY + 52) pal.accent s!"{st.stats.totalOps} ops" "tnum"
     b ← drawText b rt.monoFont 10 (m3X + 14) (mY + 72) pal.fgMuted (truncateStr st.stats.lastHlc 24)
 
-    b ← drawText b rt.monoFont 11 bodyX (mY + 114) pal.fgMuted st.statusMessage
+    -- Local Image Cache card (parity with Android VaultSyncScreen)
+    let c2Y := mY + 102
+    let volatileBytes := st.cache.tier1Bytes + st.cache.origBytes + st.cache.rgbaBytes
+    b := pushQuad b bodyX c2Y cardW 128 pal.surface 10 1 pal.border
+    b ← drawText b rt.semiboldFont 14 (bodyX + 18) (c2Y + 28) pal.fgStrong "Local Image Cache"
+    b ← drawText b rt.monoFont 11 (bodyX + 18) (c2Y + 52) pal.fgMuted
+          s!"Thumbnails (t0) : {st.cache.tier0Count} cached · {formatBytes st.cache.tier0Bytes} (persistent)" "tnum"
+    b ← drawText b rt.monoFont 11 (bodyX + 18) (c2Y + 72) pal.fgMuted
+          s!"Viewer & RAM    : {st.cache.tier1Count} full-res · {formatBytes volatileBytes} (cap {formatBytes (st.cache.maxOrigBytes + st.cache.maxRgbaBytes)})" "tnum"
+    b ← drawButton b rt.semiboldFont idBtnWarmThumbs (bodyX + 18) (c2Y + 86) 156 30
+          "Warm All Thumbs"
+          (hov == some idBtnWarmThumbs) pal.surfaceElevated pal.rowHover pal.border pal.fgStrong 12 7
+    b ← drawButton b rt.semiboldFont idBtnClearCache (bodyX + 186) (c2Y + 86) 136 30
+          "Clear Cache"
+          (hov == some idBtnClearCache) pal.surfaceElevated pal.rowHover pal.border pal.bad 12 7
+
+    b ← drawText b rt.monoFont 11 bodyX (c2Y + 148) pal.fgMuted st.statusMessage
   else
     let vis := visibleTiles st
     if vis.isEmpty then
       let stillLoading :=
         st.tiles.isEmpty && st.stats.totalAssets > 0 && st.sourceFilter == .all &&
-        st.navSection == .allPhotos && st.activeTag.isEmpty && st.activeRecipe.isEmpty &&
-        st.searchQuery.isEmpty
+        st.activeTag.isEmpty && st.activeRecipe.isEmpty && st.searchQuery.isEmpty
       if stillLoading then
         b ← drawText b headFont 22 (bodyX + 12) (bodyY + 48) pal.fgStrong s!"Loading {st.stats.totalAssets} photos…"
         b ← drawText b rt.primaryFont 13 (bodyX + 12) (bodyY + 76) pal.fgMuted
@@ -1272,12 +1291,17 @@ def buildFrame (rt : Runtime.RuntimeState FolioState) (fonts : ExtraFonts)
           b ← drawText b rt.monoFont 10 (bodyX + advW + 12) (hy + 25) pal.fgSubtle countTxt "tnum"
 
       -- Placed justified photo tiles with aspect-preserving crop + exact `gridHitShas` mapping
+      -- Also collect visible + lookahead tiles missing a loaded texture for instant viewport loading.
       let visArr := vis.toArray
       for p in gridRes.tiles do
         let tx : Int := bodyX + (p.x : Int)
         let ty : Int := bodyY + (p.y : Int) - scrollPx
         let tw : Int := p.w
         let th : Int := p.h
+        if ty + th >= bodyY - 420 && ty <= bodyY + bodyH + 840 then
+          if let some t := visArr[p.tileIdx]? then
+            if (resolveTileTex resolveTex t).isNone && missingThumbShas.size < 64 then
+              missingThumbShas := missingThumbShas.push t.sha256
         if ty + th >= bodyY - 24 && ty <= bodyY + bodyH + 24 then
           if let some t := visArr[p.tileIdx]? then
             let hitIdx := gridHitShas.size
@@ -1418,6 +1442,7 @@ def buildFrame (rt : Runtime.RuntimeState FolioState) (fonts : ExtraFonts)
     scrollRegions := scrollRegions
     gridHitShas := gridHitShas
     filmstripHitShas := filmstripHitShas
+    missingThumbShas := missingThumbShas
   }
 
 end FolioDesktop.Ui

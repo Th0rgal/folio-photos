@@ -132,20 +132,154 @@ async fn handle_client(stream: UnixStream, ctx: DaemonCtx) {
 async fn dispatch(req: RpcRequest, ctx: &DaemonCtx) -> RpcResponse {
     match req.method.as_str() {
         "status" => {
-            let Ok(cat) = ctx.catalog.lock() else {
-                return RpcResponse::err("catalog lock poisoned");
+            let stats_res = {
+                let Ok(cat) = ctx.catalog.lock() else {
+                    return RpcResponse::err("catalog lock poisoned");
+                };
+                cat.stats()
             };
-            match cat.stats() {
-                Ok(stats) => RpcResponse::ok(serde_json::json!({
-                    "online": true,
-                    "device_id": ctx.device_id,
-                    "hub_url": ctx.hub_url.clone().unwrap_or_default(),
-                    "b2_remote": ctx.b2.as_ref().map(|b| b.remote.clone()).unwrap_or_default(),
-                    "turbojpeg": has_turbojpeg(),
-                    "stats": stats,
-                })),
+            match stats_res {
+                Ok(stats) => {
+                    let store_c = ctx.store.clone();
+                    let cache = tokio::task::spawn_blocking(move || store_c.cache_stats())
+                        .await
+                        .unwrap_or_default();
+                    RpcResponse::ok(serde_json::json!({
+                        "online": true,
+                        "device_id": ctx.device_id,
+                        "hub_url": ctx.hub_url.clone().unwrap_or_default(),
+                        "b2_remote": ctx.b2.as_ref().map(|b| b.remote.clone()).unwrap_or_default(),
+                        "turbojpeg": has_turbojpeg(),
+                        "stats": stats,
+                        "cache": cache,
+                    }))
+                }
                 Err(e) => RpcResponse::err(e.to_string()),
             }
+        }
+
+        "render_thumbs" => {
+            let shas: Vec<String> = req
+                .params
+                .get("shas")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                        .take(64)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let thumb_edge = req
+                .params
+                .get("thumb_edge")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(320) as u32;
+            if shas.is_empty() {
+                return RpcResponse::ok(serde_json::json!({ "thumbs": [] }));
+            }
+            let targets: Vec<(folio_core::AssetRecord, folio_core::crdt::EditRecipe)> = {
+                let Ok(cat) = ctx.catalog.lock() else {
+                    return RpcResponse::err("catalog lock poisoned");
+                };
+                shas.iter()
+                    .filter_map(|sha| {
+                        let a = cat.get_asset(sha).ok()??;
+                        let e = cat.load_edit_state(sha).unwrap_or_default();
+                        Some((a, e))
+                    })
+                    .collect()
+            };
+            let sem = Arc::new(tokio::sync::Semaphore::new(8));
+            let mut handles = Vec::with_capacity(targets.len());
+            for (asset, edit) in targets {
+                let Ok(permit) = sem.clone().acquire_owned().await else {
+                    break;
+                };
+                let store_c = ctx.store.clone();
+                let b2_c = ctx.b2.clone();
+                handles.push(tokio::task::spawn_blocking(move || {
+                    let _p = permit;
+                    let sha = asset.sha256.clone();
+                    match store_c.ensure_rgba_frame(&asset, &edit, thumb_edge, b2_c.as_ref()) {
+                        Ok(frame) => Some(serde_json::json!({
+                            "sha256": sha,
+                            "thumb_path": frame.rgba_path,
+                            "thumb_w": frame.width,
+                            "thumb_h": frame.height,
+                        })),
+                        Err(_) => None,
+                    }
+                }));
+            }
+            let mut thumbs = Vec::with_capacity(handles.len());
+            for h in handles {
+                if let Ok(Some(item)) = h.await {
+                    thumbs.push(item);
+                }
+            }
+            RpcResponse::ok(serde_json::json!({ "thumbs": thumbs }))
+        }
+
+        "clear_cache" => {
+            let store_c = ctx.store.clone();
+            let cache = tokio::task::spawn_blocking(move || store_c.clear_volatile_cache())
+                .await
+                .unwrap_or_default();
+            RpcResponse::ok(serde_json::json!({ "cache": cache }))
+        }
+
+        "warm_thumbs" => {
+            let limit = req
+                .params
+                .get("limit")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(500) as usize;
+            let thumb_edge = req
+                .params
+                .get("thumb_edge")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(320) as u32;
+            let targets: Vec<(folio_core::AssetRecord, folio_core::crdt::EditRecipe)> = {
+                let Ok(cat) = ctx.catalog.lock() else {
+                    return RpcResponse::err("catalog lock poisoned");
+                };
+                cat.list_assets(&CatalogFilter {
+                    limit: limit.min(5000),
+                    ..Default::default()
+                })
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|a| {
+                    let e = cat.load_edit_state(&a.sha256).unwrap_or_default();
+                    if ctx.store.get_cached_rgba_frame(&a, &e, thumb_edge).is_some() {
+                        None
+                    } else {
+                        Some((a, e))
+                    }
+                })
+                .collect()
+            };
+            let queued = targets.len();
+            if queued > 0 {
+                let store_bg = ctx.store.clone();
+                let b2_bg = ctx.b2.clone();
+                tokio::spawn(async move {
+                    let sem = Arc::new(tokio::sync::Semaphore::new(8));
+                    for (a, e) in targets {
+                        let Ok(permit) = sem.clone().acquire_owned().await else {
+                            break;
+                        };
+                        let store_c = store_bg.clone();
+                        let b2_c = b2_bg.clone();
+                        tokio::task::spawn_blocking(move || {
+                            let _p = permit;
+                            let _ = store_c.ensure_rgba_frame(&a, &e, thumb_edge, b2_c.as_ref());
+                        });
+                    }
+                });
+            }
+            RpcResponse::ok(serde_json::json!({ "queued": queued }))
         }
 
         "library" => {

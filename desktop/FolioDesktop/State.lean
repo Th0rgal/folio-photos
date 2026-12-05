@@ -397,6 +397,18 @@ structure ContextMenuState where
   y : Int
   deriving DecidableEq, Repr, Inhabited
 
+structure CacheStats where
+  tier0Count : Nat := 0
+  tier0Bytes : Nat := 0
+  tier1Count : Nat := 0
+  tier1Bytes : Nat := 0
+  origBytes : Nat := 0
+  rgbaCount : Nat := 0
+  rgbaBytes : Nat := 0
+  maxRgbaBytes : Nat := 1024 * 1024 * 1024
+  maxOrigBytes : Nat := 2048 * 1024 * 1024
+  deriving DecidableEq, Repr, Inhabited
+
 structure FolioState where
   theme : ThemeMode := .dark
   sidebarHidden : Bool := false
@@ -430,6 +442,7 @@ structure FolioState where
   turbojpeg : Bool := false
   syncBusy : Bool := false
   stats : CatalogStats := {}
+  cache : CacheStats := {}
   tags : List TagCount := []
   recipes : List RecipeCount := []
   months : List MonthSummary := []

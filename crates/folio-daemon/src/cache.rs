@@ -55,6 +55,19 @@ pub struct DecodedFrameRef {
     pub aspect_ratio: f32,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CacheUsageStats {
+    pub tier0_count: u64,
+    pub tier0_bytes: u64,
+    pub tier1_count: u64,
+    pub tier1_bytes: u64,
+    pub orig_bytes: u64,
+    pub rgba_count: u64,
+    pub rgba_bytes: u64,
+    pub max_rgba_bytes: u64,
+    pub max_orig_bytes: u64,
+}
+
 /// Manages local Tier-0/Tier-1 derivative storage and the bounded RAM-backed (`$XDG_RUNTIME_DIR`)
 /// RGBA frame ring cache consumed by the Lean 4 `LeanUI` desktop client.
 #[derive(Debug, Clone)]
@@ -82,12 +95,17 @@ impl MediaStore {
             .and_then(|v| v.parse().ok())
             .filter(|&mb| mb >= 128)
             .unwrap_or(2048);
+        let max_rgba_mb: u64 = std::env::var("FOLIO_RGBA_CACHE_MB")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|&mb| mb >= 128)
+            .unwrap_or(1024);
         Self {
             tier0_dir,
             tier1_dir,
             orig_cache_dir,
             rgba_dir: runtime_rgba_dir.to_path_buf(),
-            max_rgba_cache_bytes: 512 * 1024 * 1024, // 512 MiB cap
+            max_rgba_cache_bytes: max_rgba_mb * 1024 * 1024,
             max_orig_cache_bytes: max_orig_mb * 1024 * 1024,
             hub_url: None,
         }
@@ -409,6 +427,80 @@ impl MediaStore {
             let _ = fs::remove_file(&p);
             let _ = fs::remove_file(p.with_extension("meta"));
             total = total.saturating_sub(sz);
+        }
+    }
+
+    pub fn cache_stats(&self) -> CacheUsageStats {
+        let (tier0_count, tier0_bytes) = dir_usage(&self.tier0_dir, None);
+        let (tier1_count, tier1_bytes) = dir_usage(&self.tier1_dir, None);
+        let (_, orig_bytes) = dir_usage(&self.orig_cache_dir, None);
+        let (rgba_count, rgba_bytes) = dir_usage(&self.rgba_dir, Some("rgba"));
+        CacheUsageStats {
+            tier0_count,
+            tier0_bytes,
+            tier1_count,
+            tier1_bytes,
+            orig_bytes,
+            rgba_count,
+            rgba_bytes,
+            max_rgba_bytes: self.max_rgba_cache_bytes,
+            max_orig_bytes: self.max_orig_cache_bytes,
+        }
+    }
+
+    /// Clears volatile viewer/RAM caches (`t1`, `orig-cache`, `rgba`) while preserving
+    /// compressed `t0` thumbnails and offline Favorites Vault.
+    pub fn clear_volatile_cache(&self) -> CacheUsageStats {
+        clear_dir_files(&self.tier1_dir);
+        clear_dir_files(&self.orig_cache_dir);
+        clear_dir_files(&self.rgba_dir);
+        self.cache_stats()
+    }
+}
+
+fn dir_usage(root: &Path, ext_filter: Option<&str>) -> (u64, u64) {
+    let mut count = 0u64;
+    let mut bytes = 0u64;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for ent in entries.flatten() {
+            let p = ent.path();
+            if let Ok(md) = ent.metadata() {
+                if md.is_dir() {
+                    stack.push(p);
+                } else if md.is_file() {
+                    if let Some(ext) = ext_filter
+                        && p.extension().and_then(|e| e.to_str()) != Some(ext)
+                    {
+                        continue;
+                    }
+                    count += 1;
+                    bytes += md.len();
+                }
+            }
+        }
+    }
+    (count, bytes)
+}
+
+fn clear_dir_files(root: &Path) {
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for ent in entries.flatten() {
+            let p = ent.path();
+            if let Ok(md) = ent.metadata() {
+                if md.is_dir() {
+                    stack.push(p);
+                } else if md.is_file() {
+                    let _ = fs::remove_file(&p);
+                }
+            }
         }
     }
 }
