@@ -318,6 +318,7 @@ inductive BgUpdate where
   | photoRendered (sha : String) (texKey : String) (texSlot : Option Nat) (asset : Option PhotoTile)
   | thumbsReady (items : List (String × String × Nat × Nat × Option Nat))
   | cacheUpdated (cache : CacheStats) (msg : String)
+  | systemTheme (mode : ThemeMode)
   | syncFinished (msg : String)
   | message (msg : String)
   | syncBusy (busy : Bool)
@@ -572,6 +573,8 @@ private def applyUpdateModel (m : LiveModel) (u : BgUpdate) : LiveModel :=
   | .cacheUpdated cache msg =>
     let tiles' := st.tiles.map fun t => { t with thumbPath := "", texId := none }
     { m with ui := { st with cache := cache, tiles := tiles', statusMessage := msg } }
+  | .systemTheme mode =>
+    if st.theme == mode then m else { m with ui := { st with theme := mode } }
   | .syncFinished msg => { m with ui := { st with syncBusy := false, statusMessage := msg } }
   | .message msg => { m with ui := { st with statusMessage := msg } }
   | .syncBusy b => { m with ui := { st with syncBusy := b } }
@@ -1184,6 +1187,8 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
       (m, some vp)
   | .pointerLeave =>
     ({ m with panDragging := false, cropDrag := .none, pressDownOnStage := false }, some vp)
+  | .modifiers mods =>
+    ({ m with ctrlHeld := (mods &&& 2) != 0 }, none)
   | .resize _ _ | .scale _ =>
     (m, some vp)
   | _ => (m, none)
@@ -1200,9 +1205,9 @@ def runSelfTest : IO UInt32 := do
      dark.good != 0x199E70FF || dark.amber != 0xD9B23AFF then
     IO.eprintln "FAIL: Orb Obsidian Dark palette token mismatch"
     return 1
-  if light.bg != 0xFBFAF6FF || light.bgSidebar != 0xF6F6F4B8 || light.darkroom != 0x0B0B0CFF ||
-     light.good != 0x10855BFF || light.amber != 0xC98500FF then
-    IO.eprintln "FAIL: Warm Paper Light palette token mismatch"
+  if light.bg != 0xFFFFFFFF || light.bgSidebar != 0xF6F6F4B8 || light.darkroom != 0x0B0B0CFF ||
+     light.good != 0x1E7A45FF || light.amber != 0x876A0AFF then
+    IO.eprintln "FAIL: Orb Light palette token mismatch"
     return 1
   if defaultFonts.uiSans != "IBM Plex Sans" || defaultFonts.editorialSerif != "Michelangelus" ||
      defaultFonts.metricsMono != "Lilex" then
@@ -1328,12 +1333,60 @@ private def closeExtraFonts (f : Ui.ExtraFonts) : IO Unit := do
   Text.closeFont f.faRegular
   Text.closeFont f.faBrands
 
+private def readTrimmedFile (path : System.FilePath) : IO (Option String) := do
+  try
+    if ← path.pathExists then
+      let s ← IO.FS.readFile path
+      let t := s.trimAscii.toString
+      return if t.isEmpty then none else some t
+    return none
+  catch _ =>
+    return none
+
+/-- Detect system Light/Dark mode from Omarchy/Omarchnix state or GTK settings. -/
+private def detectSystemTheme : IO ThemeMode := do
+  let home := (← IO.getEnv "HOME").getD ""
+  let stateHome := match ← IO.getEnv "XDG_STATE_HOME" with
+    | some s => if s.isEmpty then s!"{home}/.local/state" else s
+    | none => s!"{home}/.local/state"
+  let configHome := match ← IO.getEnv "XDG_CONFIG_HOME" with
+    | some s => if s.isEmpty then s!"{home}/.config" else s
+    | none => s!"{home}/.config"
+  if let some name ← readTrimmedFile s!"{stateHome}/omarchy/current/theme.name" then
+    let low := name.toLower
+    return if (low.splitOn "light").length > 1 then .light else .dark
+  if ← (System.FilePath.mk s!"{stateHome}/omarchy/current/theme/light.mode").pathExists then
+    return .light
+  if ← (System.FilePath.mk s!"{configHome}/omarchy/current/theme/light.mode").pathExists then
+    return .light
+  if let some ini ← readTrimmedFile s!"{configHome}/gtk-3.0/settings.ini" then
+    if (ini.splitOn "gtk-application-prefer-dark-theme=0").length > 1 ||
+       (ini.splitOn "gtk-application-prefer-dark-theme = 0").length > 1 then
+      return .light
+  return .dark
+
+/-- Lightweight background watcher that syncs Folio's theme live when Omarchy switches Light/Dark. -/
+private def spawnSystemThemeWatcher (initial : ThemeMode)
+    (qRef : IO.Ref (Array BgUpdate)) (notify : IO Unit) : IO Unit := do
+  let _ ← IO.asTask do
+    let mut last := initial
+    while true do
+      IO.sleep 1500
+      let cur ← detectSystemTheme
+      if cur != last then
+        last := cur
+        pushUpdate qRef notify (.systemTheme cur)
+
 def main (args : List String) : IO UInt32 := do
   if args.contains "--self-test" then
     return ← runSelfTest
 
   let baseCfg := Runtime.parseRuntimeArgs args
-  let mode : ThemeMode := if baseCfg.darkTheme then .dark else .light
+  let explicitTheme := args.contains "--light" || args.contains "--dark"
+  let mode : ThemeMode ←
+    if args.contains "--light" then pure .light
+    else if args.contains "--dark" then pure .dark
+    else detectSystemTheme
   let demoForced := args.contains "--demo"
   let openViewerFlag := args.contains "--viewer"
   let fujiFlag := args.contains "--fuji"
@@ -1397,6 +1450,8 @@ def main (args : List String) : IO UInt32 := do
 
     let rt ← Runtime.withProducerWake fun wakeFd notify => do
       spawnCommand (.refreshAll demoForced) qRef bankRef inFlightThumbsRef failedThumbsRef notify
+      if !explicitTheme then
+        spawnSystemThemeWatcher mode qRef notify
       Runtime.runWindow rt0
         handleEvent
         (fun rt => do

@@ -267,7 +267,19 @@ def emitPayloadPrims (scale120 : Nat) (focusState : FocusState) (box : ComputedB
     emitWrappedLineGlyphs scale120 box.contentRectSub.x box.contentRectSub.y box.lines ++
       emitTextCaret scale120 focusState box lineH caret
   | .iconMask page src color none =>
-    [.mask page src box.contentRectDev color]
+    -- Keep un-clamped vector icons 1:1 with their rasterized `src` extent across fractional scales.
+    let out := roundRectOut scale120 box.contentRectSub
+    let dst : Rect :=
+      if src.w > 0 && src.h > 0 &&
+          (box.contentRectDev.w - src.w).natAbs ≤ 1 &&
+          (box.contentRectDev.h - src.h).natAbs ≤ 1 then
+        { x := min box.contentRectDev.x (out.right - src.w),
+          y := min box.contentRectDev.y (out.bottom - src.h),
+          w := src.w,
+          h := src.h }
+      else
+        box.contentRectDev
+    [.mask page src dst color]
   | .iconMask page src color (some bg) =>
     let p (n : Nat) := Int.ofNat (scaleSubPx scale120 (pxToSub n))
     let r := box.rectDev

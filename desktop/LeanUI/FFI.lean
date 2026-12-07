@@ -63,10 +63,10 @@ opaque xkbKeymap (fd : UInt32) (size : UInt32) : IO USize
 @[extern "lean_ui_xkb_free"]
 opaque xkbFree (state : USize) : IO Unit
 
-/-- Update `xkb_state_update_mask` modifier masks. -/
+/-- Update `xkb_state_update_mask` modifier masks and return active effective `(Shift|Ctrl|Alt|Logo|Caps)` mask. -/
 @[extern "lean_ui_xkb_modifiers"]
 opaque xkbModifiers (state : USize) (depressed : UInt32) (latched : UInt32)
-    (locked : UInt32) (group : UInt32) : IO Unit
+    (locked : UInt32) (group : UInt32) : IO UInt32
 
 /-- Translate an evdev keycode through XKB + compose into `(keysym, mods, consumed, compose, utf8)`. -/
 @[extern "lean_ui_xkb_key"]
