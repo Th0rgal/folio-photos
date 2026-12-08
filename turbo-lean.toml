@@ -1,0 +1,21 @@
+# turbo-lean cache & PR trust-tier policy for Th0rgal/folio-photos
+[cache]
+auto_pull = true
+repo = "Th0rgal/folio-photos"
+tag = "turbo-lean-cache"
+
+[verify]
+max_mechanical_net_loc = 400
+max_mechanical_files = 12
+protected_paths = [
+  ".github/**",
+  "CODEOWNERS",
+  ".github/CODEOWNERS",
+  "turbo-lean.toml",
+  "desktop/turbo-lean.toml",
+  "desktop/lakefile.lean",
+  "desktop/lean-toolchain",
+  "desktop/FolioDesktop/Spec.lean",
+  "desktop/LeanUI/Kernel.lean",
+  "desktop/c/**",
+]
