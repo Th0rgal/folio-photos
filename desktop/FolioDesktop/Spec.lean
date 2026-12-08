@@ -1,6 +1,7 @@
 import FolioDesktop.Theme
 import FolioDesktop.State
 import FolioDesktop.GridLayout
+import LeanUI.Spec.SelectionSpec
 /-!
 # FolioDesktop.Spec — Kernel-checked UI contracts (`0 import Lean`, `0 sorryAx`, `0 native_decide`)
 
@@ -181,15 +182,17 @@ theorem toggleTheme_involution (s : FolioState) :
 theorem escape_closes_context_menu_first (s : FolioState)
     (hm : s.contextMenu.isSome = true) :
     (reduce s .escape).contextMenu = none ∧
+    (reduce s .escape).kitContextMenu = none ∧
     (reduce s .escape).viewerSha = s.viewerSha := by
   simp [reduce, hm]
 
 theorem escape_closes_palette_first (s : FolioState)
-    (hm : s.contextMenu = none)
+    (hm : s.contextMenu = none) (hk : s.kitContextMenu = none)
     (ht : s.tagPromptOpen = false) (hp : s.paletteOpen = true) :
     (reduce s .escape).paletteOpen = false ∧
+    (reduce s .escape).kitPalette.isOpen = false ∧
     (reduce s .escape).viewerSha = s.viewerSha := by
-  simp [reduce, hm, ht, hp]
+  simp [reduce, hm, hk, ht, hp, LeanUI.Kit.CommandPalette.PaletteState.close]
 
 theorem effectiveDims_positive (t : PhotoTile) :
     (t.effectiveDims).1 > 0 ∧ (t.effectiveDims).2 > 0 := by
@@ -205,12 +208,24 @@ theorem effectiveDims_positive (t : PhotoTile) :
       simp <;> omega
 
 theorem escape_closes_info_before_viewer (s : FolioState)
-    (hm : s.contextMenu = none)
-    (ht : s.tagPromptOpen = false) (hp : s.paletteOpen = false)
+    (hm : s.contextMenu = none) (hk : s.kitContextMenu = none)
+    (ht : s.tagPromptOpen = false) (hp : s.paletteOpen = false) (hkp : s.kitPalette.isOpen = false)
     (hc : s.cropActive = false) (hv : s.viewerSha.isSome = true) (hi : s.inspectorOpen = true) :
     (reduce s .escape).inspectorOpen = false ∧
     (reduce s .escape).viewerSha = s.viewerSha := by
-  simp [reduce, hm, ht, hp, hc, hv, hi]
+  simp [reduce, hm, hk, ht, hp, hkp, hc, hv, hi]
+
+theorem selectClick_shift_includes_endpoints (s : FolioState) (anc sha : String)
+    (hanc : s.selection.anchor = some anc)
+    (hmemA : anc ∈ (visibleTiles s).map (·.sha256))
+    (hmemId : sha ∈ (visibleTiles s).map (·.sha256)) :
+    anc ∈ (reduce s (.selectClick sha true false)).selection.selected ∧
+    sha ∈ (reduce s (.selectClick sha true false)).selection.selected := by
+  have hsel : (reduce s (.selectClick sha true false)).selection =
+      s.selection.shiftClick ((visibleTiles s).map (·.sha256)) sha := rfl
+  rw [hsel]
+  generalize (visibleTiles s).map (·.sha256) = order at hmemA hmemId ⊢
+  exact LeanUI.Kit.SelectionSpec.shiftClick_includes_both s.selection order anc sha hanc hmemA hmemId
 
 theorem lru_touchOrInsert_bounded (lru : ImageLruSpec) (key : String)
     (hcap : lru.entries.length ≤ max 1 lru.maxSlots) :

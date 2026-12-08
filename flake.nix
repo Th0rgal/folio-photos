@@ -3,9 +3,13 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    lean-ui = {
+      url = "github:Th0rgal/lean-ui/9d45fee13bd50eaba0f20e983bf3ce134b6393a1";
+      flake = false;
+    };
   };
 
-  outputs = { self, nixpkgs }:
+  outputs = { self, nixpkgs, lean-ui }:
     let
       systems = [ "aarch64-linux" "x86_64-linux" ];
       forAllSystems = nixpkgs.lib.genAttrs systems;
@@ -14,7 +18,7 @@
       packages = forAllSystems (system:
         let
           pkgs = import nixpkgs { inherit system; };
-          folio-photos = pkgs.callPackage ./nix/package.nix { };
+          folio-photos = pkgs.callPackage ./nix/package.nix { inherit lean-ui; };
         in
         {
           inherit folio-photos;

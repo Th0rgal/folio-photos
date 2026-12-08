@@ -1,4 +1,8 @@
 import FolioDesktop.Theme
+import LeanUI.Kit.Selection
+import LeanUI.Kit.AppShell
+import LeanUI.Kit.ContextMenu
+import LeanUI.Kit.CommandPalette
 /-!
 # FolioDesktop.State — Pure Lean 4 application state, LRU spec & event reducer (`0` FFI)
 -/
@@ -412,6 +416,11 @@ structure CacheStats where
 structure FolioState where
   theme : ThemeMode := .dark
   sidebarHidden : Bool := false
+  shellLayout : LeanUI.Kit.AppShell.ShellLayoutState := {}
+  selection : LeanUI.Kit.SelectionState String := {}
+  kitContextMenu : Option LeanUI.Kit.ContextMenu.ContextMenuState := none
+  kitPalette : LeanUI.Kit.CommandPalette.PaletteState :=
+    { placeholder := "Search photos, cameras, recipes, tags, or commands…" }
   sourceFilter : SourceFilter := .all
   navSection : NavSection := .favorites
   activeTag : String := ""
@@ -448,7 +457,7 @@ structure FolioState where
   months : List MonthSummary := []
   tiles : List PhotoTile := []
   statusMessage : String := "Starting Folio Photos..."
-  deriving DecidableEq, Repr, Inhabited
+  deriving Repr, Inhabited
 
 def findTileBySha (tiles : List PhotoTile) (sha : String) : Option PhotoTile :=
   tiles.find? (fun t => t.sha256 == sha)
@@ -531,6 +540,13 @@ inductive FolioAction where
   | setTagDraft (draft : String)
   | addTagLocal (sha : String) (tag : String)
   | gridZoomBy (delta : Int)
+  | selectClick (sha : String) (shift cmdOrCtrl : Bool)
+  | selectContextClick (sha : String)
+  | selectAllVisible
+  | clearSelection
+  | batchSetFavorite (shas : List String) (fav : Bool)
+  | batchAddTagLocal (shas : List String) (tag : String)
+  | batchTrashLocal (shas : List String)
   | escape
   deriving DecidableEq, Repr
 
@@ -708,9 +724,13 @@ def reduce (s : FolioState) (act : FolioAction) : FolioState :=
   | .toggleInspector =>
     { s with inspectorOpen := !s.inspectorOpen }
   | .togglePalette =>
-    { s with paletteOpen := !s.paletteOpen, paletteQuery := "" }
+    let nextOpen := !s.paletteOpen
+    { s with
+      paletteOpen := nextOpen
+      paletteQuery := ""
+      kitPalette := if nextOpen then s.kitPalette.openFresh else s.kitPalette.close }
   | .setPaletteQuery q =>
-    { s with paletteQuery := q }
+    { s with paletteQuery := q, kitPalette := { s.kitPalette with query := q, selectedIdx := 0 } }
   | .toggleTagPrompt =>
     { s with tagPromptOpen := !s.tagPromptOpen, tagDraft := "" }
   | .setTagDraft d =>
@@ -732,13 +752,69 @@ def reduce (s : FolioState) (act : FolioAction) : FolioState :=
     let next : Int := Int.ofNat s.rowHeightPx + delta
     let clampedNat : Nat := if next < 0 then 0 else next.toNat
     { s with rowHeightPx := clampRowHeight clampedNat }
+  | .selectClick sha shift cmdOrCtrl =>
+    let order := (visibleTiles s).map (·.sha256)
+    let nextSel :=
+      if shift then s.selection.shiftClick order sha
+      else if cmdOrCtrl then s.selection.toggleClick sha
+      else s.selection.plainClick sha
+    { s with selection := nextSel }
+  | .selectContextClick sha =>
+    { s with selection := s.selection.contextClick sha }
+  | .selectAllVisible =>
+    let ids := (visibleTiles s).map (·.sha256)
+    { s with
+      selection :=
+        { selected := ids
+          primary := ids.head?
+          anchor := ids.head? } }
+  | .clearSelection =>
+    { s with selection := {} }
+  | .batchSetFavorite shas fav =>
+    let nextTiles := s.tiles.map fun t =>
+      if shas.contains t.sha256 then { t with favorite := fav, pinnedOffline := fav } else t
+    let favCount := (nextTiles.filter (·.favorite)).length
+    let pinCount := (nextTiles.filter (·.pinnedOffline)).length
+    { s with
+      tiles := nextTiles
+      stats := { s.stats with favorites := favCount, pinnedFavorites := pinCount } }
+  | .batchAddTagLocal shas tag =>
+    let clean := tag.trimAscii.toString.toLower
+    if clean.isEmpty || shas.isEmpty then s
+    else Id.run do
+      let mut addedCount := 0
+      let mut outTiles : Array PhotoTile := #[]
+      for t in s.tiles do
+        if shas.contains t.sha256 && !t.tags.contains clean then
+          addedCount := addedCount + 1
+          outTiles := outTiles.push { t with tags := t.tags ++ [clean] }
+        else
+          outTiles := outTiles.push t
+      let hasTag := s.tags.any (fun tc => tc.tag == clean)
+      let nextTags :=
+        if addedCount == 0 then s.tags
+        else if hasTag then
+          s.tags.map fun tc => if tc.tag == clean then { tc with count := tc.count + addedCount } else tc
+        else
+          s.tags ++ [{ tag := clean, count := addedCount }]
+      return { s with tiles := outTiles.toList, tags := nextTags, tagPromptOpen := false, tagDraft := "" }
+  | .batchTrashLocal shas =>
+    let nextTiles := s.tiles.filter (fun t => !shas.contains t.sha256)
+    let closeViewer := match s.viewerSha with | some v => shas.contains v | none => false
+    { s with
+      contextMenu := none
+      kitContextMenu := none
+      selection := {}
+      tiles := nextTiles
+      viewerSha := if closeViewer then none else s.viewerSha
+      viewerTexId := if closeViewer then none else s.viewerTexId }
   | .escape =>
-    if s.contextMenu.isSome then
-      { s with contextMenu := none }
+    if s.contextMenu.isSome || s.kitContextMenu.isSome then
+      { s with contextMenu := none, kitContextMenu := none }
     else if s.tagPromptOpen then
       { s with tagPromptOpen := false, tagDraft := "" }
-    else if s.paletteOpen then
-      { s with paletteOpen := false, paletteQuery := "" }
+    else if s.paletteOpen || s.kitPalette.isOpen then
+      { s with paletteOpen := false, paletteQuery := "", kitPalette := s.kitPalette.close }
     else if s.cropActive then
       { s with cropActive := false }
     else if s.viewerSha.isSome && s.inspectorOpen then
@@ -747,6 +823,8 @@ def reduce (s : FolioState) (act : FolioAction) : FolioState :=
       { s with viewerZoomPct := minZoomPct, viewerPanX := 0, viewerPanY := 0, hudVisible := true }
     else if s.viewerSha.isSome then
       { s with viewerSha := none, viewerTexId := none, viewerZoomPct := minZoomPct, viewerPanX := 0, viewerPanY := 0, hudVisible := true, inspectorOpen := false }
+    else if !s.selection.selected.isEmpty then
+      { s with selection := {} }
     else
       { s with searchQuery := "", activeTag := "", activeRecipe := "" }
 
