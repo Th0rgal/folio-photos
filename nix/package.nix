@@ -163,7 +163,7 @@ stdenv.mkDerivation {
     cat > "$out/bin/folio-photos" <<'SH'
 #!${stdenv.shell}
 set -euo pipefail
-SELF_DIR="$(cd -- "$(dirname -- "$0")" && pwd)"
+SELF_DIR="@out@/bin"
 RUNTIME_DIR="''${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 export XDG_RUNTIME_DIR="$RUNTIME_DIR"
 export FOLIO_SOCKET="''${FOLIO_SOCKET:-$RUNTIME_DIR/folio-photosd.sock}"
@@ -176,6 +176,7 @@ export LD_LIBRARY_PATH="${lib.makeLibraryPath [ vulkan-loader libjpeg_turbo ]}:/
 
 exec "$SELF_DIR/.folio-photos-desktop-unwrapped" "$@"
 SH
+    substituteInPlace "$out/bin/folio-photos" --replace-fail "@out@" "$out"
     chmod 0755 "$out/bin/folio-photos"
     ln -s "$out/bin/folio-photos" "$out/bin/folio-photos-desktop"
 
