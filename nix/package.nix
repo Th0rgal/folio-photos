@@ -3,6 +3,7 @@
 , fetchurl
 , autoPatchelfHook
 , rustPlatform
+, python3
 , pkg-config
 , makeWrapper
 , gnutar
@@ -162,7 +163,7 @@ stdenv.mkDerivation {
     cat > "$out/bin/folio-photos" <<'SH'
 #!${stdenv.shell}
 set -euo pipefail
-SELF_DIR="$(cd -- "$(dirname -- "$0")" && pwd)"
+SELF_DIR="@out@/bin"
 RUNTIME_DIR="''${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 export XDG_RUNTIME_DIR="$RUNTIME_DIR"
 export FOLIO_SOCKET="''${FOLIO_SOCKET:-$RUNTIME_DIR/folio-photosd.sock}"
@@ -170,18 +171,12 @@ export FOLIO_PHOTOS_CLI="$SELF_DIR/folio-photos-cli"
 export PATH="$SELF_DIR:$PATH"
 export LD_LIBRARY_PATH="${lib.makeLibraryPath [ vulkan-loader libjpeg_turbo ]}:/run/opengl-driver/lib''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
-if ! "$SELF_DIR/folio-photos-cli" --socket "$FOLIO_SOCKET" status '{}' >/dev/null 2>&1; then
-  rm -f "$FOLIO_SOCKET"
-  nohup "$SELF_DIR/folio-photosd" daemon --socket "$FOLIO_SOCKET" \
-    >"$RUNTIME_DIR/folio-photosd.log" 2>&1 &
-  for _ in $(seq 1 40); do
-    "$SELF_DIR/folio-photos-cli" --socket "$FOLIO_SOCKET" status '{}' >/dev/null 2>&1 && break
-    sleep 0.05
-  done
-fi
+"${python3}/bin/python3" -IS ${./ensure_daemon.py} \
+  "$SELF_DIR/folio-photosd" "$FOLIO_SOCKET" "$RUNTIME_DIR/folio-photosd.log"
 
 exec "$SELF_DIR/.folio-photos-desktop-unwrapped" "$@"
 SH
+    substituteInPlace "$out/bin/folio-photos" --replace-fail "@out@" "$out"
     chmod 0755 "$out/bin/folio-photos"
     ln -s "$out/bin/folio-photos" "$out/bin/folio-photos-desktop"
 
