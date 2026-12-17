@@ -126,8 +126,11 @@ private def populateDemoBank (bankRef : IO.Ref TwoTierImageBank) (tiles : List P
     idx := idx + 1
   return out.toList
 
+private def defaultThumbBankCap : Nat := 128
+private def defaultViewerBankCap : Nat := 16
+
 private def attachThumbsToTiles (bankRef : IO.Ref TwoTierImageBank) (tiles : List PhotoTile)
-    (maxLoad : Nat := 64) : IO (List PhotoTile) := do
+    (maxLoad : Nat := defaultThumbBankCap) : IO (List PhotoTile) := do
   let mut out : Array PhotoTile := Array.mkEmpty tiles.length
   let mut loaded : Nat := 0
   for t in tiles do
@@ -180,6 +183,7 @@ inductive BgCommand where
   | batchTrash (shas : List String)
   | syncNow
   | loadViewportThumbs (shas : List String)
+  | hydrateFilmstrip (tiles : List PhotoTile)
   | clearCache
   | warmThumbs
   deriving Repr
@@ -374,12 +378,12 @@ private def spawnCommand (cmd : BgCommand) (qRef : IO.Ref (Array BgUpdate))
           pushUpdate qRef notify (.status st)
           match ← fetchLibrary .all false "" "" "" 120 320 with
           | .ok fastLib =>
-            let fastTiles ← attachThumbsToTiles bankRef fastLib.tiles 64
+            let fastTiles ← attachThumbsToTiles bankRef fastLib.tiles defaultThumbBankCap
             pushUpdate qRef notify (.library { fastLib with tiles := fastTiles } false)
           | .error _ => pure ()
           match ← fetchLibrary .all false "" "" "" 5000 320 with
           | .ok lib =>
-            let tiles ← attachThumbsToTiles bankRef lib.tiles 64
+            let tiles ← attachThumbsToTiles bankRef lib.tiles defaultThumbBankCap
             pushUpdate qRef notify (.library { lib with tiles := tiles } false)
           | .error err =>
             pushUpdate qRef notify (.message s!"Library error: {err}")
@@ -465,7 +469,7 @@ private def spawnCommand (cmd : BgCommand) (qRef : IO.Ref (Array BgUpdate))
         if let .ok st ← fetchStatus then pushUpdate qRef notify (.status st)
         failedRef.set {}
         if let .ok lib ← fetchLibrary .all false "" "" "" 5000 320 then
-          let tiles ← attachThumbsToTiles bankRef lib.tiles 64
+          let tiles ← attachThumbsToTiles bankRef lib.tiles defaultThumbBankCap
           pushUpdate qRef notify (.library { lib with tiles := tiles } false)
       | .error err =>
         pushUpdate qRef notify (.syncBusy false)
@@ -486,10 +490,30 @@ private def spawnCommand (cmd : BgCommand) (qRef : IO.Ref (Array BgUpdate))
       | .error _ =>
         inFlightRef.modify fun s => shas.foldl (fun acc x => acc.erase x) s
         failedRef.modify fun s => shas.foldl (fun acc x => acc.insert x) s
+    | .hydrateFilmstrip stripTiles =>
+      let mut ready : Array (String × String × Nat × Nat) := #[]
+      let mut needRpc : Array String := #[]
+      for t in stripTiles do
+        if !t.thumbPath.isEmpty && t.thumbW > 0 && t.thumbH > 0 then
+          let ok ← loadRgbaIntoBank bankRef t.thumbPath t.thumbW t.thumbH false
+          if ok then
+            ready := ready.push (t.sha256, t.thumbPath, t.thumbW, t.thumbH)
+          else
+            needRpc := needRpc.push t.sha256
+        else
+          needRpc := needRpc.push t.sha256
+      if !needRpc.isEmpty then
+        if let .ok items ← rpcRenderThumbs needRpc.toList 320 then
+          for it in items do
+            let ok ← loadRgbaIntoBank bankRef it.thumbPath it.thumbW it.thumbH false
+            if ok then
+              ready := ready.push (it.sha256, it.thumbPath, it.thumbW, it.thumbH)
+      if !ready.isEmpty then
+        pushUpdate qRef notify (.thumbsReady ready.toList)
     | .clearCache =>
       match ← rpcClearCache with
       | .ok cache =>
-        bankRef.set (TwoTierImageBank.create 64 12 256)
+        bankRef.set (TwoTierImageBank.create defaultThumbBankCap defaultViewerBankCap 256)
         failedRef.set {}
         pushUpdate qRef notify (.cacheUpdated cache "Cleared volatile viewer & RAM cache")
       | .error err =>
@@ -534,6 +558,20 @@ private structure LiveModel where
   panStartY : Int := 0
   panOrigX : Int := 0
   panOrigY : Int := 0
+  panStartSubX : Int := 0
+  panStartSubY : Int := 0
+  panOrigSubX : Int := 0
+  panOrigSubY : Int := 0
+  pinchActive : Bool := false
+  pinchStartZoomBps : Nat := minZoomBps
+  pinchStartRowHeight : Nat := 204
+  threeFingerSwipeX : Int := 0
+  threeFingerSwiped : Bool := false
+  zoomAnimActive : Bool := false
+  zoomAnimTargetBps : Nat := minZoomBps
+  zoomAnimAnchorSubX : Int := 0
+  zoomAnimAnchorSubY : Int := 0
+  zoomAnimLastNs : Nat := 0
   swipeAccumX : Int := 0
   lastSwipeMs : UInt32 := 0
   cropDrag : CropDragMode := .none
@@ -549,6 +587,8 @@ private structure LiveModel where
   zoomSeq : Nat := 0
   activitySeq : Nat := 0
   spinnerPhase : Nat := 0
+  bankSnap : TwoTierImageBank := TwoTierImageBank.create defaultThumbBankCap defaultViewerBankCap 256
+  lastPresentedImgGen : Nat := 0
   currentImages : ImageStore := #[]
   gridHitShas : Array String := #[]
   filmstripHitShas : Array String := #[]
@@ -628,25 +668,89 @@ private def currentViewportLogical (rt : Runtime.RuntimeState LiveModel) : Int �
   (max 360 ((bw : Int) * (scaleDen : Int) / max 1 (sc : Int)),
    max 240 ((bh : Int) * (scaleDen : Int) / max 1 (sc : Int)))
 
+private def currentLightboxNatDims (rt : Runtime.RuntimeState LiveModel) (st : FolioState) : Nat × Nat :=
+  let curTile := st.viewerSha.bind (findTileBySha st.tiles)
+  match rt.app.lightboxComp with
+  | some c =>
+    if c.mainW > 1 && c.mainH > 1 then (c.mainW, c.mainH)
+    else (curTile.map (·.effectiveDims) |>.getD (3, 2))
+  | none =>
+    match rt.vulkan.images[0]? with
+    | some im => if im.width > 1 && im.height > 1 then (im.width, im.height) else (curTile.map (·.effectiveDims) |>.getD (3, 2))
+    | none => curTile.map (·.effectiveDims) |>.getD (3, 2)
+
 private def currentLightboxGeom (rt : Runtime.RuntimeState LiveModel) (st : FolioState)
     (zoomOverride : Option Nat := none) : LightboxGeom :=
   let (vw, vh) := currentViewportLogical rt
-  let curTile := st.viewerSha.bind (findTileBySha st.tiles)
-  let (natW, natH) : Nat × Nat :=
-    match rt.app.lightboxComp with
-    | some c =>
-      if c.mainW > 1 && c.mainH > 1 then (c.mainW, c.mainH)
-      else (curTile.map (·.effectiveDims) |>.getD (3, 2))
-    | none =>
-      match rt.vulkan.images[0]? with
-      | some im => if im.width > 1 && im.height > 1 then (im.width, im.height) else (curTile.map (·.effectiveDims) |>.getD (3, 2))
-      | none => curTile.map (·.effectiveDims) |>.getD (3, 2)
+  let (natW, natH) := currentLightboxNatDims rt st
   computeLightboxGeom vw vh st.inspectorOpen st.cropActive natW natH
     (zoomOverride.getD st.viewerZoomPct) st.viewerPanX st.viewerPanY
+
+private def currentLightboxGeomDev (rt : Runtime.RuntimeState LiveModel) (st : FolioState)
+    (zoomBpsOverride : Option Nat := none) : LightboxGeomDev :=
+  let (bw, bh) := rt.wayland.deviceBufferSize
+  let sc := rt.wayland.scale120
+  let (natW, natH) := currentLightboxNatDims rt st
+  computeLightboxGeomDev bw bh sc st.cropActive natW natH
+    (zoomBpsOverride.getD st.viewerZoomBps) st.viewerPanSubX st.viewerPanSubY
+
+/-- Cursor offset `(anchorSubX, anchorSubY)` from the Lightbox stage center in logical `SubPx` (`1/64` px). -/
+private def stageAnchorSub (rt : Runtime.RuntimeState LiveModel) (xSub ySub : Int) : Int × Int :=
+  let (bw, bh) := rt.wayland.deviceBufferSize
+  let sc : Int := max 1 rt.wayland.scale120
+  let stageDevW : Int := max 240 bw
+  let stageDevH : Int := max 240 bh
+  let centerSubX : Int := (stageDevW * 3840) / sc
+  let centerSubY : Int := (stageDevH * 3840) / sc
+  (xSub - centerSubX, ySub - centerSubY)
+
+/-- Pure, framerate-independent critically-damped zoom/pan step for animated wheel/keyboard/double-click zoom.
+Returns `(nextState, stillAnimating)`. -/
+private def stepZoomAnimation (bw bh sc natW natH : Nat) (st : FolioState)
+    (targetBps : Nat) (anchorSubX anchorSubY : Int) (dtMs : Nat) : FolioState × Bool :=
+  if st.viewerSha.isNone || st.cropActive then
+    (st, false)
+  else
+    let dt : Int := max 1 (min 48 dtMs)
+    let curBps := st.viewerZoomBps
+    let tgtBps := clampZoomBps targetBps
+    let diff : Int := (tgtBps : Int) - (curBps : Int)
+    if Int.natAbs diff <= 20 then
+      let gTgt := computeLightboxGeomDev bw bh sc st.cropActive natW natH tgtBps 0 0
+      let sSnap :=
+        if tgtBps <= minZoomBps then reduce st .resetZoom
+        else reduce st (.setZoomBpsAt tgtBps anchorSubX anchorSubY gTgt.maxPanSubX gTgt.maxPanSubY)
+      (sSnap, false)
+    else
+      let alphaPermille : Int := min 750 (dt * 24)
+      let rawStep : Int := (diff * alphaPermille) / 1000
+      let stepDelta : Int :=
+        if rawStep != 0 then rawStep
+        else if diff > 0 then min diff 20
+        else max diff (-20)
+      let nextRaw : Int := (curBps : Int) + stepDelta
+      let nextBps := clampZoomBps (if nextRaw < 0 then 0 else nextRaw.toNat)
+      let gNext := computeLightboxGeomDev bw bh sc st.cropActive natW natH nextBps 0 0
+      if tgtBps <= minZoomBps then
+        let remSpan : Int := Int.ofNat (nextBps - minZoomBps)
+        let prevSpan : Int := max 1 (Int.ofNat (curBps - minZoomBps))
+        let pSubX : Int := (st.viewerPanSubX * remSpan) / prevSpan
+        let pSubY : Int := (st.viewerPanSubY * remSpan) / prevSpan
+        let s1 := { st with
+          viewerZoomBps := nextBps
+          viewerZoomPct := clampZoomPct ((nextBps + 50) / 100) }
+        let s2 := reduce s1 (.setPanSub pSubX pSubY gNext.maxPanSubX gNext.maxPanSubY)
+        (s2, nextBps > minZoomBps)
+      else
+        let s1 := reduce st (.setZoomBpsAt nextBps anchorSubX anchorSubY gNext.maxPanSubX gNext.maxPanSubY)
+        (s1, nextBps != tgtBps)
 
 private def releaseAllDrags (m : LiveModel) : LiveModel :=
   { m with
     panDragging := false
+    pinchActive := false
+    threeFingerSwipeX := 0
+    threeFingerSwiped := false
     cropDrag := .none
     videoScrubDragging := false
     pressDownOnStage := false
@@ -689,6 +793,15 @@ private def dragCropBox (mode : CropDragMode) (orig : CropBox) (dxM dyM : Int) :
     let nb := clampInt (oy + minSz) 1000 (bottom + dyM)
     CropBox.clamp { xM := orig.xM, yM := orig.yM, wM := (nr - ox).toNat, hM := (nb - oy).toNat }
 
+private def scheduleSharpen (mm : LiveModel) : LiveModel :=
+  match mm.ui.viewerSha with
+  | some sha =>
+    let isVid := (findTileBySha mm.ui.tiles sha).map (·.isVideo) |>.getD false
+    if !isVid && mm.ui.viewerZoomBps >= 15000 && mm.viewerHiResSha != some sha && !mm.ui.demoMode then
+      { mm with sharpenPending := true, zoomSeq := mm.zoomSeq + 1 }
+    else mm
+  | none => mm
+
 private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (ev : Event) :
     LiveModel × Damage :=
   let vp := rt.viewportDeviceRect
@@ -702,39 +815,54 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
   let withCmd (nextUi : FolioState) (c : BgCommand) : LiveModel × Damage :=
     withCmds nextUi [c]
 
-  let scheduleSharpen (mm : LiveModel) : LiveModel :=
-    match mm.ui.viewerSha with
-    | some sha =>
-      let isVid := (findTileBySha mm.ui.tiles sha).map (·.isVideo) |>.getD false
-      if !isVid && mm.ui.viewerZoomPct >= 150 && mm.viewerHiResSha != some sha && !mm.ui.demoMode then
-        { mm with sharpenPending := true, zoomSeq := mm.zoomSeq + 1 }
-      else mm
-    | none => mm
+  let startAnimatedZoom (s : FolioState) (targetBps : Nat) (anchorSubX anchorSubY : Int) : LiveModel × Damage :=
+    let clamped := clampZoomBps targetBps
+    if clamped == s.viewerZoomBps && (clamped > minZoomBps || (s.viewerPanSubX == 0 && s.viewerPanSubY == 0)) then
+      (m, none)
+    else
+      (bump { m with
+        ui := { s with hudVisible := true }
+        zoomAnimActive := true
+        zoomAnimTargetBps := clamped
+        zoomAnimAnchorSubX := anchorSubX
+        zoomAnimAnchorSubY := anchorSubY
+        zoomAnimLastNs := 0
+        swipeAccumX := 0 }, some vp)
 
   let openSha (s : FolioState) (sha : String) : LiveModel × Damage :=
     let s1 := reduce s (.openViewer sha)
     let prefetch := viewerNeighborShas s1
+    let stripTiles := filmstripWindowTiles s1
+    let stripCmds : List BgCommand :=
+      if !s1.demoMode && !stripTiles.isEmpty then [.hydrateFilmstrip stripTiles] else []
     (bump { m with
       ui := s1
       viewerTexKey := none
       viewerHiResSha := none
       lightboxComp := none
       videoScrubDragging := false
+      pinchActive := false
+      zoomAnimActive := false
       sharpenPending := false
-      pendingCmds := m.pendingCmds ++ [.stopVideoStream, .renderLightbox sha 2048 prefetch] }, some vp)
+      pendingCmds := m.pendingCmds ++ [.stopVideoStream, .renderLightbox sha 2048 prefetch] ++ stripCmds }, some vp)
 
   let stepLightbox (s : FolioState) (delta : Int) : LiveModel × Damage :=
     let s1 := reduce s (.stepViewer delta)
     match s1.viewerSha with
     | some nextSha =>
+      let stripTiles := filmstripWindowTiles s1
+      let stripCmds : List BgCommand :=
+        if !s1.demoMode && !stripTiles.isEmpty then [.hydrateFilmstrip stripTiles] else []
       (bump { m with
         ui := s1
         viewerTexKey := none
         viewerHiResSha := none
         lightboxComp := none
         videoScrubDragging := false
+        pinchActive := false
+        zoomAnimActive := false
         sharpenPending := false
-        pendingCmds := m.pendingCmds ++ [.stopVideoStream, .renderLightbox nextSha 2048 (viewerNeighborShas s1)] }, some vp)
+        pendingCmds := m.pendingCmds ++ [.stopVideoStream, .renderLightbox nextSha 2048 (viewerNeighborShas s1)] ++ stripCmds }, some vp)
     | none => withCmd s1 .stopVideoStream
 
   let toggleVideoPlayCmd (s : FolioState) : LiveModel × Damage :=
@@ -949,9 +1077,12 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
     else if eid == Ui.idBtnClearFilter then
       onlyUi { st with activeTag := "", activeRecipe := "", navSection := .allPhotos }
     else if eid == Ui.idViewerClose then
-      withCmd { st with viewerSha := none, viewerTexId := none, viewerZoomPct := minZoomPct,
-                        viewerPanX := 0, viewerPanY := 0, hudVisible := true, inspectorOpen := false,
-                        cropActive := false, videoPlaying := false, videoPosMs := 0 } .stopVideoStream
+      let sClose := { st with viewerSha := none, viewerTexId := none, viewerZoomPct := minZoomPct,
+                              viewerZoomBps := minZoomBps, viewerPanX := 0, viewerPanY := 0,
+                              viewerPanSubX := 0, viewerPanSubY := 0, hudVisible := true,
+                              inspectorOpen := false, cropActive := false, videoPlaying := false, videoPosMs := 0 }
+      (bump { m with ui := sClose, lightboxComp := none, zoomAnimActive := false, pinchActive := false,
+                     pendingCmds := m.pendingCmds ++ [.stopVideoStream] }, some vp)
     else if eid == Ui.idVideoPlayPause || eid == Ui.idVideoCenterPlay then
       toggleVideoPlayCmd st
     else if eid == Ui.idVideoMute then
@@ -989,11 +1120,13 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
     else if eid == Ui.idViewerInspector then
       onlyUi (reduce st .toggleInspector)
     else if eid == Ui.idViewerZoomIn then
-      (scheduleSharpen (bump { m with ui := reduce st (.zoomBy 100) }), some vp)
+      let baseBps := if m.zoomAnimActive then m.zoomAnimTargetBps else st.viewerZoomBps
+      startAnimatedZoom st (baseBps + 10000) 0 0
     else if eid == Ui.idViewerZoomOut then
-      onlyUi (reduce st (.zoomBy (-50)))
+      let baseBps := if m.zoomAnimActive then m.zoomAnimTargetBps else st.viewerZoomBps
+      startAnimatedZoom st (if baseBps > 5000 then baseBps - 5000 else minZoomBps) 0 0
     else if eid == Ui.idViewerZoomReset then
-      onlyUi (reduce st .resetZoom)
+      startAnimatedZoom st minZoomBps 0 0
     else if eid == Ui.idCropFree then
       onlyUi (reduce st (.applyCropPreset .free))
     else if eid == Ui.idCrop3x2 then
@@ -1060,9 +1193,98 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
   | .time ms =>
     ({ m with lastEventMs := ms }, none)
 
+  | .pinchBegin _ _ _ =>
+    if st.kitPalette.isOpen || st.tagPromptOpen || st.kitContextMenu.isSome then
+      (m, none)
+    else if st.viewerSha.isSome && !st.cropActive then
+      (bump { m with
+        pinchActive := true
+        pinchStartZoomBps := st.viewerZoomBps
+        zoomAnimActive := false
+        panDragging := false
+        pressDownOnStage := false
+        swipeAccumX := 0 }, none)
+    else if st.viewerSha.isNone && st.navSection != .sync then
+      ({ m with
+        pinchActive := true
+        pinchStartRowHeight := st.rowHeightPx }, none)
+    else
+      (m, none)
+
+  | .pinchUpdate x y dx dy scaleFixed256 _ =>
+    if st.kitPalette.isOpen || st.tagPromptOpen || st.kitContextMenu.isSome then
+      (m, none)
+    else if st.viewerSha.isSome && !st.cropActive then
+      let baseBps := if m.pinchActive then m.pinchStartZoomBps else st.viewerZoomBps
+      let scaleNat : Nat := if scaleFixed256 <= 16 then 16 else scaleFixed256.toNat
+      let targetBps := clampZoomBps ((baseBps * scaleNat + 128) / 256)
+      let (anchorSubX, anchorSubY) := stageAnchorSub rt x y
+      let gDev := currentLightboxGeomDev rt st (some targetBps)
+      let sZoom := reduce { st with hudVisible := true }
+        (.setZoomBpsAt targetBps anchorSubX anchorSubY gDev.maxPanSubX gDev.maxPanSubY)
+      let sPan :=
+        if targetBps > minZoomBps && (dx != 0 || dy != 0) then
+          reduce sZoom (.panBySub dx dy gDev.maxPanSubX gDev.maxPanSubY)
+        else sZoom
+      if sPan.viewerZoomBps == st.viewerZoomBps &&
+         sPan.viewerPanSubX == st.viewerPanSubX &&
+         sPan.viewerPanSubY == st.viewerPanSubY then
+        (m, none)
+      else
+        (scheduleSharpen (bump { m with
+          ui := sPan
+          pinchActive := true
+          pinchStartZoomBps := baseBps
+          zoomAnimActive := false
+          swipeAccumX := 0 }), some vp)
+    else if st.viewerSha.isNone && st.navSection != .sync then
+      let baseH := if m.pinchActive then m.pinchStartRowHeight else st.rowHeightPx
+      let scaleNat : Nat := if scaleFixed256 <= 32 then 32 else scaleFixed256.toNat
+      let nextH := clampRowHeight ((baseH * scaleNat + 128) / 256)
+      if nextH == st.rowHeightPx then
+        ({ m with pinchActive := true, pinchStartRowHeight := baseH }, none)
+      else
+        (bump { m with
+          ui := reduce st (.setRowHeight nextH)
+          pinchActive := true
+          pinchStartRowHeight := baseH }, some vp)
+    else
+      (m, none)
+
+  | .pinchEnd _ =>
+    if !m.pinchActive then (m, none)
+    else if st.viewerSha.isSome && st.viewerZoomBps > minZoomBps && st.viewerZoomBps < 10300 then
+      let (mSnap, dSnap) := startAnimatedZoom st minZoomBps 0 0
+      ({ mSnap with pinchActive := false }, dSnap)
+    else
+      (scheduleSharpen { m with pinchActive := false }, none)
+
+  | .swipeBegin _ _ fingers =>
+    if fingers >= 3 && st.viewerSha.isSome && !st.cropActive && !st.kitPalette.isOpen && !st.tagPromptOpen then
+      ({ m with threeFingerSwipeX := 0, threeFingerSwiped := false }, none)
+    else
+      (m, none)
+
+  | .swipeUpdate _ _ dx dy =>
+    if st.viewerSha.isSome && !st.cropActive && !st.kitPalette.isOpen && !st.tagPromptOpen && !m.threeFingerSwiped then
+      if Int.natAbs dx > Int.natAbs dy then
+        let acc := m.threeFingerSwipeX + dx
+        if Int.natAbs acc >= 36 * 64 then
+          let dir : Int := if acc < 0 then 1 else -1
+          let (mNext, dNext) := stepLightbox st dir
+          ({ mNext with threeFingerSwipeX := 0, threeFingerSwiped := true }, dNext)
+        else
+          ({ m with threeFingerSwipeX := acc }, none)
+      else (m, none)
+    else (m, none)
+
+  | .swipeEnd _ =>
+    ({ m with threeFingerSwipeX := 0, threeFingerSwiped := false }, none)
+
   | .scroll x y dx dy =>
     let lx : Int := x / (subPerPx : Int)
-    let ly : Int := y / (subPerPx : Int)
+    let isFinger := rt.wayland.axisSource == 1 || rt.wayland.axisSource == 2
+    let ctrlHeld := (m.modsHeld &&& 0x0A) != 0
     if st.kitPalette.isOpen then
       let filtered := st.kitPalette.filterItems (Ui.buildPaletteCatalog st)
       let kp' := st.kitPalette.onScroll filtered.size dy
@@ -1071,21 +1293,39 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
     else if st.tagPromptOpen || st.kitContextMenu.isSome then
       (m, none)
     else if st.viewerSha.isSome then
-      let ctrlHeld := (m.modsHeld &&& 0x0A) != 0
-      if ctrlHeld && !st.cropActive then
-        let delta : Int := if dy < 0 then 28 else -28
-        let targetRaw : Int := Int.ofNat st.viewerZoomPct + delta
-        let targetPct := clampZoomPct (if targetRaw < 0 then 0 else targetRaw.toNat)
-        if targetPct == st.viewerZoomPct then (m, none)
+      if !st.cropActive && (ctrlHeld || (!isFinger && dx == 0 && dy != 0)) then
+        let (anchorSubX, anchorSubY) := stageAnchorSub rt x y
+        if isFinger then
+          -- Touchpad `Ctrl + 2-finger scroll`: 1:1 continuous multiplicative zoom proportional to `dy`
+          let clampedDy := clampInt (-8192) 8192 dy
+          let factorNum : Nat := (16384 - clampedDy).toNat
+          let targetBps := clampZoomBps ((st.viewerZoomBps * factorNum + 8192) / 16384)
+          if targetBps == st.viewerZoomBps then (m, none)
+          else
+            let gDev := currentLightboxGeomDev rt st (some targetBps)
+            let s1 := reduce { st with hudVisible := true }
+              (.setZoomBpsAt targetBps anchorSubX anchorSubY gDev.maxPanSubX gDev.maxPanSubY)
+            (scheduleSharpen (bump { m with ui := s1, zoomAnimActive := false, swipeAccumX := 0 }), some vp)
         else
-          let gNew := currentLightboxGeom rt st (some targetPct)
-          let s1 := reduce { st with hudVisible := true }
-            (.setZoomAt targetPct (lx - gNew.stageW / 2) (ly - vh / 2) gNew.maxPanX gNew.maxPanY)
-          (scheduleSharpen (bump { m with ui := s1, swipeAccumX := 0 }), some vp)
-      else if st.viewerZoomPct > minZoomPct && !st.cropActive then
-        let g := currentLightboxGeom rt st
-        let s1 := reduce st (.panBy (-dx / 32) (-dy / 32) g.maxPanX g.maxPanY)
-        (bump { m with ui := s1, swipeAccumX := 0 }, some vp)
+          -- Discrete mouse wheel notch: compound target and glide smoothly on GPU via `stepZoomAnimation`
+          let baseBps := if m.zoomAnimActive then m.zoomAnimTargetBps else st.viewerZoomBps
+          let clampedDy := clampInt (-4096) 4096 dy
+          let stepFactor : Nat :=
+            if Int.natAbs clampedDy >= 384 then
+              if dy < 0 then 1240 else 806
+            else
+              (1000 - (clampedDy * 240) / 384).toNat
+          let targetBps := clampZoomBps ((baseBps * max 400 stepFactor + 500) / 1000)
+          startAnimatedZoom st targetBps anchorSubX anchorSubY
+      else if st.viewerZoomBps > minZoomBps && !st.cropActive then
+        let gDev := currentLightboxGeomDev rt st
+        let panDxSub : Int := -(dx * 3) / 2
+        let panDySub : Int := -(dy * 3) / 2
+        let s1 := reduce st (.panBySub panDxSub panDySub gDev.maxPanSubX gDev.maxPanSubY)
+        if s1.viewerPanSubX == st.viewerPanSubX && s1.viewerPanSubY == st.viewerPanSubY then
+          (m, none)
+        else
+          (bump { m with ui := s1, zoomAnimActive := false, swipeAccumX := 0 }, some vp)
       else if !st.cropActive && Int.natAbs dx > Int.natAbs dy && dx != 0 then
         let nextAcc := m.swipeAccumX + dx
         if Int.natAbs nextAcc >= 2200 then
@@ -1097,6 +1337,12 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
     else
       let sbW : Int := if st.sidebarHidden then 0 else st.shellLayout.effectiveSidebarWidthPx
       if lx < sbW then (m, none)
+      else if ctrlHeld && st.navSection != .sync then
+        let clampedDy := clampInt (-6144) 6144 dy
+        let factorNum : Nat := if isFinger then (16384 - clampedDy).toNat else if dy < 0 then 18400 else 14600
+        let nextH := clampRowHeight ((st.rowHeightPx * factorNum + 8192) / 16384)
+        if nextH == st.rowHeightPx then (m, none)
+        else onlyUi (reduce st (.setRowHeight nextH))
       else
         let limit := (rt.scrollRegions.find? (·.id == Ui.idGridScroll)).map (·.limitY) |>.getD 0
         let step := (dy * 165) / 100
@@ -1182,8 +1428,11 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
           (bump { m with cropDrag := mode, cropDragStartX := lx, cropDragStartY := ly, cropDragOrigBox := cb, pressDownOnStage := false }, none)
         else
           (bump { m with pressDownOnStage := true, pressDownX := lx, pressDownY := ly, didDrag := false,
-                         panDragging := st.viewerZoomPct > minZoomPct, panStartX := lx, panStartY := ly,
-                         panOrigX := st.viewerPanX, panOrigY := st.viewerPanY }, none)
+                         panDragging := st.viewerZoomBps > minZoomBps, panStartX := lx, panStartY := ly,
+                         panOrigX := st.viewerPanX, panOrigY := st.viewerPanY,
+                         panStartSubX := x, panStartSubY := y,
+                         panOrigSubX := st.viewerPanSubX, panOrigSubY := st.viewerPanSubY,
+                         zoomAnimActive := false }, none)
       else
         if m.videoScrubDragging then
           let targetPos := scrubPosAtX st lx
@@ -1194,7 +1443,7 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
         else if m.pressDownOnStage && !m.didDrag && !st.cropActive then
           if st.inspectorOpen then
             (bump { m with ui := { st with inspectorOpen := false }, pressDownOnStage := false, panDragging := false }, some vp)
-          else if curIsVid && st.viewerZoomPct <= minZoomPct then
+          else if curIsVid && st.viewerZoomBps <= minZoomBps then
             let (mTog, dTog) := toggleVideoPlayCmd st
             ({ mTog with pressDownOnStage := false, panDragging := false }, dTog)
           else
@@ -1202,11 +1451,10 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
             let isDbl := m.lastClickMs != 0 && elapsed <= 340 &&
               Int.natAbs (lx - m.lastClickX) <= 14 && Int.natAbs (ly - m.lastClickY) <= 14
             if isDbl then
-              let targetPct := if st.viewerZoomPct > minZoomPct then minZoomPct else 250
-              let gNew := currentLightboxGeom rt st (some targetPct)
-              let s1 := reduce { st with hudVisible := true }
-                (.setZoomAt targetPct (lx - gNew.stageW / 2) (ly - vh / 2) gNew.maxPanX gNew.maxPanY)
-              (bump { m with ui := s1, pressDownOnStage := false, panDragging := false, lastClickMs := 0 }, some vp)
+              let targetBps := if st.viewerZoomBps > minZoomBps then minZoomBps else 25000
+              let (anchorSubX, anchorSubY) := stageAnchorSub rt x y
+              let (mAnim, dAnim) := startAnimatedZoom st targetBps anchorSubX anchorSubY
+              ({ mAnim with pressDownOnStage := false, panDragging := false, lastClickMs := 0 }, dAnim)
             else
               (bump { m with ui := reduce st .toggleHud, pressDownOnStage := false, panDragging := false,
                              lastClickMs := m.lastEventMs, lastClickX := lx, lastClickY := ly }, some vp)
@@ -1236,14 +1484,16 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
         let dxM : Int := ((lx - m.cropDragStartX) * 1000) / max 1 g.drawW
         let dyM : Int := ((ly - m.cropDragStartY) * 1000) / max 1 g.drawH
         (bump { m with ui := reduce st (.setCropBox (dragCropBox m.cropDrag m.cropDragOrigBox dxM dyM)) }, some vp)
-      else if m.panDragging && st.viewerZoomPct > minZoomPct then
-        let moved := Int.natAbs (lx - m.pressDownX) > 4 || Int.natAbs (ly - m.pressDownY) > 4
-        let nextPanX := clampInt (-g.maxPanX) g.maxPanX (m.panOrigX + (lx - m.panStartX))
-        let nextPanY := clampInt (-g.maxPanY) g.maxPanY (m.panOrigY + (ly - m.panStartY))
-        if nextPanX == st.viewerPanX && nextPanY == st.viewerPanY then
+      else if m.panDragging && st.viewerZoomBps > minZoomBps then
+        let moved := Int.natAbs (x - m.panStartSubX) > 4 * 64 || Int.natAbs (y - m.panStartSubY) > 4 * 64
+        let gDev := currentLightboxGeomDev rt st
+        let rawSubX := m.panOrigSubX + (x - m.panStartSubX)
+        let rawSubY := m.panOrigSubY + (y - m.panStartSubY)
+        let sPan := reduce st (.setPanSub rawSubX rawSubY gDev.maxPanSubX gDev.maxPanSubY)
+        if sPan.viewerPanSubX == st.viewerPanSubX && sPan.viewerPanSubY == st.viewerPanSubY then
           ({ m with didDrag := m.didDrag || moved }, none)
         else
-          (bump { m with didDrag := m.didDrag || moved, ui := { st with viewerPanX := nextPanX, viewerPanY := nextPanY } }, some vp)
+          (bump { m with didDrag := m.didDrag || moved, zoomAnimActive := false, ui := sPan }, some vp)
       else
         let m1 := bump m
         if !st.hudVisible then ({ m1 with ui := { st with hudVisible := true } }, some vp)
@@ -1314,6 +1564,7 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
         let stopVid := mClean.ui.viewerSha.isSome && sEsc.viewerSha.isNone
         ({ mClean with
            ui := sEsc
+           zoomAnimActive := false
            lightboxComp := if sEsc.viewerSha.isNone then none else mClean.lightboxComp
            pendingCmds := mClean.pendingCmds ++ (if stopVid then [.stopVideoStream] else []) }, some vp)
       else if ctrl && (sym == 0x62 || sym == 0x42) then -- Cmd/Ctrl+B sidebar toggle
@@ -1385,13 +1636,17 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
       else if (sym == 0xFF53 || sym == 0x6C) && st.viewerSha.isSome then
         stepLightbox st 1
       else if sym == 0x2B || sym == 0x3D then
-        if st.viewerSha.isSome then (scheduleSharpen (bump { m0 with ui := reduce st (.zoomBy 50) }), some vp)
+        if st.viewerSha.isSome then
+          let baseBps := if m.zoomAnimActive then m.zoomAnimTargetBps else st.viewerZoomBps
+          startAnimatedZoom st (baseBps + 5000) 0 0
         else onlyUi0 (reduce st (.gridZoomBy 24))
       else if sym == 0x2D then
-        if st.viewerSha.isSome then onlyUi0 (reduce st (.zoomBy (-50)))
+        if st.viewerSha.isSome then
+          let baseBps := if m.zoomAnimActive then m.zoomAnimTargetBps else st.viewerZoomBps
+          startAnimatedZoom st (if baseBps > 5000 then baseBps - 5000 else minZoomBps) 0 0
         else onlyUi0 (reduce st (.gridZoomBy (-24)))
       else if sym == 0x30 && st.viewerSha.isSome then
-        onlyUi0 (reduce st .resetZoom)
+        startAnimatedZoom st minZoomBps 0 0
       else if sym == 0x74 || sym == 0x54 then
         onlyUi0 (reduce st .toggleTheme)
       else if sym == 0x72 || sym == 0x52 then
@@ -1538,7 +1793,82 @@ def runSelfTest : IO UInt32 := do
       IO.eprintln s!"FAIL: Lightbox filmstrip composite expected 9 populated thumbnail rects, got {comp.filmstripRects.size}"
       return 1
 
-  IO.println s!"folio-photos-desktop self-test ok (tiles={grouped.tiles.length}, videos={visVids.length}, months={grouped.headers.length}, filmstrip9=ok, multiSelect=ok, sidebar220=ok, lightSidebar=0xF6F6F4DB)"
+  -- 8. Verify sub-percent focal-point zoom invariance, Wayland touchpad pinch/swipe gestures,
+  --    critically-damped GPU zoom animation convergence, and uncached-neighbor filmstrip fallback
+  let anchorSubX : Int := 180 * 64
+  let anchorSubY : Int := -95 * 64
+  let gBig := computeLightboxGeomDev 1920 1200 180 false 3000 2000 50000 0 0
+  let sZ1 := reduce sOpenLb (.setZoomBpsAt 23550 anchorSubX anchorSubY gBig.maxPanSubX gBig.maxPanSubY)
+  -- Coordinate of feature under `(anchorSubX, anchorSubY)` relative to image center in normalized units:
+  -- `(anchorSub - panSub) * 10000 / zoomBps` must stay invariant across successive zooms!
+  let featX1 : Int := ((anchorSubX - sZ1.viewerPanSubX) * 10000) / (sZ1.viewerZoomBps : Int)
+  let featY1 : Int := ((anchorSubY - sZ1.viewerPanSubY) * 10000) / (sZ1.viewerZoomBps : Int)
+  if Int.natAbs (featX1 - anchorSubX) > 2 || Int.natAbs (featY1 - anchorSubY) > 2 then
+    IO.eprintln s!"FAIL: Focal zoom step 1 drifted ({featX1} vs {anchorSubX}, {featY1} vs {anchorSubY})"
+    return 1
+  -- Move cursor to a second feature while already panned and zoom again (`235.50% -> 412.75%`)
+  let anchor2X : Int := -110 * 64
+  let anchor2Y : Int := 70 * 64
+  let before2X : Int := ((anchor2X - sZ1.viewerPanSubX) * 10000) / (sZ1.viewerZoomBps : Int)
+  let before2Y : Int := ((anchor2Y - sZ1.viewerPanSubY) * 10000) / (sZ1.viewerZoomBps : Int)
+  let sZ2 := reduce sZ1 (.setZoomBpsAt 41275 anchor2X anchor2Y gBig.maxPanSubX gBig.maxPanSubY)
+  let after2X : Int := ((anchor2X - sZ2.viewerPanSubX) * 10000) / (sZ2.viewerZoomBps : Int)
+  let after2Y : Int := ((anchor2Y - sZ2.viewerPanSubY) * 10000) / (sZ2.viewerZoomBps : Int)
+  if Int.natAbs (after2X - before2X) > 2 || Int.natAbs (after2Y - before2Y) > 2 then
+    IO.eprintln s!"FAIL: Focal zoom from panned state drifted ({after2X} vs {before2X}, {after2Y} vs {before2Y})"
+    return 1
+
+  -- Verify touchpad `Event.pinchBegin` -> `Event.pinchUpdate` -> `Event.pinchEnd` & 3-finger `Event.swipeUpdate`
+  let rtTest : Runtime.RuntimeState LiveModel := {
+    app := { ui := sOpenLb, bankSnap := demoBank }
+    wayland := { headless := true, pendingW := 1280, pendingH := 800, scale120 := 120, axisSource := 1 }
+  }
+  let (mPb, _) := handleEvent rtTest rtTest.app (.pinchBegin (740 * 64) (360 * 64) 2)
+  let (mPu, dPu) := handleEvent { rtTest with app := mPb } mPb (.pinchUpdate (740 * 64) (360 * 64) 128 (-64) 448 0)
+  if mPu.ui.viewerZoomBps != 17500 || dPu.isNone then
+    IO.eprintln s!"FAIL: Touchpad pinchUpdate expected 17500 bps (1.75x) + redraw, got {mPu.ui.viewerZoomBps}"
+    return 1
+  -- Verify `Ctrl + touchpad 2-finger scroll` (`axisSource == 1`) micro-zooms smoothly (`dy = -64` -> `~100.39%`, NOT `128%`)
+  let mCtrl : LiveModel := { rtTest.app with modsHeld := 0x02 }
+  let (mMicro, _) := handleEvent { rtTest with app := mCtrl } mCtrl (.scroll (640 * 64) (400 * 64) 0 (-64))
+  if mMicro.ui.viewerZoomBps < 10025 || mMicro.ui.viewerZoomBps > 10060 then
+    IO.eprintln s!"FAIL: Touchpad Ctrl+scroll micro-zoom expected ~10039 bps, got {mMicro.ui.viewerZoomBps}"
+    return 1
+  -- Verify touchpad pinch in Library Grid scales `rowHeightPx` smoothly
+  let mGrid0 : LiveModel := { ui := reduce demoSt (.setNavSection .allPhotos), bankSnap := demoBank }
+  let (mGPb, _) := handleEvent { rtTest with app := mGrid0 } mGrid0 (.pinchBegin (600 * 64) (400 * 64) 2)
+  let (mGPu, _) := handleEvent { rtTest with app := mGPb } mGPb (.pinchUpdate (600 * 64) (400 * 64) 0 0 320 0)
+  if mGPu.ui.rowHeightPx != 255 then
+    IO.eprintln s!"FAIL: Grid touchpad pinch expected rowHeightPx=255 (204 * 1.25), got {mGPu.ui.rowHeightPx}"
+    return 1
+  -- Verify 3-finger touchpad swipe steps Lightbox to next photo
+  let (mSb, _) := handleEvent rtTest rtTest.app (.swipeBegin (640 * 64) (400 * 64) 3)
+  let (mSu, _) := handleEvent { rtTest with app := mSb } mSb (.swipeUpdate (640 * 64) (400 * 64) (-48 * 64) 0)
+  if mSu.ui.viewerSha == sOpenLb.viewerSha then
+    IO.eprintln "FAIL: 3-finger touchpad swipe did not advance Lightbox photo"
+    return 1
+  -- Verify critically-damped `stepZoomAnimation` converges smoothly (`100% -> 250%` and `250% -> 100%`)
+  let mut sAnim := sOpenLb
+  let mut animOn := true
+  for _ in [0:40] do
+    if animOn then
+      let (sn, keep) := stepZoomAnimation 1920 1200 120 2400 1600 sAnim 25000 anchorSubX anchorSubY 16
+      sAnim := sn
+      animOn := keep
+  if animOn || sAnim.viewerZoomBps != 25000 then
+    IO.eprintln s!"FAIL: stepZoomAnimation did not converge to 25000 bps (got {sAnim.viewerZoomBps}, animOn={animOn})"
+    return 1
+  animOn := true
+  for _ in [0:40] do
+    if animOn then
+      let (sn, keep) := stepZoomAnimation 1920 1200 120 2400 1600 sAnim minZoomBps 0 0 16
+      sAnim := sn
+      animOn := keep
+  if animOn || sAnim.viewerZoomBps != minZoomBps || sAnim.viewerPanSubX != 0 || sAnim.viewerPanSubY != 0 then
+    IO.eprintln s!"FAIL: stepZoomAnimation reset did not converge cleanly to 100% centered (got {sAnim.viewerZoomBps})"
+    return 1
+
+  IO.println s!"folio-photos-desktop self-test ok (tiles={grouped.tiles.length}, videos={visVids.length}, months={grouped.headers.length}, filmstrip9=ok, touchpadPinchSwipe=ok, gpuZoomAnim=ok, multiSelect=ok, sidebar220=ok)"
   return 0
 
 -- =============================================================================
@@ -1601,9 +1931,9 @@ def main (args : List String) : IO UInt32 := do
   let ctxMenuFlag := args.contains "--context-menu"
   let paletteFlag := args.contains "--palette"
 
-  let gpuMode := match baseCfg.gpuMode with
-    | .auto => .present
-    | other => other
+  -- Use `baseCfg.gpuMode` (`.auto`) so `LeanUI.Vulkan` activates Phase 2 Vulkan 1.3 Instanced GPU
+  -- SDF + hardware `uImage` texture rendering (`backend := .vkInstanced`) with 0 texture re-uploads per zoom/pan tick.
+  let gpuMode := baseCfg.gpuMode
   let rcfg : Runtime.RuntimeConfig :=
     { baseCfg with
       title := "Folio Photos"
@@ -1611,7 +1941,7 @@ def main (args : List String) : IO UInt32 := do
       fontPattern := canonicalFonts.sansFontconfig }
 
   if let some outPath := rcfg.headlessGolden then
-    let bankRef ← IO.mkRef (TwoTierImageBank.create 64 12 256)
+    let bankRef ← IO.mkRef (TwoTierImageBank.create defaultThumbBankCap defaultViewerBankCap 256)
     let mut initSt ← demoStateWithBank mode bankRef
     if allNavFlag || multiSelectFlag || ctxMenuFlag then
       initSt := reduce initSt (.setNavSection .allPhotos)
@@ -1670,7 +2000,7 @@ def main (args : List String) : IO UInt32 := do
     let rt0 ← Runtime.openWindowRuntime rcfg "folio-photos" initModel
     let extraFonts ← openExtraFonts
     let qRef ← IO.mkRef (#[] : Array BgUpdate)
-    let bankRef ← IO.mkRef (TwoTierImageBank.create 64 12 256)
+    let bankRef ← IO.mkRef (TwoTierImageBank.create defaultThumbBankCap defaultViewerBankCap 256)
     let inFlightThumbsRef ← IO.mkRef ({} : Std.HashSet String)
     let failedThumbsRef ← IO.mkRef ({} : Std.HashSet String)
     let videoGenRef ← IO.mkRef (0 : Nat)
@@ -1691,9 +2021,8 @@ def main (args : List String) : IO UInt32 := do
       Runtime.runWindow rt0
         handleEvent
         (fun rt => do
-          let bank ← bankRef.get
-          let prevComp ← lbCompRef.get
-          let (lbComp, curStore) := resolveSlot0Images prevComp rt.app.ui bank rt.app.viewerTexKey rt.app.compSeq
+          let bank := rt.app.bankSnap
+          let (lbComp, curStore) := resolveSlot0Images rt.app.lightboxComp rt.app.ui bank rt.app.viewerTexKey rt.app.compSeq
           lbCompRef.set lbComp
           imgStoreRef.set curStore
           let rtUi : Runtime.RuntimeState FolioState :=
@@ -1729,7 +2058,33 @@ def main (args : List String) : IO UInt32 := do
           let (lbComp, nextStore) := resolveSlot0Images prevComp model.ui bank model.viewerTexKey model.compSeq
           lbCompRef.set lbComp
           imgStoreRef.set nextStore
-          model := { model with currentImages := nextStore, lightboxComp := lbComp }
+          let nextGen := (nextStore[0]?).map (·.generation) |>.getD 0
+          if nextGen != model.lastPresentedImgGen then
+            dmg := some rt.viewportDeviceRect
+          model := { model with
+            bankSnap := bank
+            lastPresentedImgGen := nextGen
+            currentImages := nextStore
+            lightboxComp := lbComp }
+
+          if model.zoomAnimActive then
+            let nowNs ← IO.monoNanosNow
+            let dtMs : Nat :=
+              if model.zoomAnimLastNs == 0 then 16
+              else max 1 (min 48 ((nowNs - model.zoomAnimLastNs) / 1000000))
+            let (bw, bh) := rt.wayland.deviceBufferSize
+            let sc := rt.wayland.scale120
+            let (natW, natH) := currentLightboxNatDims rt model.ui
+            let (sNext, keepGoing) :=
+              stepZoomAnimation bw bh sc natW natH model.ui
+                model.zoomAnimTargetBps model.zoomAnimAnchorSubX model.zoomAnimAnchorSubY dtMs
+            model := { model with
+              ui := sNext
+              zoomAnimActive := keepGoing
+              zoomAnimLastNs := nowNs }
+            if !keepGoing then
+              model := scheduleSharpen { model with zoomSeq := model.zoomSeq + 1 }
+            dmg := some rt.viewportDeviceRect
 
           if model.ui.syncBusy then
             model := { model with spinnerPhase := (model.spinnerPhase + 1) % 60 }
@@ -1760,7 +2115,7 @@ def main (args : List String) : IO UInt32 := do
             match model.ui.viewerSha with
             | some sha =>
               let isVid := (findTileBySha model.ui.tiles sha).map (·.isVideo) |>.getD false
-              if !isVid && model.ui.viewerZoomPct >= 150 && model.viewerHiResSha != some sha && !model.ui.demoMode then
+              if !isVid && model.ui.viewerZoomBps >= 15000 && model.viewerHiResSha != some sha && !model.ui.demoMode then
                 model := { model with viewerHiResSha := some sha, sharpenPending := false,
                                       pendingCmds := model.pendingCmds ++ [.renderLightbox sha 3864 []] }
               else model := { model with sharpenPending := false }
@@ -1778,7 +2133,12 @@ def main (args : List String) : IO UInt32 := do
             let (lbComp2, nextStore2) := resolveSlot0Images prevComp2 model.ui bank2 model.viewerTexKey model.compSeq
             lbCompRef.set lbComp2
             imgStoreRef.set nextStore2
-            model := { model with currentImages := nextStore2, lightboxComp := lbComp2 }
+            let nextGen2 := (nextStore2[0]?).map (·.generation) |>.getD 0
+            model := { model with
+              bankSnap := bank2
+              lastPresentedImgGen := nextGen2
+              currentImages := nextStore2
+              lightboxComp := lbComp2 }
             dmg := some rt.viewportDeviceRect
 
           let prevSeq ← lastActSeqRef.get
@@ -1791,7 +2151,8 @@ def main (args : List String) : IO UInt32 := do
                 IO.sleep 2500
                 if (← hudTimerGenRef.get) == gen then notify
           else if model.ui.viewerSha.isSome && model.ui.hudVisible && !model.ui.cropActive &&
-                  !model.ui.inspectorOpen && !model.panDragging && !model.videoScrubDragging &&
+                  !model.ui.inspectorOpen && !model.panDragging && !model.pinchActive &&
+                  !model.zoomAnimActive && !model.videoScrubDragging &&
                   rt.hoveredEntity.isNone then
             if nowMs >= (← lastActMsRef.get) + 2400 then
               model := { model with ui := reduce model.ui (.setHudVisible false) }
@@ -1801,8 +2162,9 @@ def main (args : List String) : IO UInt32 := do
         paletteFocusChange
         (some wakeFd)
         (fun m => !m.pendingCmds.isEmpty)
-        (animationVisible := fun rt => rt.app.ui.syncBusy || rt.app.ui.videoPlaying)
-        (images := fun m => m.currentImages)
+        (animationVisible := fun rt => rt.app.ui.syncBusy || rt.app.ui.videoPlaying || rt.app.zoomAnimActive)
+        (animationPeriodMs := fun _ => 8)
+        (images := fun m => (resolveSlot0Images m.lightboxComp m.ui m.bankSnap m.viewerTexKey m.compSeq).2)
         (cursorShape := fun rt =>
           let st := rt.app.ui
           if st.viewerSha.isNone && !st.sidebarHidden then

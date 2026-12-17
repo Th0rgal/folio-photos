@@ -375,6 +375,15 @@ def maxZoomPct : Nat := 800
   else if z > maxZoomPct then maxZoomPct
   else z
 
+/-- Sub-percent zoom scale in basis points (`10000 == 100.00%`, `80000 == 800.00%`). -/
+def minZoomBps : Nat := 10000
+def maxZoomBps : Nat := 80000
+
+@[inline] def clampZoomBps (bps : Nat) : Nat :=
+  if bps < minZoomBps then minZoomBps
+  else if bps > maxZoomBps then maxZoomBps
+  else bps
+
 def minRowHeightPx : Nat := 120
 def maxRowHeightPx : Nat := 360
 
@@ -426,6 +435,59 @@ def computeLightboxGeom (vw vh : Int) (_inspectorOpen cropActive : Bool)
   let imgY : Int := (vh - drawH) / 2 + panY
   { stageW, inspW, baseW, baseH, drawW, drawH, maxPanX, maxPanY, panX, panY, imgX, imgY }
 
+/-- Sub-percent (`0.01%`) and sub-pixel (`1/64` logical `SubPx`) device-pixel Lightbox geometry.
+Eliminates integer logical-pixel staircase jitter during continuous touchpad pinch-zoom and panning
+on HiDPI Wayland displays (`scale120`). -/
+structure LightboxGeomDev where
+  stageDevW : Int
+  stageDevH : Int
+  baseDevW : Int
+  baseDevH : Int
+  drawDevW : Int
+  drawDevH : Int
+  maxPanSubX : Int
+  maxPanSubY : Int
+  panSubX : Int
+  panSubY : Int
+  imgDevX : Int
+  imgDevY : Int
+  deriving DecidableEq, Repr, Inhabited
+
+def computeLightboxGeomDev (bw bh scale120 : Nat) (cropActive : Bool)
+    (natW natH zoomBps : Nat) (rawPanSubX rawPanSubY : Int) : LightboxGeomDev :=
+  let sc : Int := max 1 scale120
+  let stageDevW : Int := max 240 bw
+  let stageDevH : Int := max 240 bh
+  let padDevW : Int := (12 * sc + 60) / 120
+  let padDevH : Int := ((if cropActive then 66 else 12) * sc + 60) / 120
+  let availDevW : Int := max 120 (stageDevW - 2 * padDevW)
+  let availDevH : Int := max 120 (stageDevH - 2 * padDevH)
+  let nw : Int := max 1 natW
+  let nh : Int := max 1 natH
+  let fitByW_H : Int := (availDevW * nh + nw / 2) / nw
+  let (baseDevW, baseDevH) :=
+    if fitByW_H <= availDevH then (availDevW, max 40 fitByW_H)
+    else (max 40 ((availDevH * nw + nh / 2) / nh), availDevH)
+  let zBps : Int := clampZoomBps zoomBps
+  let drawDevW : Int := max 40 ((baseDevW * zBps + 5000) / 10000)
+  let drawDevH : Int := max 40 ((baseDevH * zBps + 5000) / 10000)
+  let marginDev : Int := (32 * sc + 60) / 120
+  let maxPanDevX : Int := max 0 ((drawDevW - stageDevW + marginDev) / 2)
+  let maxPanDevY : Int := max 0 ((drawDevH - stageDevH + marginDev) / 2)
+  let maxPanSubX : Int := (maxPanDevX * 7680) / sc
+  let maxPanSubY : Int := (maxPanDevY * 7680) / sc
+  let panSubX : Int := if zBps <= (minZoomBps : Int) then 0 else clampInt (-maxPanSubX) maxPanSubX rawPanSubX
+  let panSubY : Int := if zBps <= (minZoomBps : Int) then 0 else clampInt (-maxPanSubY) maxPanSubY rawPanSubY
+  let subToDev (s : Int) : Int :=
+    if s >= 0 then (s * sc + 3840) / 7680
+    else -(((-s) * sc + 3840) / 7680)
+  let panDevX := subToDev panSubX
+  let panDevY := subToDev panSubY
+  let imgDevX : Int := (stageDevW - drawDevW) / 2 + panDevX
+  let imgDevY : Int := (stageDevH - drawDevH) / 2 + panDevY
+  { stageDevW, stageDevH, baseDevW, baseDevH, drawDevW, drawDevH,
+    maxPanSubX, maxPanSubY, panSubX, panSubY, imgDevX, imgDevY }
+
 structure ContextMenuState where
   sha : String
   x : Int
@@ -460,8 +522,11 @@ structure FolioState where
   contextMenu : Option ContextMenuState := none
   viewerSha : Option String := none
   viewerZoomPct : Nat := 100
+  viewerZoomBps : Nat := 10000
   viewerPanX : Int := 0
   viewerPanY : Int := 0
+  viewerPanSubX : Int := 0
+  viewerPanSubY : Int := 0
   hudVisible : Bool := true
   viewerTexId : Option Nat := none
   cropActive : Bool := false
@@ -546,6 +611,24 @@ def viewerNeighborShas (s : FolioState) : List String :=
         else
           none
 
+/-- Return the up-to-9 `PhotoTile`s in the active Lightbox filmstrip window (`computeFilmstripWindow`). -/
+def filmstripWindowTiles (s : FolioState) : List PhotoTile :=
+  match s.viewerSha with
+  | none => []
+  | some cur =>
+    let visArr := (visibleTiles s).toArray
+    match visArr.findIdx? (·.sha256 == cur) with
+    | none => []
+    | some ci =>
+      let (startIdx, count) := computeFilmstripWindow visArr.size ci
+      if count <= 1 then []
+      else Id.run do
+        let mut out : Array PhotoTile := Array.mkEmpty count
+        for k in [0:count] do
+          if let some ft := visArr[startIdx + k]? then
+            out := out.push ft
+        return out.toList
+
 inductive FolioAction where
   | toggleFavorite (sha : String)
   | rotateCw (sha : String)
@@ -557,7 +640,10 @@ inductive FolioAction where
   | resetEdits (sha : String)
   | zoomBy (delta : Int)
   | setZoomAt (targetPct : Nat) (anchorDx anchorDy maxPanX maxPanY : Int)
+  | setZoomBpsAt (targetBps : Nat) (anchorSubX anchorSubY maxPanSubX maxPanSubY : Int)
   | panBy (dx dy maxPanX maxPanY : Int)
+  | panBySub (dxSub dySub maxPanSubX maxPanSubY : Int)
+  | setPanSub (panSubX panSubY maxPanSubX maxPanSubY : Int)
   | resetZoom
   | setHudVisible (visible : Bool)
   | toggleHud
@@ -577,6 +663,7 @@ inductive FolioAction where
   | setTagDraft (draft : String)
   | addTagLocal (sha : String) (tag : String)
   | gridZoomBy (delta : Int)
+  | setRowHeight (heightPx : Nat)
   | selectClick (sha : String) (shift cmdOrCtrl : Bool)
   | selectContextClick (sha : String)
   | selectAllVisible
@@ -621,8 +708,11 @@ def reduce (s : FolioState) (act : FolioAction) : FolioState :=
         cropActive := nextActive
         cropBox := if nextActive then initBox else s.cropBox
         viewerZoomPct := if nextActive then minZoomPct else s.viewerZoomPct
+        viewerZoomBps := if nextActive then minZoomBps else s.viewerZoomBps
         viewerPanX := if nextActive then 0 else s.viewerPanX
         viewerPanY := if nextActive then 0 else s.viewerPanY
+        viewerPanSubX := if nextActive then 0 else s.viewerPanSubX
+        viewerPanSubY := if nextActive then 0 else s.viewerPanSubY
         hudVisible := true }
   | .applyCropPreset preset =>
     let curTile := s.viewerSha.bind (findTileBySha s.tiles)
@@ -657,12 +747,16 @@ def reduce (s : FolioState) (act : FolioAction) : FolioState :=
     let z := clampZoomPct clampedNat
     { s with
       viewerZoomPct := z
+      viewerZoomBps := z * 100
       viewerPanX := if z <= minZoomPct then 0 else s.viewerPanX
-      viewerPanY := if z <= minZoomPct then 0 else s.viewerPanY }
+      viewerPanY := if z <= minZoomPct then 0 else s.viewerPanY
+      viewerPanSubX := if z <= minZoomPct then 0 else s.viewerPanSubX
+      viewerPanSubY := if z <= minZoomPct then 0 else s.viewerPanSubY }
   | .setZoomAt targetPct anchorDx anchorDy maxPanX maxPanY =>
     let nextZ := clampZoomPct targetPct
     if nextZ <= minZoomPct then
-      { s with viewerZoomPct := minZoomPct, viewerPanX := 0, viewerPanY := 0 }
+      { s with viewerZoomPct := minZoomPct, viewerZoomBps := minZoomBps,
+               viewerPanX := 0, viewerPanY := 0, viewerPanSubX := 0, viewerPanSubY := 0 }
     else
       let oldZ : Int := max (minZoomPct : Int) (Int.ofNat s.viewerZoomPct)
       let newZ : Int := Int.ofNat nextZ
@@ -670,21 +764,78 @@ def reduce (s : FolioState) (act : FolioAction) : FolioState :=
       let rawPy : Int := anchorDy - ((anchorDy - s.viewerPanY) * newZ) / oldZ
       let limX := max 0 maxPanX
       let limY := max 0 maxPanY
+      let px := clampInt (-limX) limX rawPx
+      let py := clampInt (-limY) limY rawPy
       { s with
         viewerZoomPct := nextZ
-        viewerPanX := clampInt (-limX) limX rawPx
-        viewerPanY := clampInt (-limY) limY rawPy }
+        viewerZoomBps := nextZ * 100
+        viewerPanX := px
+        viewerPanY := py
+        viewerPanSubX := px * 64
+        viewerPanSubY := py * 64 }
+  | .setZoomBpsAt targetBps anchorSubX anchorSubY maxPanSubX maxPanSubY =>
+    let nextBps := clampZoomBps targetBps
+    if nextBps <= minZoomBps then
+      { s with viewerZoomPct := minZoomPct, viewerZoomBps := minZoomBps,
+               viewerPanX := 0, viewerPanY := 0, viewerPanSubX := 0, viewerPanSubY := 0 }
+    else
+      let oldBps : Int := max (minZoomBps : Int) (Int.ofNat s.viewerZoomBps)
+      let newBps : Int := Int.ofNat nextBps
+      let rawSubX : Int := anchorSubX - ((anchorSubX - s.viewerPanSubX) * newBps) / oldBps
+      let rawSubY : Int := anchorSubY - ((anchorSubY - s.viewerPanSubY) * newBps) / oldBps
+      let limSubX := max 0 maxPanSubX
+      let limSubY := max 0 maxPanSubY
+      let pSubX := clampInt (-limSubX) limSubX rawSubX
+      let pSubY := clampInt (-limSubY) limSubY rawSubY
+      { s with
+        viewerZoomPct := clampZoomPct ((nextBps + 50) / 100)
+        viewerZoomBps := nextBps
+        viewerPanX := pSubX / 64
+        viewerPanY := pSubY / 64
+        viewerPanSubX := pSubX
+        viewerPanSubY := pSubY }
   | .panBy dx dy maxPanX maxPanY =>
-    if s.viewerZoomPct <= minZoomPct then
-      { s with viewerPanX := 0, viewerPanY := 0 }
+    if s.viewerZoomPct <= minZoomPct && s.viewerZoomBps <= minZoomBps then
+      { s with viewerPanX := 0, viewerPanY := 0, viewerPanSubX := 0, viewerPanSubY := 0 }
     else
       let limX := max 0 maxPanX
       let limY := max 0 maxPanY
+      let px := clampInt (-limX) limX (s.viewerPanX + dx)
+      let py := clampInt (-limY) limY (s.viewerPanY + dy)
       { s with
-        viewerPanX := clampInt (-limX) limX (s.viewerPanX + dx)
-        viewerPanY := clampInt (-limY) limY (s.viewerPanY + dy) }
+        viewerPanX := px
+        viewerPanY := py
+        viewerPanSubX := px * 64
+        viewerPanSubY := py * 64 }
+  | .panBySub dxSub dySub maxPanSubX maxPanSubY =>
+    if s.viewerZoomBps <= minZoomBps then
+      { s with viewerPanX := 0, viewerPanY := 0, viewerPanSubX := 0, viewerPanSubY := 0 }
+    else
+      let limSubX := max 0 maxPanSubX
+      let limSubY := max 0 maxPanSubY
+      let pSubX := clampInt (-limSubX) limSubX (s.viewerPanSubX + dxSub)
+      let pSubY := clampInt (-limSubY) limSubY (s.viewerPanSubY + dySub)
+      { s with
+        viewerPanX := pSubX / 64
+        viewerPanY := pSubY / 64
+        viewerPanSubX := pSubX
+        viewerPanSubY := pSubY }
+  | .setPanSub panSubX panSubY maxPanSubX maxPanSubY =>
+    if s.viewerZoomBps <= minZoomBps then
+      { s with viewerPanX := 0, viewerPanY := 0, viewerPanSubX := 0, viewerPanSubY := 0 }
+    else
+      let limSubX := max 0 maxPanSubX
+      let limSubY := max 0 maxPanSubY
+      let pSubX := clampInt (-limSubX) limSubX panSubX
+      let pSubY := clampInt (-limSubY) limSubY panSubY
+      { s with
+        viewerPanX := pSubX / 64
+        viewerPanY := pSubY / 64
+        viewerPanSubX := pSubX
+        viewerPanSubY := pSubY }
   | .resetZoom =>
-    { s with viewerZoomPct := minZoomPct, viewerPanX := 0, viewerPanY := 0 }
+    { s with viewerZoomPct := minZoomPct, viewerZoomBps := minZoomBps,
+             viewerPanX := 0, viewerPanY := 0, viewerPanSubX := 0, viewerPanSubY := 0 }
   | .setHudVisible vis =>
     { s with hudVisible := vis }
   | .toggleHud =>
@@ -729,8 +880,11 @@ def reduce (s : FolioState) (act : FolioAction) : FolioState :=
     { s with
       viewerSha := some sha
       viewerZoomPct := minZoomPct
+      viewerZoomBps := minZoomBps
       viewerPanX := 0
       viewerPanY := 0
+      viewerPanSubX := 0
+      viewerPanSubY := 0
       hudVisible := true
       viewerTexId := none
       cropActive := false
@@ -765,8 +919,11 @@ def reduce (s : FolioState) (act : FolioAction) : FolioState :=
             { s with
               viewerSha := some next.sha256
               viewerZoomPct := minZoomPct
+              viewerZoomBps := minZoomBps
               viewerPanX := 0
               viewerPanY := 0
+              viewerPanSubX := 0
+              viewerPanSubY := 0
               hudVisible := true
               viewerTexId := none
               cropActive := false
@@ -806,6 +963,8 @@ def reduce (s : FolioState) (act : FolioAction) : FolioState :=
     let next : Int := Int.ofNat s.rowHeightPx + delta
     let clampedNat : Nat := if next < 0 then 0 else next.toNat
     { s with rowHeightPx := clampRowHeight clampedNat }
+  | .setRowHeight h =>
+    { s with rowHeightPx := clampRowHeight h }
   | .selectClick sha shift cmdOrCtrl =>
     let order := (visibleTiles s).map (·.sha256)
     let nextSel :=
@@ -896,10 +1055,13 @@ def reduce (s : FolioState) (act : FolioAction) : FolioState :=
       { s with cropActive := false }
     else if s.viewerSha.isSome && s.inspectorOpen then
       { s with inspectorOpen := false }
-    else if s.viewerSha.isSome && s.viewerZoomPct > minZoomPct then
-      { s with viewerZoomPct := minZoomPct, viewerPanX := 0, viewerPanY := 0, hudVisible := true }
+    else if s.viewerSha.isSome && (s.viewerZoomPct > minZoomPct || s.viewerZoomBps > minZoomBps) then
+      { s with viewerZoomPct := minZoomPct, viewerZoomBps := minZoomBps,
+               viewerPanX := 0, viewerPanY := 0, viewerPanSubX := 0, viewerPanSubY := 0, hudVisible := true }
     else if s.viewerSha.isSome then
-      { s with viewerSha := none, viewerTexId := none, viewerZoomPct := minZoomPct, viewerPanX := 0, viewerPanY := 0, hudVisible := true, inspectorOpen := false, videoPlaying := false, videoPosMs := 0 }
+      { s with viewerSha := none, viewerTexId := none, viewerZoomPct := minZoomPct, viewerZoomBps := minZoomBps,
+               viewerPanX := 0, viewerPanY := 0, viewerPanSubX := 0, viewerPanSubY := 0,
+               hudVisible := true, inspectorOpen := false, videoPlaying := false, videoPosMs := 0 }
     else if !s.selection.selected.isEmpty then
       { s with selection := {} }
     else

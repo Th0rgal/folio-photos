@@ -231,6 +231,24 @@ def kitFontsOf {σ : Type} (rt : Runtime.RuntimeState σ) (extra : ExtraFonts) :
     serif := extra.serif
     mono := rt.monoFont }
 
+/-- Fast O(log n) zero-filled `ByteArray` construction via doubling (`++` in C `memcpy`),
+avoiding `Array.replicate` boxed-`UInt8` heap allocation on multi-megabyte image buffers. -/
+private def zeroByteArray (n : Nat) : ByteArray := Id.run do
+  if n == 0 then return ByteArray.empty
+  let mut chunk := ByteArray.mk #[
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+  ]
+  while chunk.size < n do
+    let next := min n (chunk.size * 2)
+    if next == chunk.size * 2 then
+      chunk := chunk ++ chunk
+    else
+      chunk := chunk ++ chunk.extract 0 (next - chunk.size)
+  return if chunk.size == n then chunk else chunk.extract 0 n
+
 /-- Composite Slot-0 Lightbox `RasterImage` packing both the full-resolution viewer frame
 at `(0, 0, mainW, mainH)` and up to 9 padded filmstrip neighbor thumbnails at `y >= mainH + 4`
 so `LeanUI.Vulkan`'s single-slot `ImageStore[0]` renders both the stage and the filmstrip simultaneously. -/
@@ -241,6 +259,7 @@ structure LightboxComposite where
   mainGen : Nat := 0
   thumbsGen : Nat := 0
   filmstripKeys : Array String := #[]
+  filmstripMask : UInt32 := 0
   filmstripRects : Array (Option Rect) := #[]
   image : RasterImage := default
   deriving Inhabited
@@ -261,10 +280,19 @@ def buildLightboxComposite (prev : Option LightboxComposite) (st : FolioState)
     | some ci => computeFilmstripWindow visArr.size ci
     | none => (0, 0)
   let mut fKeys : Array String := Array.mkEmpty count
+  let mut fShas : Array String := Array.mkEmpty count
+  let mut presentMask : UInt32 := 0
   for k in [0:count] do
     if let some ft := visArr[startIdx + k]? then
       let fk := if !ft.thumbPath.isEmpty then ft.thumbPath else ft.sha256
       fKeys := fKeys.push fk
+      fShas := fShas.push ft.sha256
+      let hasPix : Bool :=
+        match bank.thumbs.peekImage? fk with
+        | some im => im.hasPixels
+        | none => ft.sha256 == sha && (mainImg?.map (fun im => im.hasPixels) |>.getD false)
+      if hasPix then
+        presentMask := presentMask ||| ((1 : UInt32) <<< k.toUInt32)
   let (mainW, mainH, mainGen) := match mainImg? with
     | some im => if im.hasPixels then (im.width, im.height, im.generation) else (0, 0, 0)
     | none => (0, 0, 0)
@@ -272,7 +300,8 @@ def buildLightboxComposite (prev : Option LightboxComposite) (st : FolioState)
 
   if let some p := prev then
     if p.viewerSha == sha && p.mainW == mainW && p.mainH == mainH &&
-       p.mainGen == mainGen && p.thumbsGen == thumbsGen && p.filmstripKeys == fKeys then
+       p.mainGen == mainGen && p.thumbsGen == thumbsGen &&
+       p.filmstripKeys == fKeys && p.filmstripMask == presentMask then
       return some p
 
   if count <= 1 then
@@ -283,7 +312,7 @@ def buildLightboxComposite (prev : Option LightboxComposite) (st : FolioState)
         return some {
           viewerSha := sha, mainW := im.width, mainH := im.height,
           mainGen := im.generation, thumbsGen := thumbsGen,
-          filmstripKeys := fKeys, filmstripRects := #[],
+          filmstripKeys := fKeys, filmstripMask := presentMask, filmstripRects := #[],
           image := { im with generation := gen }
         }
       else return none
@@ -299,69 +328,86 @@ def buildLightboxComposite (prev : Option LightboxComposite) (st : FolioState)
   let stripY : Nat := if mainW > 0 && mainH > 0 then mainH + 4 else 0
   let atlasH : Nat := stripY + cellH
 
-  let mut rgba : ByteArray :=
-    if mainW > 0 && mainH > 0 && atlasW == mainW then
-      match mainImg? with
-      | some im =>
-        let mainBytes := mainW * mainH * 4
-        let topSlice := im.rgba.extract 0 mainBytes
-        let tailZeros := ByteArray.mk (Array.replicate ((atlasH - mainH) * atlasW * 4) 0)
-        topSlice ++ tailZeros
-      | none => ByteArray.mk (Array.replicate (atlasW * atlasH * 4) 0)
-    else
-      let base := ByteArray.mk (Array.replicate (atlasW * atlasH * 4) 0)
-      if mainW > 0 && mainH > 0 then
-        match mainImg? with
-        | some im =>
-          Id.run do
-            let mut b := base
-            let rowBytes := mainW * 4
-            for y in [0:mainH] do
-              let sOff := y * rowBytes
-              let dOff := y * atlasW * 4
-              if sOff + rowBytes <= im.rgba.size && dOff + rowBytes <= b.size then
-                b := im.rgba.copySlice sOff b dOff rowBytes
-            return b
-        | none => base
-      else base
-
+  let mut slots : Array (Option (RasterImage × Nat × Nat)) := Array.mkEmpty count
   let mut fRects : Array (Option Rect) := Array.mkEmpty count
   let mut anyThumb := false
   for k in [0:count] do
     let fk := fKeys[k]!
-    match bank.thumbs.peekImage? fk with
-    | none => fRects := fRects.push none
+    let fSha := fShas[k]!
+    let srcOpt : Option RasterImage :=
+      match bank.thumbs.peekImage? fk with
+      | some im => if im.hasPixels then some im else none
+      | none =>
+        if fSha == sha then mainImg?.filter (·.hasPixels) else none
+    match srcOpt with
+    | none =>
+      slots := slots.push none
+      fRects := fRects.push none
     | some src =>
-      if !src.hasPixels then
-        fRects := fRects.push none
-      else
-        anyThumb := true
-        let (dw, dh) : Nat × Nat :=
-          if src.width * maxInnerH >= src.height * maxInnerW then
-            (maxInnerW, max 1 ((src.height * maxInnerW) / max 1 src.width))
-          else
-            (max 1 ((src.width * maxInnerH) / max 1 src.height), maxInnerH)
-        let ox := k * cellW + pad
-        let oy := stripY + pad
-        for dy in [0:dh] do
-          let sy := min (src.height - 1) (((2 * dy + 1) * src.height) / (2 * dh))
-          let dstRowOff := ((oy + dy) * atlasW + ox) * 4
-          let srcRowOff := (sy * src.width) * 4
-          for dx in [0:dw] do
-            let sx := min (src.width - 1) (((2 * dx + 1) * src.width) / (2 * dw))
-            let sIdx := srcRowOff + sx * 4
-            let dIdx := dstRowOff + dx * 4
-            if sIdx + 4 <= src.rgba.size && dIdx + 4 <= rgba.size then
-              rgba := rgba.set! dIdx (src.rgba.get! sIdx)
-              rgba := rgba.set! (dIdx + 1) (src.rgba.get! (sIdx + 1))
-              rgba := rgba.set! (dIdx + 2) (src.rgba.get! (sIdx + 2))
-              rgba := rgba.set! (dIdx + 3) (src.rgba.get! (sIdx + 3))
-        fRects := fRects.push (some ⟨(ox : Int), (oy : Int), (dw : Int), (dh : Int)⟩)
+      anyThumb := true
+      let (dw, dh) : Nat × Nat :=
+        if src.width * maxInnerH >= src.height * maxInnerW then
+          (maxInnerW, max 1 ((src.height * maxInnerW) / max 1 src.width))
+        else
+          (max 1 ((src.width * maxInnerH) / max 1 src.height), maxInnerH)
+      let ox := k * cellW + pad
+      let oy := stripY + pad
+      slots := slots.push (some (src, dw, dh))
+      fRects := fRects.push (some ⟨(ox : Int), (oy : Int), (dw : Int), (dh : Int)⟩)
 
   if mainW == 0 && !anyThumb then
     return none
 
-  let compGen := 0x300000 + mainGen * 97 + thumbsGen * 13 + genBump
+  let topBytes : ByteArray :=
+    if mainW > 0 && mainH > 0 then
+      match mainImg? with
+      | some im =>
+        if atlasW == mainW then
+          let mainBytes := mainW * mainH * 4
+          im.rgba.extract 0 mainBytes ++ zeroByteArray (4 * atlasW * 4)
+        else Id.run do
+          let mut rows := ByteArray.emptyWithCapacity ((mainH + 4) * atlasW * 4)
+          let rowBytes := mainW * 4
+          let padRight := zeroByteArray ((atlasW - mainW) * 4)
+          for y in [0:mainH] do
+            let sOff := y * rowBytes
+            rows := rows ++ im.rgba.extract sOff (sOff + rowBytes) ++ padRight
+          return rows ++ zeroByteArray (4 * atlasW * 4)
+      | none => ByteArray.empty
+    else ByteArray.empty
+
+  let zeroCellRow := zeroByteArray (cellW * 4)
+  let padLeftZeros := zeroByteArray (pad * 4)
+  let tailRowZeros := zeroByteArray ((atlasW - stripW) * 4)
+  let mut stripBand := ByteArray.emptyWithCapacity (cellH * atlasW * 4)
+  for y in [0:cellH] do
+    for k in [0:count] do
+      match slots[k]! with
+      | some (src, dw, dh) =>
+        if y >= pad && y < pad + dh then
+          let dy := y - pad
+          let sy := min (src.height - 1) (((2 * dy + 1) * src.height) / (2 * dh))
+          let srcRowOff := (sy * src.width) * 4
+          stripBand := stripBand ++ padLeftZeros
+          for dx in [0:dw] do
+            let sx := min (src.width - 1) (((2 * dx + 1) * src.width) / (2 * dw))
+            let sIdx := srcRowOff + sx * 4
+            stripBand := stripBand.push (src.rgba.get! sIdx)
+              |>.push (src.rgba.get! (sIdx + 1))
+              |>.push (src.rgba.get! (sIdx + 2))
+              |>.push (src.rgba.get! (sIdx + 3))
+          let remPx := cellW - pad - dw
+          if remPx > 0 then
+            stripBand := stripBand ++ zeroCellRow.extract 0 (remPx * 4)
+        else
+          stripBand := stripBand ++ zeroCellRow
+      | none =>
+        stripBand := stripBand ++ zeroCellRow
+    if tailRowZeros.size > 0 then
+      stripBand := stripBand ++ tailRowZeros
+
+  let rgba := topBytes ++ stripBand
+  let compGen := 0x300000 + mainGen * 97 + thumbsGen * 13 + presentMask.toNat * 3 + genBump
   return some {
     viewerSha := sha
     mainW := mainW
@@ -369,6 +415,7 @@ def buildLightboxComposite (prev : Option LightboxComposite) (st : FolioState)
     mainGen := mainGen
     thumbsGen := thumbsGen
     filmstripKeys := fKeys
+    filmstripMask := presentMask
     filmstripRects := fRects
     image := { width := atlasW, height := atlasH, rgba := rgba, generation := compGen }
   }
@@ -761,13 +808,18 @@ def buildFrame (rt : Runtime.RuntimeState FolioState) (fonts : ExtraFonts)
 
     let g := computeLightboxGeom vw vh st.inspectorOpen st.cropActive natW natH
       st.viewerZoomPct st.viewerPanX st.viewerPanY
+    let gDev := computeLightboxGeomDev bw bh sc st.cropActive natW natH
+      st.viewerZoomBps st.viewerPanSubX st.viewerPanSubY
     let stageW := g.stageW
     let drawW := g.drawW
     let drawH := g.drawH
     let imgX := g.imgX
     let imgY := g.imgY
+    let imgDstDev : Rect := { x := gDev.imgDevX, y := gDev.imgDevY, w := gDev.drawDevW, h := gDev.drawDevH }
+    let imgRadDev := pxN sc 4
+    let imgBwDev := max 1 (pxN sc 1)
 
-    b := { b with prims := b.prims.push (.clipPush (devRect sc 0 0 stageW vh)) }
+    b := { b with prims := b.prims.push (.clipPush ⟨0, 0, gDev.stageDevW, gDev.stageDevH⟩) }
     let hasMainPixels : Bool :=
       match comp? with
       | some c => decide (c.mainW > 0) && decide (c.mainH > 0) && c.image.hasPixels
@@ -778,10 +830,10 @@ def buildFrame (rt : Runtime.RuntimeState FolioState) (fonts : ExtraFonts)
         | none =>
           let im : RasterImage := mainImg?.getD default
           (im.width, im.height, im.generation + 0x100000)
-      b := { b with prims := b.prims.push (.image 0 ⟨0, 0, (srcW : Int), (srcH : Int)⟩ (devRect sc imgX imgY drawW drawH) (pxN sc 4) vGen) }
-      b := pushQuad b imgX imgY drawW drawH 0 4 1 0xFFFFFF18
+      b := { b with prims := b.prims.push (.image 0 ⟨0, 0, (srcW : Int), (srcH : Int)⟩ imgDstDev imgRadDev vGen) }
+      b := { b with prims := b.prims.push (.quad imgDstDev 0 imgRadDev imgBwDev 0xFFFFFF18) }
     else
-      b := pushQuad b imgX imgY drawW drawH 0x161618FF 4 1 drBorder
+      b := { b with prims := b.prims.push (.quad imgDstDev 0x161618FF imgRadDev imgBwDev drBorder) }
       let loadingTxt := if curIsVideo then "Loading video frame…" else "Rendering full-resolution photo…"
       b ← drawCenteredText b rt.monoFont 12 imgX imgY drawW drawH drMuted loadingTxt
 
@@ -883,10 +935,11 @@ def buildFrame (rt : Runtime.RuntimeState FolioState) (fonts : ExtraFonts)
       let closeX := stageW - 16 - 36
       b := drawVectorIconButton b idViewerClose closeX 14 36 36 "close"
             (hov == some idViewerClose) glassBg glassHov glassBorder drFg 16 18 18 true
-      if st.viewerZoomPct != 100 then
+      if st.viewerZoomBps != minZoomBps then
         let zpX := closeX - 62
+        let dispPct := max 100 ((st.viewerZoomBps + 50) / 100)
         b := pushDarkroomGlass b zpX 14 54 36 glassBg glassBorder 18
-        b ← drawButton b rt.monoFont idViewerZoomReset zpX 14 54 36 s!"{st.viewerZoomPct}%"
+        b ← drawButton b rt.monoFont idViewerZoomReset zpX 14 54 36 s!"{dispPct}%"
               (hov == some idViewerZoomReset) 0 glassHov 0 pal.accent 10 18
 
       if visForViewer.length > 1 then
@@ -1059,11 +1112,12 @@ def buildFrame (rt : Runtime.RuntimeState FolioState) (fonts : ExtraFonts)
               0 (if st.tagPromptOpen then pal.accent else drFg) 15 17 14
         b := drawVectorIconButton b idViewerCopy (dockX + 186) btnY 34 34 "copy"
               (hov == some idViewerCopy) 0 glassHov 0 drFg 15 17 14
-        let zoomBtnId := if st.viewerZoomPct > minZoomPct then idViewerZoomReset else idViewerZoomIn
+        let isZoomed := st.viewerZoomBps > minZoomBps
+        let zoomBtnId := if isZoomed then idViewerZoomReset else idViewerZoomIn
         b := drawVectorIconButton b zoomBtnId (dockX + 224) btnY 34 34 "expand"
               (hov == some zoomBtnId)
-              (if st.viewerZoomPct > minZoomPct then glassActBg else 0) glassHov
-              0 (if st.viewerZoomPct > minZoomPct then pal.accent else drFg) 15 17 14
+              (if isZoomed then glassActBg else 0) glassHov
+              0 (if isZoomed then pal.accent else drFg) 15 17 14
 
     if st.tagPromptOpen then
       b := pushQuad b 0 0 vw vh 0x00000088 0
