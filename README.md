@@ -1,4 +1,8 @@
-# Folio Photos
+<p align="center">
+  <img src="docs/icon.png" width="128" alt="Folio Photos">
+</p>
+
+<h1 align="center">Folio Photos</h1>
 
 **Folio Photos** is a sovereign personal photo library built to aggregate photography from **Fuji cameras** (`b2://th0rgal-archives/pictures/fuji/`), **Canon archives**, **Android DCIM (Razr 60 Ultra)**, **iCloud Photos** (`icloudpd`), and **Google Photos** (Takeout + sidecars) into **Backblaze B2** as the canonical immutable archive — accelerated by an always-on **`dgx-spark`** hub over `lean-mesh`, with:
 

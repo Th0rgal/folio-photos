@@ -4,17 +4,16 @@
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-    <path
-        android:fillColor="#00000000"
-        android:pathData="M36,33 L72,33 Q79,33 79,40 L79,68 Q79,75 72,75 L36,75 Q29,75 29,68 L29,40 Q29,33 36,33 Z"
-        android:strokeWidth="3.2"
-        android:strokeColor="#FFFFFF" />
-    <path
-        android:fillColor="#00000000"
-        android:pathData="M54,44.5 A9.5,9.5 0 1,0 54,63.5 A9.5,9.5 0 1,0 54,44.5 Z"
-        android:strokeWidth="3.0"
-        android:strokeColor="#FFFFFF" />
+    <!-- Polaroid print frame with carved-out photo window for Material You themed icons -->
     <path
         android:fillColor="#FFFFFF"
-        android:pathData="M69,41 A2.6,2.6 0 1,0 69,46.2 A2.6,2.6 0 1,0 69,41 Z" />
+        android:fillType="evenOdd"
+        android:pathData="M36,30 L72,30 C74.76,30 77,32.24 77,35 L77,73 C77,75.76 74.76,78 72,78 L36,78 C33.24,78 31,75.76 31,73 L31,35 C31,32.24 33.24,30 36,30 Z M37.5,35 L70.5,35 C71.6,35 72.5,35.9 72.5,37 L72.5,64.5 C72.5,65.6 71.6,66.5 70.5,66.5 L37.5,66.5 C36.4,66.5 35.5,65.6 35.5,64.5 L35.5,37 C35.5,35.9 36.4,35 37.5,35 Z" />
+    <!-- Rising sun & twin mountain peaks inside the carved-out window -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M62,40.7 C64.1,40.7 65.8,42.4 65.8,44.5 C65.8,46.6 64.1,48.3 62,48.3 C59.9,48.3 58.2,46.6 58.2,44.5 C58.2,42.4 59.9,40.7 62,40.7 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M37.5,64.5 L49.5,49.5 L58,59 L63.5,53.5 L70.5,64.5 Z" />
 </vector>
