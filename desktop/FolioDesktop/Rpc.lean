@@ -341,6 +341,12 @@ structure LibraryResponse where
   tiles : List PhotoTile := []
   deriving Repr, Inhabited
 
+structure OpenFolderResponse where
+  folderPath : String := ""
+  selectedSha : String := ""
+  library : LibraryResponse := {}
+  deriving Repr, Inhabited
+
 structure RenderPhotoResponse where
   sha256 : String := ""
   rgbaPath : String := ""
@@ -608,6 +614,26 @@ def fetchLibrary (source : SourceFilter := .all) (favoritesOnly : Bool := false)
         let th := entry.getNat "thumb_h" 0
         some (parseAsset av tp tw th)
     return .ok { stats, tags, recipes, months, tiles }
+
+def fetchFolder (path : String) (thumbEdge : Nat := 320) :
+    IO (Except String OpenFolderResponse) := do
+  let params := s!"\{\"path\":{jsonQuote path},\"thumb_edge\":{thumbEdge}}"
+  match ← runRpcRaw "open_folder" params with
+  | .error e => return .error e
+  | .ok res =>
+    let stats := (res.getField "stats").map parseStats |>.getD {}
+    let tiles := ((res.getField "tiles").map (·.asList) |>.getD []).filterMap fun entry =>
+      match entry.getField "asset" with
+      | none => none
+      | some av =>
+        let tp := entry.getStr "thumb_path" ""
+        let tw := entry.getNat "thumb_w" 0
+        let th := entry.getNat "thumb_h" 0
+        some (parseAsset av tp tw th)
+    return .ok
+      { folderPath := res.getStr "folder_path" path
+        selectedSha := res.getStr "selected_sha" ""
+        library := { stats, tags := [], recipes := [], months := [], tiles } }
 
 def renderPhoto (sha : String) (maxEdge : Nat := 2048) (prefetch : List String := []) :
     IO (Except String RenderPhotoResponse) := do

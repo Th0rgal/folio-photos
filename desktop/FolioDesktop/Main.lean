@@ -165,6 +165,7 @@ private def demoStateWithBank (mode : ThemeMode) (bankRef : IO.Ref TwoTierImageB
 
 inductive BgCommand where
   | refreshAll (demoForced : Bool)
+  | openFolder (path : String)
   | renderLightbox (sha : String) (maxEdge : Nat) (prefetch : List String)
   | toggleFavorite (sha : String)
   | batchSetFavorite (shas : List String) (fav : Bool)
@@ -191,6 +192,7 @@ inductive BgCommand where
 inductive BgUpdate where
   | status (st : StatusResponse)
   | library (lib : LibraryResponse) (isDemo : Bool)
+  | folderLoaded (resp : OpenFolderResponse)
   | photoRendered (sha : String) (texKey : String) (asset : Option PhotoTile)
   | thumbsReady (items : List (String × String × Nat × Nat))
   | cacheUpdated (cache : CacheStats) (msg : String)
@@ -391,6 +393,31 @@ private def spawnCommand (cmd : BgCommand) (qRef : IO.Ref (Array BgUpdate))
           let demo := curatedDemoLibrary
           let tiles ← populateDemoBank bankRef demo.tiles
           pushUpdate qRef notify (.library { demo with tiles := tiles } true)
+    | .openFolder targetPath =>
+      if let .ok st ← fetchStatus then
+        pushUpdate qRef notify (.status st)
+      match ← fetchFolder targetPath 320 with
+      | .ok resp =>
+        let tiles ← attachThumbsToTiles bankRef resp.library.tiles defaultThumbBankCap
+        let resp' := { resp with library := { resp.library with tiles := tiles } }
+        pushUpdate qRef notify (.folderLoaded resp')
+        if !resp'.selectedSha.isEmpty then
+          let shas := tiles.map (·.sha256)
+          let prefetch := match shas.idxOf? resp'.selectedSha with
+            | some idx =>
+              let arr := shas.toArray
+              let neighbors : List Int := [Int.ofNat idx - 2, Int.ofNat idx - 1, Int.ofNat idx + 1, Int.ofNat idx + 2]
+              neighbors.filterMap fun (j : Int) =>
+                if j >= 0 && j.toNat < arr.size then some arr[j.toNat]! else none
+            | none => []
+          match ← renderPhoto resp'.selectedSha 2048 prefetch with
+          | .ok rresp =>
+            let ok ← loadRgbaIntoBank bankRef rresp.rgbaPath rresp.width rresp.height true
+            if ok then
+              pushUpdate qRef notify (.photoRendered rresp.sha256 rresp.rgbaPath rresp.asset)
+          | .error _ => pure ()
+      | .error err =>
+        pushUpdate qRef notify (.message s!"Open folder failed: {err}")
     | .renderLightbox sha maxEdge prefetch =>
       match ← renderPhoto sha maxEdge prefetch with
       | .ok resp =>
@@ -619,6 +646,37 @@ private def applyUpdateModel (m : LiveModel) (u : BgUpdate) : LiveModel :=
         statusMessage :=
           if isDemo then s!"Demo library ({lib.tiles.length} photos) · folio-photosd offline"
           else s!"Loaded {lib.tiles.length} photos from folio-photosd" } }
+  | .folderLoaded resp =>
+    let lib := resp.library
+    let stBase : FolioState :=
+      { st with
+        daemonOnline := true
+        demoMode := false
+        navSection := .allPhotos
+        sourceFilter := .all
+        stats := lib.stats
+        tags := lib.tags
+        recipes := lib.recipes
+        months := lib.months
+        tiles := lib.tiles
+        statusMessage := s!"{resp.folderPath} ({lib.tiles.length} items)" }
+    let (stFinal, extraCmds) :=
+      if !resp.selectedSha.isEmpty then
+        let opened := reduce stBase (.openViewer resp.selectedSha)
+        match findTileBySha lib.tiles resp.selectedSha with
+        | some tile =>
+          if tile.isVideo then
+            ({ opened with videoPlaying := true }, [BgCommand.startVideoStream tile 0 opened.videoMuted false])
+          else
+            (opened, [])
+        | none => (opened, [])
+      else
+        (stBase, [])
+    { m with
+      viewerTexKey := none
+      viewerHiResSha := none
+      pendingCmds := m.pendingCmds ++ extraCmds
+      ui := stFinal }
   | .photoRendered sha texKey assetOpt =>
     let tiles' := match assetOpt with
       | some a => mapTileBySha st.tiles sha fun old =>
@@ -1687,6 +1745,20 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
 -- Self-Test (`--self-test`)
 -- =============================================================================
 
+/-- Extract a file/folder path passed via `--open <path>` or a positional `%U` argument. -/
+private def parseOpenTarget (args : List String) : Option String :=
+  let rec go : List String → Option String
+    | [] => none
+    | "--open" :: p :: _ => some p
+    | "--width" :: _ :: rest
+    | "--height" :: _ :: rest
+    | "--scale" :: _ :: rest
+    | "--gpu" :: _ :: rest
+    | "--headless-golden" :: _ :: rest => go rest
+    | a :: rest =>
+      if a.startsWith "-" then go rest else some a
+  go args
+
 def runSelfTest : IO UInt32 := do
   -- 1. Verify exact `LeanUI.Kit.Theme` Operational Dark (`78%` `0xC7`), Operational Light (`86%` `0xDB`!),
   --    and `#0B0B0C` Darkroom tokens + canonical 3-font triad
@@ -1883,6 +1955,12 @@ def runSelfTest : IO UInt32 := do
     IO.eprintln s!"FAIL: stepZoomAnimation reset did not converge cleanly to 100% centered (got {sAnim.viewerZoomBps})"
     return 1
 
+  if parseOpenTarget ["--dark", "/home/thomas/Pictures/a.jpg"] != some "/home/thomas/Pictures/a.jpg" ||
+     parseOpenTarget ["--width", "1280", "--open", "file:///tmp/clip.mp4"] != some "file:///tmp/clip.mp4" ||
+     parseOpenTarget ["--width", "1280", "--light"] != none then
+    IO.eprintln "FAIL: parseOpenTarget CLI parsing mismatch"
+    return 1
+
   IO.println s!"folio-photos-desktop self-test ok (tiles={grouped.tiles.length}, videos={visVids.length}, months={grouped.headers.length}, filmstrip9=ok, touchpadPinchSwipe=ok, gpuZoomAnim=ok, multiSelect=ok, sidebar220=ok)"
   return 0
 
@@ -1937,6 +2015,7 @@ def main (args : List String) : IO UInt32 := do
     else if args.contains "--dark" then pure .dark
     else detectSystemThemeMode .dark
   let demoForced := args.contains "--demo"
+  let openTarget := parseOpenTarget args
   let openViewerFlag := args.contains "--viewer"
   let videosFlag := args.contains "--videos"
   let videoViewerFlag := args.contains "--video-viewer"
@@ -2010,7 +2089,10 @@ def main (args : List String) : IO UInt32 := do
     let initSt : FolioState :=
       { theme := mode
         demoMode := demoForced
-        statusMessage := if demoForced then "Loading curated demo library…" else "Connecting to folio-photosd…" }
+        statusMessage :=
+          match openTarget with
+          | some p => s!"Opening {p}…"
+          | none => if demoForced then "Loading curated demo library…" else "Connecting to folio-photosd…" }
     let initModel : LiveModel := { ui := initSt, demoForced := demoForced }
     let rt0 ← Runtime.openWindowRuntime rcfg "folio-photos" initModel
     let extraFonts ← openExtraFonts
@@ -2030,7 +2112,11 @@ def main (args : List String) : IO UInt32 := do
     let sharpenTimerGenRef ← IO.mkRef (0 : Nat)
 
     let rt ← Runtime.withProducerWake fun wakeFd notify => do
-      spawnCommand (.refreshAll demoForced) qRef bankRef inFlightThumbsRef failedThumbsRef videoGenRef notify
+      match openTarget with
+      | some targetPath =>
+        spawnCommand (.openFolder targetPath) qRef bankRef inFlightThumbsRef failedThumbsRef videoGenRef notify
+      | none =>
+        spawnCommand (.refreshAll demoForced) qRef bankRef inFlightThumbsRef failedThumbsRef videoGenRef notify
       if !explicitTheme then
         spawnSystemThemeWatcher mode qRef notify
       Runtime.runWindow rt0
