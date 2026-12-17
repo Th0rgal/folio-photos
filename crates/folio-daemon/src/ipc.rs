@@ -1,11 +1,18 @@
+use std::collections::HashMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
+use std::time::UNIX_EPOCH;
 
-use folio_core::crdt::{CropRect, HlcClock, OpKind, SyncOp};
+use chrono::{DateTime, Datelike, Utc};
+use folio_core::crdt::{CropRect, EditRecipe, HlcClock, OpKind, SyncOp};
+use folio_core::identity::{
+    classify_photo_source, is_supported_media_ext, is_supported_video_ext, media_kind_for_ext,
+    sha256_bytes,
+};
 use folio_core::media::{has_turbojpeg, materialize_edited_jpeg};
-use folio_core::{Catalog, CatalogFilter, PhotoSource};
+use folio_core::{AssetRecord, Catalog, CatalogFilter, PhotoSource};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
@@ -19,6 +26,7 @@ use crate::vault::reconcile_favorites_vault;
 #[derive(Clone)]
 pub struct DaemonCtx {
     pub catalog: Arc<Mutex<Catalog>>,
+    pub ephemeral_assets: Arc<Mutex<HashMap<String, AssetRecord>>>,
     pub clock: Arc<Mutex<HlcClock>>,
     pub store: MediaStore,
     pub vault_dir: PathBuf,
@@ -26,6 +34,205 @@ pub struct DaemonCtx {
     pub hub_url: Option<String>,
     pub b2: Option<B2Client>,
     pub pin_originals_default: bool,
+}
+
+fn lookup_asset_with_edit(ctx: &DaemonCtx, sha: &str) -> Option<(AssetRecord, EditRecipe)> {
+    if let Ok(cat) = ctx.catalog.lock()
+        && let Ok(Some(a)) = cat.get_asset(sha)
+    {
+        let e = cat.load_edit_state(sha).unwrap_or_default();
+        return Some((a, e));
+    }
+    if let Ok(eph) = ctx.ephemeral_assets.lock()
+        && let Some(a) = eph.get(sha)
+    {
+        return Some((a.clone(), EditRecipe::default()));
+    }
+    None
+}
+
+fn decode_file_uri(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let Some(rest) = trimmed.strip_prefix("file://") else {
+        return trimmed.to_string();
+    };
+    let path_part = rest.strip_prefix("localhost").unwrap_or(rest);
+    let bytes = path_part.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(val) = u8::from_str_radix(hex, 16)
+        {
+            out.push(val);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn is_viewable_local_media(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    is_supported_media_ext(ext)
+        || matches!(ext.to_ascii_lowercase().as_str(), "bmp" | "avif" | "qoi")
+}
+
+fn build_ephemeral_asset(path: &Path) -> Option<AssetRecord> {
+    let md = fs::metadata(path).ok()?;
+    if !md.is_file() {
+        return None;
+    }
+    let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let canon_str = canon.to_string_lossy().into_owned();
+    let size_bytes = md.len();
+    let mtime_secs = md
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let mtime_ms = md
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let key_digest = sha256_bytes(format!("{canon_str}|{mtime_ms}|{size_bytes}").as_bytes());
+    let sha256 = format!("local-{}", &key_digest[..32]);
+
+    let stem = canon
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("media")
+        .to_string();
+    let ext = canon
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("jpg")
+        .to_ascii_lowercase();
+    let filename = canon
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&stem);
+    let is_video = is_supported_video_ext(&ext);
+    let media_kind = media_kind_for_ext(&ext).to_string();
+
+    let (
+        duration_ms,
+        width,
+        height,
+        captured_at,
+        camera_make,
+        camera_model,
+        focal_length_mm,
+        aperture,
+        shutter,
+        iso,
+        gps_lat,
+        gps_lon,
+        recipe,
+    ) = if is_video {
+        let vm = folio_core::exif::parse_video_metadata_from_file(&canon);
+        (
+            vm.duration_ms,
+            vm.width,
+            vm.height,
+            vm.captured_at.unwrap_or(mtime_secs),
+            vm.camera_make,
+            vm.camera_model,
+            None,
+            None,
+            None,
+            None,
+            vm.gps_lat,
+            vm.gps_lon,
+            None,
+        )
+    } else {
+        let mut exif = folio_core::exif::ExifMetadata::default();
+        if let Ok(mut f) = fs::File::open(&canon) {
+            use std::io::Read;
+            let mut hdr = vec![0u8; 131_072];
+            if let Ok(n) = f.read(&mut hdr) {
+                hdr.truncate(n);
+                exif = folio_core::exif::parse_exif(&hdr);
+            }
+        }
+        (
+            0,
+            0,
+            0,
+            exif.captured_at.unwrap_or(mtime_secs),
+            exif.camera_make,
+            exif.camera_model,
+            exif.focal_length_mm,
+            exif.aperture,
+            exif.shutter,
+            exif.iso,
+            exif.gps_lat,
+            exif.gps_lon,
+            exif.recipe,
+        )
+    };
+
+    let dt = DateTime::<Utc>::from_timestamp(captured_at, 0).unwrap_or_else(Utc::now);
+    let month_key = format!("{:04}-{:02}", dt.year(), dt.month());
+    let source = classify_photo_source(
+        camera_make.as_deref(),
+        camera_model.as_deref(),
+        Some(&canon_str),
+        filename,
+        &ext,
+        Some(PhotoSource::Other),
+    );
+    let recipe_film = recipe.as_ref().map(|r| r.film.clone());
+
+    Some(AssetRecord {
+        sha256,
+        stem,
+        ext,
+        media_kind,
+        duration_ms,
+        source,
+        b2_original_key: String::new(),
+        local_path: Some(canon_str),
+        size_bytes,
+        width,
+        height,
+        captured_at,
+        month_key,
+        camera_make,
+        camera_model,
+        focal_length_mm,
+        aperture,
+        shutter,
+        iso,
+        gps_lat,
+        gps_lon,
+        recipe_film,
+        recipe,
+        stack_id: None,
+        has_raw_pair: false,
+        tier0_ready: false,
+        tier1_ready: false,
+        archived_b2: false,
+        favorite: false,
+        rotate_cw: 0,
+        crop: None,
+        hidden: false,
+        pin_original: false,
+        caption: None,
+        tags: Vec::new(),
+        albums: Vec::new(),
+        pinned_local_path: None,
+    })
 }
 
 #[derive(Debug, Deserialize)]
@@ -178,18 +385,10 @@ async fn dispatch(req: RpcRequest, ctx: &DaemonCtx) -> RpcResponse {
             if shas.is_empty() {
                 return RpcResponse::ok(serde_json::json!({ "thumbs": [] }));
             }
-            let targets: Vec<(folio_core::AssetRecord, folio_core::crdt::EditRecipe)> = {
-                let Ok(cat) = ctx.catalog.lock() else {
-                    return RpcResponse::err("catalog lock poisoned");
-                };
-                shas.iter()
-                    .filter_map(|sha| {
-                        let a = cat.get_asset(sha).ok()??;
-                        let e = cat.load_edit_state(sha).unwrap_or_default();
-                        Some((a, e))
-                    })
-                    .collect()
-            };
+            let targets: Vec<(folio_core::AssetRecord, folio_core::crdt::EditRecipe)> = shas
+                .iter()
+                .filter_map(|sha| lookup_asset_with_edit(ctx, sha))
+                .collect();
             let sem = Arc::new(tokio::sync::Semaphore::new(8));
             let mut handles = Vec::with_capacity(targets.len());
             for (asset, edit) in targets {
@@ -483,15 +682,8 @@ async fn dispatch(req: RpcRequest, ctx: &DaemonCtx) -> RpcResponse {
                 })
                 .unwrap_or_default();
 
-            let (mut asset, edit) = {
-                let Ok(cat) = ctx.catalog.lock() else {
-                    return RpcResponse::err("catalog lock poisoned");
-                };
-                let Some(a) = cat.get_asset(sha).ok().flatten() else {
-                    return RpcResponse::err(format!("asset not found: {sha}"));
-                };
-                let e = cat.load_edit_state(sha).unwrap_or_default();
-                (a, e)
+            let Some((mut asset, edit)) = lookup_asset_with_edit(ctx, sha) else {
+                return RpcResponse::err(format!("asset not found: {sha}"));
             };
 
             // Opportunistically backfill video duration / GPS or EXIF GPS from local files.
@@ -543,16 +735,7 @@ async fn dispatch(req: RpcRequest, ctx: &DaemonCtx) -> RpcResponse {
                 let ctx_bg = ctx.clone();
                 tokio::task::spawn_blocking(move || {
                     for psha in prefetch_shas {
-                        let pair = {
-                            let Ok(cat) = ctx_bg.catalog.lock() else {
-                                break;
-                            };
-                            cat.get_asset(&psha)
-                                .ok()
-                                .flatten()
-                                .map(|a| (a, cat.load_edit_state(&psha).unwrap_or_default()))
-                        };
-                        if let Some((pa, pe)) = pair {
+                        if let Some((pa, pe)) = lookup_asset_with_edit(&ctx_bg, &psha) {
                             let _ = ctx_bg
                                 .store
                                 .ensure_rgba_frame(&pa, &pe, max_edge, ctx_bg.b2.as_ref());
@@ -588,14 +771,8 @@ async fn dispatch(req: RpcRequest, ctx: &DaemonCtx) -> RpcResponse {
             let Some(sha) = req.params.get("sha").and_then(|v| v.as_str()) else {
                 return RpcResponse::err("missing params.sha");
             };
-            let asset = {
-                let Ok(cat) = ctx.catalog.lock() else {
-                    return RpcResponse::err("catalog lock poisoned");
-                };
-                let Some(a) = cat.get_asset(sha).ok().flatten() else {
-                    return RpcResponse::err(format!("asset not found: {sha}"));
-                };
-                a
+            let Some((asset, _)) = lookup_asset_with_edit(ctx, sha) else {
+                return RpcResponse::err(format!("asset not found: {sha}"));
             };
             let store_c = ctx.store.clone();
             let b2_c = ctx.b2.clone();
@@ -755,15 +932,8 @@ async fn dispatch(req: RpcRequest, ctx: &DaemonCtx) -> RpcResponse {
             let Some(sha) = req.params.get("sha").and_then(|v| v.as_str()) else {
                 return RpcResponse::err("missing params.sha");
             };
-            let (asset, edit) = {
-                let Ok(cat) = ctx.catalog.lock() else {
-                    return RpcResponse::err("catalog lock poisoned");
-                };
-                let Some(a) = cat.get_asset(sha).ok().flatten() else {
-                    return RpcResponse::err("asset not found");
-                };
-                let e = cat.load_edit_state(sha).unwrap_or_default();
-                (a, e)
+            let Some((asset, edit)) = lookup_asset_with_edit(ctx, sha) else {
+                return RpcResponse::err("asset not found");
             };
             let jpeg = if asset.is_video() {
                 if let Some(t1) = ctx.store.load_tier1_bytes(&asset.sha256, ctx.b2.as_ref()) {
@@ -817,15 +987,8 @@ async fn dispatch(req: RpcRequest, ctx: &DaemonCtx) -> RpcResponse {
             let Some(dest_path) = req.params.get("dest_path").and_then(|v| v.as_str()) else {
                 return RpcResponse::err("missing params.dest_path");
             };
-            let (asset, edit) = {
-                let Ok(cat) = ctx.catalog.lock() else {
-                    return RpcResponse::err("catalog lock poisoned");
-                };
-                let Some(a) = cat.get_asset(sha).ok().flatten() else {
-                    return RpcResponse::err("asset not found");
-                };
-                let e = cat.load_edit_state(sha).unwrap_or_default();
-                (a, e)
+            let Some((asset, edit)) = lookup_asset_with_edit(ctx, sha) else {
+                return RpcResponse::err("asset not found");
             };
             let dest = std::path::Path::new(dest_path);
             if let Some(parent) = dest.parent() {
@@ -1063,7 +1226,235 @@ async fn dispatch(req: RpcRequest, ctx: &DaemonCtx) -> RpcResponse {
             }
         }
 
+        "open_folder" => {
+            let Some(raw_path) = req.params.get("path").and_then(|v| v.as_str()) else {
+                return RpcResponse::err("missing params.path");
+            };
+            let thumb_edge = req
+                .params
+                .get("thumb_edge")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(320) as u32;
+            let decoded = decode_file_uri(raw_path);
+            let input_path = PathBuf::from(&decoded);
+            let canon = match fs::canonicalize(&input_path) {
+                Ok(p) => p,
+                Err(e) => return RpcResponse::err(format!("cannot open {decoded}: {e}")),
+            };
+            let (dir, target_file) = if canon.is_dir() {
+                (canon, None)
+            } else {
+                let Some(parent) = canon.parent() else {
+                    return RpcResponse::err(format!("no parent directory for {}", canon.display()));
+                };
+                (parent.to_path_buf(), Some(canon))
+            };
+
+            let Ok(entries) = fs::read_dir(&dir) else {
+                return RpcResponse::err(format!("cannot read directory {}", dir.display()));
+            };
+            let mut paths: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    let hidden = p
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with('.'));
+                    !hidden && p.is_file() && is_viewable_local_media(p)
+                })
+                .collect();
+            if let Some(ref tf) = target_file
+                && !paths
+                    .iter()
+                    .any(|p| fs::canonicalize(p).ok().as_ref() == Some(tf))
+            {
+                paths.push(tf.clone());
+            }
+            paths.sort_by(|a, b| {
+                let an = a
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let bn = b
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                an.cmp(&bn)
+            });
+
+            let mut assets = Vec::with_capacity(paths.len());
+            let mut selected_sha = String::new();
+            for p in paths {
+                if let Some(asset) = build_ephemeral_asset(&p) {
+                    if let Some(ref tf) = target_file
+                        && asset.local_path.as_deref() == tf.to_str()
+                    {
+                        selected_sha = asset.sha256.clone();
+                    }
+                    assets.push(asset);
+                }
+            }
+
+            if let Ok(mut eph) = ctx.ephemeral_assets.lock() {
+                if eph.len() > 20_000 {
+                    eph.clear();
+                }
+                for a in &assets {
+                    eph.insert(a.sha256.clone(), a.clone());
+                }
+            }
+
+            let empty_edit = EditRecipe::default();
+            let mut tiles = Vec::with_capacity(assets.len());
+            let mut bg_warm = Vec::new();
+            for mut a in assets {
+                let thumb = match ctx.store.get_cached_rgba_frame(&a, &empty_edit, thumb_edge) {
+                    Some(hit) => Some(hit),
+                    None => {
+                        if bg_warm.len() < 64 {
+                            bg_warm.push(a.clone());
+                        }
+                        None
+                    }
+                };
+                if let Some(ref t) = thumb
+                    && (a.width == 0 || a.height == 0)
+                    && t.width > 0
+                    && t.height > 0
+                {
+                    a.width = t.width;
+                    a.height = t.height;
+                }
+                tiles.push(serde_json::json!({
+                    "asset": a,
+                    "thumb_path": thumb.as_ref().map(|t| t.rgba_path.as_str()).unwrap_or(""),
+                    "thumb_w": thumb.as_ref().map(|t| t.width).unwrap_or(0),
+                    "thumb_h": thumb.as_ref().map(|t| t.height).unwrap_or(0),
+                }));
+            }
+
+            if !bg_warm.is_empty() {
+                let store_bg = ctx.store.clone();
+                tokio::spawn(async move {
+                    let sem = Arc::new(tokio::sync::Semaphore::new(4));
+                    for ba in bg_warm {
+                        let Ok(permit) = sem.clone().acquire_owned().await else {
+                            break;
+                        };
+                        let store_c = store_bg.clone();
+                        tokio::task::spawn_blocking(move || {
+                            let _p = permit;
+                            let _ = store_c.ensure_rgba_frame_local_only(
+                                &ba,
+                                &EditRecipe::default(),
+                                thumb_edge,
+                            );
+                        });
+                    }
+                });
+            }
+
+            let total_assets = tiles.len() as u64;
+            RpcResponse::ok(serde_json::json!({
+                "folder_path": dir.to_string_lossy(),
+                "selected_sha": selected_sha,
+                "stats": {
+                    "total_assets": total_assets,
+                    "archived_b2": 0,
+                    "favorites": 0,
+                    "pinned_favorites": 0,
+                    "pinned_bytes": 0,
+                    "total_ops": 0,
+                    "last_hlc": ""
+                },
+                "tags": [],
+                "recipes": [],
+                "months": [],
+                "tiles": tiles,
+            }))
+        }
+
         other => RpcResponse::err(format!("unknown method: {other}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_file_uri_handles_plain_and_encoded_paths() {
+        assert_eq!(decode_file_uri("/tmp/a.jpg"), "/tmp/a.jpg");
+        assert_eq!(
+            decode_file_uri("file:///home/thomas/My%20Photos/img%201.png"),
+            "/home/thomas/My Photos/img 1.png"
+        );
+        assert_eq!(
+            decode_file_uri("file://localhost/tmp/test.webp"),
+            "/tmp/test.webp"
+        );
+    }
+
+    #[tokio::test]
+    async fn open_folder_and_render_ephemeral_media() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("album");
+        fs::create_dir_all(&dir).unwrap();
+
+        let img1 = image::RgbaImage::from_pixel(32, 24, image::Rgba([200, 100, 50, 255]));
+        let img2 = image::RgbaImage::from_pixel(24, 32, image::Rgba([40, 180, 90, 255]));
+        let p1 = dir.join("alpha.png");
+        let p2 = dir.join("beta.png");
+        img1.save(&p1).unwrap();
+        img2.save(&p2).unwrap();
+        fs::write(dir.join("notes.txt"), b"ignore me").unwrap();
+
+        let cat = Catalog::open(&tmp.path().join("catalog.db")).unwrap();
+        let store = MediaStore::new(&tmp.path().join("cache"), &tmp.path().join("rgba"));
+        let ctx = DaemonCtx {
+            catalog: Arc::new(Mutex::new(cat)),
+            ephemeral_assets: Arc::new(Mutex::new(HashMap::new())),
+            clock: Arc::new(Mutex::new(HlcClock::new("test-dev"))),
+            store,
+            vault_dir: tmp.path().join("vault"),
+            device_id: "test-dev".into(),
+            hub_url: None,
+            b2: None,
+            pin_originals_default: false,
+        };
+
+        let resp = dispatch(
+            RpcRequest {
+                method: "open_folder".into(),
+                params: serde_json::json!({ "path": format!("file://{}", p2.display()), "thumb_edge": 128 }),
+            },
+            &ctx,
+        )
+        .await;
+        assert!(resp.ok, "open_folder failed: {:?}", resp.error);
+        let res = resp.result.unwrap();
+        let tiles = res["tiles"].as_array().unwrap();
+        assert_eq!(tiles.len(), 2);
+        let selected_sha = res["selected_sha"].as_str().unwrap().to_string();
+        assert!(selected_sha.starts_with("local-"));
+        assert_eq!(ctx.catalog.lock().unwrap().stats().unwrap().total_assets, 0);
+
+        let render = dispatch(
+            RpcRequest {
+                method: "render_photo".into(),
+                params: serde_json::json!({ "sha": selected_sha, "max_edge": 128 }),
+            },
+            &ctx,
+        )
+        .await;
+        assert!(render.ok, "render_photo failed: {:?}", render.error);
+        let rres = render.result.unwrap();
+        assert_eq!(rres["width"].as_u64(), Some(24));
+        assert_eq!(rres["height"].as_u64(), Some(32));
+        assert!(Path::new(rres["rgba_path"].as_str().unwrap()).exists());
     }
 }
 

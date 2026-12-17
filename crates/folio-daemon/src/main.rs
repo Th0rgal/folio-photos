@@ -171,6 +171,7 @@ async fn main() {
             let store = store.with_hub_url(args.hub_url.clone());
             let ctx = DaemonCtx {
                 catalog: Arc::new(Mutex::new(catalog)),
+                ephemeral_assets: Arc::new(Mutex::new(std::collections::HashMap::new())),
                 clock: Arc::new(Mutex::new(HlcClock::with_state(&device_id, &latest_hlc))),
                 store,
                 vault_dir,
