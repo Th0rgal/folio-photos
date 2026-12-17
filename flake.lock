@@ -3,17 +3,17 @@
     "lean-ui": {
       "flake": false,
       "locked": {
-        "lastModified": 1797504350,
-        "narHash": "sha256-f7hHr5A2pvhCWO31p+Y+72O8fzhYqYBce20sF5lVzpI=",
-        "owner": "lfglabs-dev",
+        "lastModified": 1797509704,
+        "narHash": "sha256-J1/oZKqJTpndxgUREAr3IBf+Nh/XBx8J5PCUodA60QI=",
+        "owner": "Th0rgal",
         "repo": "lean-ui",
-        "rev": "469142dc3fd866c0a40b1e2e7492a210516a0473",
+        "rev": "54a8903e30ffbd7f9ba784cc4ce16b589d00aa05",
         "type": "github"
       },
       "original": {
-        "owner": "lfglabs-dev",
+        "owner": "Th0rgal",
         "repo": "lean-ui",
-        "rev": "469142dc3fd866c0a40b1e2e7492a210516a0473",
+        "rev": "54a8903e30ffbd7f9ba784cc4ce16b589d00aa05",
         "type": "github"
       }
     },

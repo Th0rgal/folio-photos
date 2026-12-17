@@ -997,25 +997,32 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
 
   match ev with
   | .text txt =>
-    if st.kitPalette.isOpen then
+    if st.kitContextMenu.isSome || st.tagPromptOpen then (m, none)
+    else if st.kitPalette.isOpen then
       let kp := st.kitPalette.insertText txt
       onlyUi { st with kitPalette := kp, paletteQuery := kp.query }
     else (m, none)
 
-  | .preedit pre _ _ =>
-    if st.kitPalette.isOpen then
-      onlyUi { st with kitPalette := st.kitPalette.setPreedit pre }
+  | .preedit pre cb ce =>
+    if st.kitContextMenu.isSome || st.tagPromptOpen then (m, none)
+    else if st.kitPalette.isOpen then
+      onlyUi { st with kitPalette := st.kitPalette.setPreeditWithCaret pre cb ce }
     else (m, none)
 
-  | .imeBatch _ _ commit pre _ _ =>
-    if st.kitPalette.isOpen then
-      let kp1 := if commit.isEmpty then st.kitPalette else st.kitPalette.insertText commit
-      let kp := kp1.setPreedit pre
+  | .imeBatch delBefore delAfter commit pre cb ce =>
+    if st.kitContextMenu.isSome || st.tagPromptOpen then (m, none)
+    else if st.kitPalette.isOpen then
+      let kp := st.kitPalette.applyImeBatchWithCaret delBefore delAfter commit pre cb ce
       onlyUi { st with kitPalette := kp, paletteQuery := kp.query }
     else (m, none)
 
   | .activate eid =>
-    if st.kitPalette.isOpen then
+    if st.kitContextMenu.isSome then
+      (m, none)
+    else if st.tagPromptOpen && eid != Ui.idTagBackdrop &&
+        !(eid >= Ui.idQuickTagBase && eid < Ui.idQuickTagBase + 50) then
+      (m, none)
+    else if st.kitPalette.isOpen then
       if eid >= paletteRowHitBase && eid < paletteRowHitBase + 100 then
         let idx := eid - paletteRowHitBase
         let filtered := st.kitPalette.filterItems (Ui.buildPaletteCatalog st)
@@ -1162,14 +1169,19 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
       | _, _ => onlyUi (reduce st .escape)
     else if eid >= Ui.idFilmstripBase && eid < Ui.idFilmstripBase + 50 then
       match m.filmstripHitShas[eid - Ui.idFilmstripBase]? with
-      | some targetSha => openSha st targetSha
+      | some targetSha =>
+        if (visibleTiles st).any (·.sha256 == targetSha) then openSha st targetSha
+        else (m, none)
       | none => (m, none)
     else if eid >= Ui.idTileBase then
       if st.viewerSha.isSome || st.kitContextMenu.isSome then (m, none)
       else
         let idx := eid - Ui.idTileBase
-        let shaOpt := (m.gridHitShas[idx]?).orElse (fun _ => ((visibleTiles st)[idx]?).map (·.sha256))
-        match shaOpt with
+        let vis := visibleTiles st
+        let shaOpt :=
+          if !m.gridHitShas.isEmpty then m.gridHitShas[idx]?
+          else (vis[idx]?).map (·.sha256)
+        match shaOpt.filter (fun sha => vis.any (·.sha256 == sha)) with
         | some sha =>
           let shiftHeld := (m.modsHeld &&& 0x01) != 0
           let cmdOrCtrlHeld := (m.modsHeld &&& 0x0A) != 0
@@ -1285,13 +1297,14 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
     let lx : Int := x / (subPerPx : Int)
     let isFinger := rt.wayland.axisSource == 1 || rt.wayland.axisSource == 2
     let ctrlHeld := (m.modsHeld &&& 0x0A) != 0
-    if st.kitPalette.isOpen then
+    if st.tagPromptOpen || st.kitContextMenu.isSome then
+      (m, none)
+    else if st.kitPalette.isOpen then
       let filtered := st.kitPalette.filterItems (Ui.buildPaletteCatalog st)
       let kp' := st.kitPalette.onScroll filtered.size dy
       if kp' == st.kitPalette then (m, none)
       else onlyUi { st with kitPalette := kp' }
-    else if st.tagPromptOpen || st.kitContextMenu.isSome then
-      (m, none)
+        (if kp'.selectedIdx == st.kitPalette.selectedIdx then none else some vp)
     else if st.viewerSha.isSome then
       if !st.cropActive && (ctrlHeld || (!isFinger && dx == 0 && dy != 0)) then
         let (anchorSubX, anchorSubY) := stageAnchorSub rt x y
@@ -1546,7 +1559,9 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
       let filtered :=
         if st.kitPalette.isOpen && navOrEnter then st.kitPalette.filterItems (Ui.buildPaletteCatalog st)
         else #[]
-      let (kpNext, activated?, palConsumed) := st.kitPalette.onKey filtered sym nextMods isRepeat
+      let logH : Nat := max 1 (((max 0 rt.viewportDeviceRect.h).toNat * 120) / max 1 rt.wayland.scale120)
+      let pageRows := paletteMaxVisibleRows logH
+      let (kpNext, activated?, palConsumed) := st.kitPalette.onKey filtered sym nextMods isRepeat pageRows
       if palConsumed then
         let mClean := releaseAllDrags m0
         let s1 := { mClean.ui with kitPalette := kpNext, paletteOpen := kpNext.isOpen, paletteQuery := kpNext.query }
