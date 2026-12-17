@@ -105,6 +105,9 @@ enum class PhotoSource(val wireName: String, val label: String) {
             if (pathLower.contains("screenshot") ||
                 pathLower.contains("screen_shot") ||
                 pathLower.contains("screen shot") ||
+                pathLower.contains("screen_recording") ||
+                pathLower.contains("screenrecord") ||
+                pathLower.contains("screencast") ||
                 pathLower.startsWith("download/") ||
                 pathLower.contains("/download/") ||
                 pathLower.startsWith("downloads/") ||
@@ -114,6 +117,9 @@ enum class PhotoSource(val wireName: String, val label: String) {
                 stemLower.startsWith("screenshot") ||
                 stemLower.startsWith("screen_shot") ||
                 stemLower.startsWith("screen shot") ||
+                stemLower.startsWith("screen_recording") ||
+                stemLower.startsWith("screenrecord") ||
+                stemLower.startsWith("screencast") ||
                 stemLower.startsWith("capture_") ||
                 stemLower.startsWith("grim_") ||
                 stemLower.startsWith("hyprshot")
@@ -129,11 +135,15 @@ enum class PhotoSource(val wireName: String, val label: String) {
             ) {
                 return FUJI
             }
-            if (hasPathToken(pathLower, "canon") || pathLower.contains("100canon")) {
+            if (hasPathToken(pathLower, "canon") ||
+                pathLower.contains("100canon") ||
+                isCanonVideoStem(stemLower)
+            ) {
                 return CANON
             }
             if (pathLower.contains("dcim/camera") ||
                 pathLower.contains("dcim/opencamera") ||
+                pathLower.contains("movies/camera") ||
                 hasPathToken(pathLower, "phone") ||
                 stemLower.startsWith("pxl_") ||
                 stemLower.startsWith("mvimg_") ||
@@ -160,9 +170,17 @@ enum class PhotoSource(val wireName: String, val label: String) {
             return rest.firstOrNull()?.isDigit() == true
         }
 
+        private fun isCanonVideoStem(stemLower: String): Boolean {
+            if (!stemLower.startsWith("mvi_")) return false
+            return stemLower.removePrefix("mvi_").firstOrNull()?.isDigit() == true
+        }
+
         private fun isPhoneDatedStem(stemLower: String): Boolean {
-            if (!stemLower.startsWith("img_20")) return false
-            val rest = stemLower.removePrefix("img_20")
+            val rest = when {
+                stemLower.startsWith("img_20") -> stemLower.removePrefix("img_20")
+                stemLower.startsWith("vid_20") -> stemLower.removePrefix("vid_20")
+                else -> return false
+            }
             return rest.length >= 6 && rest.take(6).all { it.isDigit() }
         }
     }
@@ -170,6 +188,7 @@ enum class PhotoSource(val wireName: String, val label: String) {
 
 enum class LibraryFilter(val label: String) {
     ALL("All"),
+    VIDEOS("Videos"),
     PHONE("Phone"),
     SCREENSHOT("Local"),
     CAMERA("Camera"),
@@ -343,8 +362,19 @@ data class PhotoAsset(
     val pinnedTier: String? = null,
     val gpsLat: Double? = null,
     val gpsLon: Double? = null,
+    val mediaKind: String = "photo",
+    val durationMs: Long = 0L,
 ) {
     val filename: String get() = if (ext.isBlank()) stem else "$stem.${ext.uppercase(Locale.US)}"
+
+    val isVideo: Boolean
+        get() = mediaKind.equals("video", ignoreCase = true) || isSupportedVideoExt(ext)
+
+    val mimeType: String
+        get() = mediaMimeType(ext, isVideo)
+
+    val formattedDuration: String
+        get() = formatDurationClock(durationMs)
 
     val editSignature: String
         get() = "r${normalizeRotate(rotateCw)}:${crop?.signature() ?: "none"}"
@@ -353,6 +383,41 @@ data class PhotoAsset(
         get() = !pinnedLocalPath.isNullOrBlank() && java.io.File(pinnedLocalPath).exists()
 
     companion object {
+        val VIDEO_EXTENSIONS = setOf("mp4", "mov", "m4v", "webm", "mkv", "avi", "3gp", "mts")
+
+        fun isSupportedVideoExt(rawExt: String?): Boolean {
+            val clean = rawExt?.trim()?.trimStart('.')?.lowercase(Locale.US) ?: return false
+            return clean in VIDEO_EXTENSIONS
+        }
+
+        fun mediaMimeType(rawExt: String?, forceVideo: Boolean = false): String {
+            return when (rawExt?.trim()?.trimStart('.')?.lowercase(Locale.US)) {
+                "mp4", "m4v" -> "video/mp4"
+                "mov" -> "video/quicktime"
+                "webm" -> "video/webm"
+                "mkv" -> "video/x-matroska"
+                "avi" -> "video/x-msvideo"
+                "3gp" -> "video/3gpp"
+                "mts" -> "video/mp2t"
+                "png" -> "image/png"
+                "webp" -> "image/webp"
+                "heic", "heif" -> "image/heic"
+                else -> if (forceVideo) "video/mp4" else "image/jpeg"
+            }
+        }
+
+        fun formatDurationClock(durationMs: Long): String {
+            val totalSec = ((durationMs.coerceAtLeast(0L) + 500L) / 1000L)
+            val hrs = totalSec / 3600L
+            val mins = (totalSec % 3600L) / 60L
+            val secs = totalSec % 60L
+            return if (hrs > 0L) {
+                String.format(Locale.US, "%d:%02d:%02d", hrs, mins, secs)
+            } else {
+                String.format(Locale.US, "%d:%02d", mins, secs)
+            }
+        }
+
         fun normalizeRotate(deg: Int): Int = (((deg % 360) + 360 + 45) / 90 * 90) % 360
 
         fun fromHubJson(obj: JSONObject): PhotoAsset {
@@ -374,10 +439,16 @@ data class PhotoAsset(
                     }
                 }
             }
+            val extVal = obj.optString("ext", "jpg")
+            val rawKind = obj.optString("media_kind", "").trim().lowercase(Locale.US)
+            val resolvedKind = when {
+                rawKind == "video" || isSupportedVideoExt(extVal) -> "video"
+                else -> "photo"
+            }
             return PhotoAsset(
                 sha256 = obj.optString("sha256"),
                 stem = obj.optString("stem", "IMG"),
-                ext = obj.optString("ext", "jpg"),
+                ext = extVal,
                 source = PhotoSource.fromWire(obj.optString("source")),
                 b2OriginalKey = obj.optString("b2_original_key", ""),
                 localPath = obj.optStringOrNull("local_path"),
@@ -411,6 +482,8 @@ data class PhotoAsset(
                 pinnedTier = null,
                 gpsLat = obj.optDoubleOrNull("gps_lat"),
                 gpsLon = obj.optDoubleOrNull("gps_lon"),
+                mediaKind = resolvedKind,
+                durationMs = obj.optLong("duration_ms", 0L).coerceAtLeast(0L),
             )
         }
     }
@@ -797,6 +870,7 @@ data class VaultEntry(
 
 data class VaultStats(
     val totalAssets: Int = 0,
+    val videos: Int = 0,
     val archivedB2: Int = 0,
     val favorites: Int = 0,
     val pinnedFavorites: Int = 0,
@@ -827,6 +901,7 @@ data class HubHealth(
     val deviceId: String = "",
     val b2Remote: String = "",
     val hubTotalAssets: Int = 0,
+    val hubVideos: Int = 0,
     val hubArchivedB2: Int = 0,
     val hubFavorites: Int = 0,
     val latencyMs: Long = 0L,

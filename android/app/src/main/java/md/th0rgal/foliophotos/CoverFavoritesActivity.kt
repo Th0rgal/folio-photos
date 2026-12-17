@@ -44,6 +44,7 @@ import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -74,10 +75,14 @@ import md.th0rgal.foliophotos.data.FolioRepository
 import md.th0rgal.foliophotos.data.PhotoAsset
 import md.th0rgal.foliophotos.ui.components.FrostedCircleButton
 import md.th0rgal.foliophotos.ui.components.FrostedGlassPill
+import md.th0rgal.foliophotos.ui.components.FolioVideoController
+import md.th0rgal.foliophotos.ui.components.FolioVideoStage
+import md.th0rgal.foliophotos.ui.components.FolioVideoTransportBar
 import md.th0rgal.foliophotos.ui.components.MonolithFrostedHairline
 import md.th0rgal.foliophotos.ui.components.MonolithHeartRose
 import md.th0rgal.foliophotos.ui.components.PhotoGridTile
 import md.th0rgal.foliophotos.ui.components.formatShortDate
+import md.th0rgal.foliophotos.ui.components.rememberFolioVideoController
 import md.th0rgal.foliophotos.ui.theme.FolioBodySans
 import md.th0rgal.foliophotos.ui.theme.FolioDisplaySerif
 import md.th0rgal.foliophotos.ui.theme.FolioTheme
@@ -261,6 +266,13 @@ private fun CoverFavoritesContent(
             val pagerState = rememberPagerState(initialPage = 0, pageCount = { favorites.size })
             val currentAsset = favorites[pagerState.currentPage.coerceIn(0, favorites.lastIndex)]
             val coverHazeState = remember { HazeState() }
+            var activeCoverVideoCtrl by remember { mutableStateOf<FolioVideoController?>(null) }
+
+            LaunchedEffect(currentAsset.sha256, showGrid) {
+                if (!currentAsset.isVideo || showGrid) {
+                    activeCoverVideoCtrl = null
+                }
+            }
 
             if (showGrid) {
                 Column(
@@ -331,25 +343,51 @@ private fun CoverFavoritesContent(
                     val baked = remember(item.sha256, model) {
                         repo.isViewerModelAlreadyEdited(item, model)
                     }
+                    val posterReq = remember(model) {
+                        ImageRequest.Builder(context)
+                            .data(model)
+                            .crossfade(120)
+                            .build()
+                    }
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
                             .background(c.darkroom),
                         contentAlignment = Alignment.Center,
                     ) {
-                        AsyncImage(
-                            model = ImageRequest.Builder(context)
-                                .data(model)
-                                .crossfade(120)
-                                .build(),
-                            contentDescription = item.filename,
-                            contentScale = ContentScale.Fit,
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .graphicsLayer {
-                                    rotationZ = if (baked) 0f else item.rotateCw.toFloat()
-                                },
-                        )
+                        if (item.isVideo) {
+                            val playbackUri = remember(item.sha256, item.localPath, item.pinnedLocalPath) {
+                                repo.resolveVideoPlaybackUri(item)
+                            }
+                            val ctrl = rememberFolioVideoController(
+                                asset = item,
+                                playbackUri = playbackUri,
+                                isActivePage = !showGrid && page == pagerState.settledPage,
+                            )
+                            LaunchedEffect(page == pagerState.currentPage, ctrl) {
+                                if (page == pagerState.currentPage) {
+                                    activeCoverVideoCtrl = ctrl
+                                }
+                            }
+                            FolioVideoStage(
+                                asset = item,
+                                posterRequest = posterReq,
+                                controller = ctrl,
+                                chromeVisible = true,
+                                hazeState = coverHazeState,
+                            )
+                        } else {
+                            AsyncImage(
+                                model = posterReq,
+                                contentDescription = item.filename,
+                                contentScale = ContentScale.Fit,
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .graphicsLayer {
+                                        rotationZ = if (baked) 0f else item.rotateCw.toFloat()
+                                    },
+                            )
+                        }
                     }
                 }
 
@@ -405,6 +443,7 @@ private fun CoverFavoritesContent(
             CoverBottomSafeDock(
                 hazeState = coverHazeState,
                 asset = currentAsset,
+                videoController = if (currentAsset.isVideo && !showGrid) activeCoverVideoCtrl else null,
                 showGrid = showGrid,
                 darkGlass = !showGrid || c.isDark,
                 cameraSafeEndPadding = cameraSafeEndPadding,
@@ -414,7 +453,7 @@ private fun CoverFavoritesContent(
                     scope.launch {
                         val uri = repo.prepareShareUri(currentAsset) ?: return@launch
                         val intent = Intent(Intent.ACTION_SEND).apply {
-                            type = "image/jpeg"
+                            type = currentAsset.mimeType
                             putExtra(Intent.EXTRA_STREAM, uri)
                             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                         }
@@ -431,6 +470,7 @@ private fun CoverFavoritesContent(
 private fun CoverBottomSafeDock(
     hazeState: HazeState,
     asset: PhotoAsset,
+    videoController: FolioVideoController?,
     showGrid: Boolean,
     darkGlass: Boolean,
     cameraSafeEndPadding: Dp,
@@ -446,6 +486,14 @@ private fun CoverBottomSafeDock(
             .padding(start = 12.dp, end = cameraSafeEndPadding, bottom = 12.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
+        if (!showGrid && videoController != null) {
+            FolioVideoTransportBar(
+                controller = videoController,
+                hazeState = hazeState,
+                compact = true,
+            )
+        }
+
         if (!showGrid) {
             FrostedGlassPill(
                 hazeState = hazeState,

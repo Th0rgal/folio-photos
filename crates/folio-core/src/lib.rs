@@ -9,6 +9,9 @@ pub use catalog::{
     TagCount, VaultEntry,
 };
 pub use crdt::{CropRect, EditRecipe, Hlc, HlcClock, OpKind, SyncOp};
-pub use exif::{AppleAaeInfo, ExifMetadata, FujiRecipe, TakeoutSidecar};
-pub use identity::{PhotoSource, sha256_bytes, sha256_file};
-pub use media::{Derivatives, RgbaFrame};
+pub use exif::{AppleAaeInfo, ExifMetadata, FujiRecipe, TakeoutSidecar, VideoMetadata};
+pub use identity::{
+    PhotoSource, is_supported_media_ext, is_supported_photo_ext, is_supported_video_ext,
+    media_kind_for_ext, media_mime_type, sha256_bytes, sha256_file,
+};
+pub use media::{Derivatives, RgbaFrame, build_video_derivatives};

@@ -86,16 +86,21 @@ fun FolioApp(repo: FolioRepository) {
         }
     }
 
-    val mediaPermission = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-        Manifest.permission.READ_MEDIA_IMAGES
-    } else {
-        Manifest.permission.READ_EXTERNAL_STORAGE
+    val mediaPermissions = remember {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            arrayOf(
+                Manifest.permission.READ_MEDIA_IMAGES,
+                Manifest.permission.READ_MEDIA_VIDEO,
+            )
+        } else {
+            arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
+        }
     }
 
     val mediaPermLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.RequestPermission(),
-    ) { granted ->
-        hasMediaPerm = granted || repo.hasMediaPermission()
+        contract = ActivityResultContracts.RequestMultiplePermissions(),
+    ) { result ->
+        hasMediaPerm = result.values.any { it } || repo.hasMediaPermission()
         if (hasMediaPerm) {
             repo.scanDeviceCameraRollAsync()
             if (settings.autoBackupDcim) {
@@ -108,11 +113,18 @@ fun FolioApp(repo: FolioRepository) {
 
     LaunchedEffect(Unit) {
         hasMediaPerm = repo.hasMediaPermission()
-        if (hasMediaPerm) {
+        val needsVideoUpgrade = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            !repo.hasVideoMediaPermission() &&
+            repo.db.getSyncValue("ui.video_perm_asked") != "1"
+        if (hasMediaPerm && !needsVideoUpgrade) {
             repo.scanDeviceCameraRollAsync()
-        } else if (repo.db.getSyncValue(FolioDatabase.KEY_MEDIA_PERM_ASKED) != "1") {
+        } else if (needsVideoUpgrade || repo.db.getSyncValue(FolioDatabase.KEY_MEDIA_PERM_ASKED) != "1") {
             repo.db.setSyncValue(FolioDatabase.KEY_MEDIA_PERM_ASKED, "1")
-            mediaPermLauncher.launch(mediaPermission)
+            repo.db.setSyncValue("ui.video_perm_asked", "1")
+            mediaPermLauncher.launch(mediaPermissions)
+            if (hasMediaPerm) {
+                repo.scanDeviceCameraRollAsync()
+            }
         }
         repo.syncNow()
     }
@@ -178,7 +190,7 @@ fun FolioApp(repo: FolioRepository) {
                     onTrashFilterChanged = { inTrashFilter = it },
                     onOpenPhoto = openViewer,
                     onSyncNow = { repo.syncNow() },
-                    onRequestMediaPermission = { mediaPermLauncher.launch(mediaPermission) },
+                    onRequestMediaPermission = { mediaPermLauncher.launch(mediaPermissions) },
                     onOpenVaultTab = {
                         selectedShas = emptySet()
                         inTrashFilter = false
@@ -205,7 +217,7 @@ fun FolioApp(repo: FolioRepository) {
                     onTrashFilterChanged = { inTrashFilter = false },
                     onOpenPhoto = openViewer,
                     onSyncNow = { repo.syncNow() },
-                    onRequestMediaPermission = { mediaPermLauncher.launch(mediaPermission) },
+                    onRequestMediaPermission = { mediaPermLauncher.launch(mediaPermissions) },
                     onOpenVaultTab = {
                         selectedShas = emptySet()
                         inTrashFilter = false
@@ -221,7 +233,7 @@ fun FolioApp(repo: FolioRepository) {
                     isSyncing = isSyncing,
                     syncMessage = syncMessage,
                     hasMediaPerm = hasMediaPerm,
-                    onRequestMediaPermission = { mediaPermLauncher.launch(mediaPermission) },
+                    onRequestMediaPermission = { mediaPermLauncher.launch(mediaPermissions) },
                     bottomPadding = contentBottomPadding,
                 )
             }

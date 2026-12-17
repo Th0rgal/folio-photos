@@ -199,7 +199,10 @@ fun VaultSyncScreen(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
-                    CompactMetric(label = "Photos", value = "${stats.totalAssets}")
+                    CompactMetric(
+                        label = if (stats.videos > 0) "Media (${stats.videos} vid)" else "Media",
+                        value = "${stats.totalAssets}",
+                    )
                     CompactMetric(
                         label = "Favorites",
                         value = "${stats.pinnedFavorites}/${stats.favorites}",

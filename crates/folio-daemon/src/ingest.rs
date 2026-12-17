@@ -5,13 +5,15 @@ use std::sync::{Arc, Mutex};
 use chrono::{DateTime, Utc};
 use folio_core::crdt::{HlcClock, OpKind, SyncOp};
 use folio_core::exif::{
-    month_key_from_epoch, parse_apple_aae_sidecar, parse_exif, parse_google_takeout_sidecar,
+    is_video_container_bytes, month_key_from_epoch, parse_apple_aae_sidecar, parse_exif,
+    parse_google_takeout_sidecar, parse_video_metadata, parse_video_metadata_from_file,
 };
 use folio_core::identity::{
     b2_original_key, b2_tier0_key, b2_tier1_key, classify_photo_source, is_raw_ext,
-    is_supported_photo_ext, sha256_bytes, stack_id_for,
+    is_supported_media_ext, is_supported_video_ext, media_kind_for_ext, sha256_bytes, sha256_file,
+    stack_id_for,
 };
-use folio_core::media::build_derivatives;
+use folio_core::media::{build_derivatives, build_video_derivatives};
 use folio_core::{AssetRecord, Catalog, PhotoSource};
 use serde::{Deserialize, Serialize};
 
@@ -59,11 +61,29 @@ pub fn ingest_photo_bytes(
         .unwrap_or("jpg")
         .to_ascii_lowercase();
 
-    let exif = parse_exif(bytes);
+    let is_video = is_supported_video_ext(&ext) || is_video_container_bytes(bytes);
+    let media_kind = if is_video { "video" } else { "photo" }.to_string();
+    let exif = if is_video {
+        folio_core::ExifMetadata::default()
+    } else {
+        parse_exif(bytes)
+    };
+    let vid_meta = if is_video {
+        if let Some(lp) = local_path {
+            parse_video_metadata_from_file(lp)
+        } else {
+            parse_video_metadata(bytes)
+        }
+    } else {
+        folio_core::VideoMetadata::default()
+    };
+
+    let cam_make = exif.camera_make.clone().or(vid_meta.camera_make.clone());
+    let cam_model = exif.camera_model.clone().or(vid_meta.camera_model.clone());
     let path_str = local_path.map(|p| p.to_string_lossy().to_string());
     let resolved_source = classify_photo_source(
-        exif.camera_make.as_deref(),
-        exif.camera_model.as_deref(),
+        cam_make.as_deref(),
+        cam_model.as_deref(),
         existing_b2_key.or(path_str.as_deref()),
         filename,
         &ext,
@@ -71,11 +91,23 @@ pub fn ingest_photo_bytes(
     );
     let captured_at = exif
         .captured_at
+        .or(vid_meta.captured_at)
         .or(fallback_captured_at)
         .unwrap_or_else(|| Utc::now().timestamp());
     let month_key = month_key_from_epoch(captured_at);
 
-    let (width, height, tier0_ready, tier1_ready) = match build_derivatives(bytes) {
+    let deriv_res = if is_video {
+        build_video_derivatives(
+            local_path,
+            Some(bytes),
+            vid_meta.width,
+            vid_meta.height,
+            vid_meta.duration_ms,
+        )
+    } else {
+        build_derivatives(bytes)
+    };
+    let (width, height, tier0_ready, tier1_ready) = match deriv_res {
         Ok(deriv) => {
             if !dry_run {
                 let (p0, p1) = store
@@ -88,7 +120,7 @@ pub fn ingest_photo_bytes(
             }
             (deriv.orig_width, deriv.orig_height, true, true)
         }
-        Err(_) => (0, 0, false, false),
+        Err(_) => (vid_meta.width, vid_meta.height, false, false),
     };
 
     let b2_key = existing_b2_key
@@ -119,6 +151,8 @@ pub fn ingest_photo_bytes(
         sha256: sha,
         stem: stem.clone(),
         ext: ext.clone(),
+        media_kind,
+        duration_ms: vid_meta.duration_ms,
         source: resolved_source,
         b2_original_key: b2_key,
         local_path: path_str,
@@ -127,18 +161,165 @@ pub fn ingest_photo_bytes(
         height,
         captured_at,
         month_key: month_key.clone(),
-        camera_make: exif.camera_make,
-        camera_model: exif.camera_model,
+        camera_make: cam_make,
+        camera_model: cam_model,
         focal_length_mm: exif.focal_length_mm,
         aperture: exif.aperture,
         shutter: exif.shutter,
         iso: exif.iso,
-        gps_lat: exif.gps_lat,
-        gps_lon: exif.gps_lon,
+        gps_lat: exif.gps_lat.or(vid_meta.gps_lat),
+        gps_lon: exif.gps_lon.or(vid_meta.gps_lon),
         recipe_film: exif.recipe.as_ref().map(|r| r.film.clone()),
         recipe: exif.recipe,
         stack_id: Some(stack_id_for(resolved_source, &month_key, &stem)),
         has_raw_pair: is_raw_ext(&ext),
+        tier0_ready,
+        tier1_ready,
+        archived_b2,
+        favorite: false,
+        rotate_cw: 0,
+        crop: None,
+        hidden: false,
+        pin_original: false,
+        caption: None,
+        tags: vec![],
+        albums: vec![],
+        pinned_local_path: None,
+    };
+
+    if !dry_run {
+        catalog.upsert_asset(&record).map_err(|e| e.to_string())?;
+    }
+    Ok((record, true))
+}
+
+/// Stream-ingest a local media file (photo or large 4K video) without loading full video payloads into RAM.
+#[allow(clippy::too_many_arguments)]
+pub fn ingest_media_file(
+    catalog: &Catalog,
+    store: &MediaStore,
+    path: &Path,
+    source: PhotoSource,
+    b2: Option<&B2Client>,
+    existing_b2_key: Option<&str>,
+    fallback_captured_at: Option<i64>,
+    dry_run: bool,
+) -> Result<(AssetRecord, bool), String> {
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("jpg")
+        .to_ascii_lowercase();
+    let fname = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("media");
+    if !is_supported_video_ext(&ext) {
+        let bytes = fs::read(path).map_err(|e| e.to_string())?;
+        return ingest_photo_bytes(
+            catalog,
+            store,
+            &bytes,
+            fname,
+            Some(path),
+            source,
+            b2,
+            existing_b2_key,
+            fallback_captured_at,
+            dry_run,
+        );
+    }
+
+    let sha = sha256_file(path).map_err(|e| e.to_string())?;
+    if let Ok(Some(existing)) = catalog.get_asset(&sha) {
+        return Ok((existing, false));
+    }
+    let size_bytes = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("video")
+        .to_string();
+    let vid_meta = parse_video_metadata_from_file(path);
+    let path_str = path.to_string_lossy().to_string();
+    let resolved_source = classify_photo_source(
+        vid_meta.camera_make.as_deref(),
+        vid_meta.camera_model.as_deref(),
+        existing_b2_key.or(Some(path_str.as_str())),
+        fname,
+        &ext,
+        Some(source),
+    );
+    let captured_at = vid_meta
+        .captured_at
+        .or(fallback_captured_at)
+        .unwrap_or_else(|| Utc::now().timestamp());
+    let month_key = month_key_from_epoch(captured_at);
+
+    let (width, height, tier0_ready, tier1_ready) = match build_video_derivatives(
+        Some(path),
+        None,
+        vid_meta.width,
+        vid_meta.height,
+        vid_meta.duration_ms,
+    ) {
+        Ok(deriv) => {
+            if !dry_run {
+                let (p0, p1) = store
+                    .store_derivatives(&sha, &deriv.tier0_webp, &deriv.tier1_jpeg)
+                    .map_err(|e| e.to_string())?;
+                if let Some(client) = b2 {
+                    let _ = client.upload_file(&p0, &b2_tier0_key(&sha));
+                    let _ = client.upload_file(&p1, &b2_tier1_key(&sha));
+                }
+            }
+            (deriv.orig_width, deriv.orig_height, true, true)
+        }
+        Err(_) => (vid_meta.width, vid_meta.height, false, false),
+    };
+
+    let b2_key = existing_b2_key
+        .map(ToString::to_string)
+        .unwrap_or_else(|| b2_original_key(captured_at, &sha, &ext));
+
+    let mut archived_b2 = existing_b2_key.is_some();
+    if !dry_run
+        && existing_b2_key.is_none()
+        && resolved_source != PhotoSource::Screenshot
+        && let Some(client) = b2
+    {
+        match client.upload_file(path, &b2_key) {
+            Ok(()) => archived_b2 = true,
+            Err(e) => tracing::warn!("B2 video upload deferred for {fname} ({b2_key}): {e}"),
+        }
+    }
+
+    let record = AssetRecord {
+        sha256: sha,
+        stem: stem.clone(),
+        ext: ext.clone(),
+        media_kind: "video".into(),
+        duration_ms: vid_meta.duration_ms,
+        source: resolved_source,
+        b2_original_key: b2_key,
+        local_path: Some(path_str),
+        size_bytes,
+        width,
+        height,
+        captured_at,
+        month_key: month_key.clone(),
+        camera_make: vid_meta.camera_make,
+        camera_model: vid_meta.camera_model,
+        focal_length_mm: None,
+        aperture: None,
+        shutter: None,
+        iso: None,
+        gps_lat: vid_meta.gps_lat,
+        gps_lon: vid_meta.gps_lon,
+        recipe_film: None,
+        recipe: None,
+        stack_id: Some(stack_id_for(resolved_source, &month_key, &stem)),
+        has_raw_pair: false,
         tier0_ready,
         tier1_ready,
         archived_b2,
@@ -178,30 +359,20 @@ pub fn ingest_directory(
         let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
             continue;
         };
-        if !is_supported_photo_ext(ext) {
+        if !is_supported_media_ext(ext) {
             continue;
         }
         summary.scanned += 1;
-        let Ok(bytes) = fs::read(&path) else {
-            summary.errors += 1;
-            continue;
-        };
-        let fname = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("photo.jpg");
         let mtime = fs::metadata(&path)
             .ok()
             .and_then(|m| m.modified().ok())
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|d| d.as_secs() as i64);
 
-        match ingest_photo_bytes(
+        match ingest_media_file(
             catalog,
             store,
-            &bytes,
-            fname,
-            Some(&path),
+            &path,
             source,
             b2,
             None,
@@ -259,18 +430,10 @@ pub fn ingest_takeout(
         let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
             continue;
         };
-        if !is_supported_photo_ext(ext) {
+        if !is_supported_media_ext(ext) {
             continue;
         }
         summary.scanned += 1;
-        let Ok(bytes) = fs::read(&path) else {
-            summary.errors += 1;
-            continue;
-        };
-        let fname = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("photo.jpg");
 
         // Locate Google Takeout JSON sidecar (`foo.jpg.json` or `foo.jpg.supplemental-metadata.json`)
         let album_hint = path
@@ -290,12 +453,10 @@ pub fn ingest_takeout(
 
         let fallback_ts = sidecar.as_ref().and_then(|s| s.captured_at);
 
-        match ingest_photo_bytes(
+        match ingest_media_file(
             catalog,
             store,
-            &bytes,
-            fname,
-            Some(&path),
+            &path,
             PhotoSource::Other,
             b2,
             None,
@@ -447,7 +608,7 @@ pub fn index_all_b2_prefixes_locked(
             let Some(ext) = path_obj.extension().and_then(|e| e.to_str()) else {
                 continue;
             };
-            if !is_supported_photo_ext(ext) {
+            if !is_supported_media_ext(ext) {
                 continue;
             }
             sum.scanned += 1;
@@ -478,23 +639,25 @@ pub fn index_all_b2_prefixes_locked(
                 let tmp = store
                     .orig_cache_dir
                     .join(format!("idx-{}.{}", uuid::Uuid::new_v4(), ext));
-                if b2.download_file(&full_key, &tmp).is_ok()
-                    && let Ok(bytes) = fs::read(&tmp)
-                {
+                if b2.download_file(&full_key, &tmp).is_ok() {
                     if let Ok(cat) = catalog.lock() {
-                        match ingest_photo_bytes(
+                        match ingest_media_file(
                             &cat,
                             store,
-                            &bytes,
-                            &ent.name,
-                            None,
+                            &tmp,
                             resolved_source,
                             Some(b2),
                             Some(&full_key),
                             Some(mod_ts),
                             false,
                         ) {
-                            Ok((_, true)) => sum.ingested += 1,
+                            Ok((rec, true)) => {
+                                // Clear temporary local_path so B2-only items don't point to deleted tmp
+                                let mut cleaned = rec;
+                                cleaned.local_path = None;
+                                let _ = cat.upsert_asset(&cleaned);
+                                sum.ingested += 1;
+                            }
                             Ok((_, false)) => sum.deduplicated += 1,
                             Err(_) => sum.errors += 1,
                         }
@@ -524,6 +687,8 @@ pub fn index_all_b2_prefixes_locked(
                     sha256: sha,
                     stem: stem.clone(),
                     ext: ext.to_ascii_lowercase(),
+                    media_kind: media_kind_for_ext(ext).into(),
+                    duration_ms: 0,
                     source: resolved_source,
                     b2_original_key: full_key,
                     local_path: None,
@@ -664,7 +829,7 @@ pub fn index_b2_prefix(
         let Some(ext) = path_obj.extension().and_then(|e| e.to_str()) else {
             continue;
         };
-        if !is_supported_photo_ext(ext) {
+        if !is_supported_media_ext(ext) {
             continue;
         }
         summary.scanned += 1;
@@ -692,22 +857,23 @@ pub fn index_b2_prefix(
             let tmp = store
                 .orig_cache_dir
                 .join(format!("idx-{}.{}", uuid::Uuid::new_v4(), ext));
-            if b2.download_file(&full_key, &tmp).is_ok()
-                && let Ok(bytes) = fs::read(&tmp)
-            {
-                match ingest_photo_bytes(
+            if b2.download_file(&full_key, &tmp).is_ok() {
+                match ingest_media_file(
                     catalog,
                     store,
-                    &bytes,
-                    &ent.name,
-                    None,
+                    &tmp,
                     resolved_source,
                     Some(b2),
                     Some(&full_key),
                     Some(mod_ts),
                     false,
                 ) {
-                    Ok((_, true)) => summary.ingested += 1,
+                    Ok((rec, true)) => {
+                        let mut cleaned = rec;
+                        cleaned.local_path = None;
+                        let _ = catalog.upsert_asset(&cleaned);
+                        summary.ingested += 1;
+                    }
                     Ok((_, false)) => summary.deduplicated += 1,
                     Err(_) => summary.errors += 1,
                 }
@@ -742,6 +908,8 @@ pub fn index_b2_prefix(
                 sha256: sha,
                 stem: stem.clone(),
                 ext: ext.to_ascii_lowercase(),
+                media_kind: media_kind_for_ext(ext).into(),
+                duration_ms: 0,
                 source: resolved_source,
                 b2_original_key: full_key,
                 local_path: None,

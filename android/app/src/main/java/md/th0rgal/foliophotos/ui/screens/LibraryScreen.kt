@@ -52,6 +52,7 @@ import androidx.compose.material.icons.rounded.Screenshot
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Smartphone
 import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -181,6 +182,7 @@ fun LibraryScreen(
             } else {
                 when (activeFilter) {
                     LibraryFilter.ALL -> true
+                    LibraryFilter.VIDEOS -> a.isVideo
                     LibraryFilter.PHONE -> a.source == PhotoSource.PHONE
                     LibraryFilter.SCREENSHOT -> a.source == PhotoSource.SCREENSHOT
                     LibraryFilter.CAMERA -> a.source == PhotoSource.FUJI || a.source == PhotoSource.CANON
@@ -195,6 +197,8 @@ fun LibraryScreen(
             }
             val queryMatch = if (q.isEmpty()) true else {
                 a.stem.lowercase().contains(q) ||
+                    a.ext.lowercase().contains(q) ||
+                    a.mediaKind.lowercase().contains(q) ||
                     (a.cameraModel?.lowercase()?.contains(q) == true) ||
                     (a.recipeFilm?.lowercase()?.contains(q) == true) ||
                     a.monthKey.contains(q) ||
@@ -278,6 +282,7 @@ fun LibraryScreen(
     val counts = remember(assets, trashedAssets) {
         mapOf(
             LibraryFilter.ALL to assets.size,
+            LibraryFilter.VIDEOS to assets.count { it.isVideo },
             LibraryFilter.PHONE to assets.count { it.source == PhotoSource.PHONE },
             LibraryFilter.SCREENSHOT to assets.count { it.source == PhotoSource.SCREENSHOT },
             LibraryFilter.CAMERA to assets.count { it.source == PhotoSource.FUJI || it.source == PhotoSource.CANON },
@@ -491,6 +496,7 @@ fun LibraryScreen(
                 LibraryFilter.entries.forEach { filter ->
                     val filterIcon = when (filter) {
                         LibraryFilter.ALL -> Icons.Rounded.PhotoLibrary
+                        LibraryFilter.VIDEOS -> Icons.Rounded.Videocam
                         LibraryFilter.PHONE -> Icons.Rounded.Smartphone
                         LibraryFilter.SCREENSHOT -> Icons.Rounded.Screenshot
                         LibraryFilter.CAMERA -> Icons.Rounded.PhotoCamera

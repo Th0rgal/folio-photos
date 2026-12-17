@@ -8,7 +8,11 @@ use thiserror::Error;
 
 use crate::crdt::{CropRect, EditRecipe, Hlc, SyncOp};
 use crate::exif::{ExifMetadata, FujiRecipe};
-use crate::identity::PhotoSource;
+use crate::identity::{PhotoSource, is_supported_video_ext, media_kind_for_ext};
+
+fn default_media_kind() -> String {
+    "photo".to_string()
+}
 
 #[derive(Debug, Error)]
 pub enum CatalogError {
@@ -25,6 +29,10 @@ pub struct AssetRecord {
     pub sha256: String,
     pub stem: String,
     pub ext: String,
+    #[serde(default = "default_media_kind")]
+    pub media_kind: String,
+    #[serde(default)]
+    pub duration_ms: u64,
     pub source: PhotoSource,
     pub b2_original_key: String,
     pub local_path: Option<String>,
@@ -62,9 +70,17 @@ pub struct AssetRecord {
     pub pinned_local_path: Option<String>,
 }
 
+impl AssetRecord {
+    pub fn is_video(&self) -> bool {
+        self.media_kind.eq_ignore_ascii_case("video") || is_supported_video_ext(&self.ext)
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CatalogFilter {
     pub source: Option<PhotoSource>,
+    #[serde(default)]
+    pub media_kind: Option<String>,
     pub favorites_only: bool,
     pub tag: Option<String>,
     pub recipe_film: Option<String>,
@@ -78,6 +94,8 @@ pub struct CatalogFilter {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CatalogStats {
     pub total_assets: u64,
+    #[serde(default)]
+    pub videos: u64,
     pub archived_b2: u64,
     pub favorites: u64,
     pub pinned_favorites: u64,
@@ -220,9 +238,22 @@ impl Catalog {
                value TEXT NOT NULL
              );",
         )?;
-        // Additive migrations for existing catalogs created before GPS columns were added.
+        // Additive migrations for existing catalogs created before GPS / video columns were added.
         let _ = conn.execute("ALTER TABLE assets ADD COLUMN gps_lat REAL", []);
         let _ = conn.execute("ALTER TABLE assets ADD COLUMN gps_lon REAL", []);
+        let _ = conn.execute(
+            "ALTER TABLE assets ADD COLUMN media_kind TEXT NOT NULL DEFAULT 'photo'",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE assets ADD COLUMN duration_ms INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute(
+            "UPDATE assets SET media_kind = 'video'
+             WHERE media_kind = 'photo' AND LOWER(ext) IN ('mp4','mov','m4v','webm','mkv','avi','3gp','mts')",
+            [],
+        );
         let cat = Self { conn };
         cat.reclassify_legacy_sources()?;
         Ok(cat)
@@ -339,15 +370,20 @@ impl Catalog {
             .as_ref()
             .map(serde_json::to_string)
             .transpose()?;
+        let resolved_kind = if a.media_kind.eq_ignore_ascii_case("video") || is_supported_video_ext(&a.ext) {
+            "video"
+        } else {
+            media_kind_for_ext(&a.ext)
+        };
         self.conn.execute(
             "INSERT INTO assets (
                sha256, stem, ext, source, b2_original_key, local_path, size_bytes,
                width, height, captured_at, month_key, camera_make, camera_model,
                focal_length_mm, aperture, shutter, iso, gps_lat, gps_lon, recipe_film, recipe_json,
-               stack_id, has_raw_pair, tier0_ready, tier1_ready, archived_b2
+               stack_id, has_raw_pair, tier0_ready, tier1_ready, archived_b2, media_kind, duration_ms
              ) VALUES (
                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13,
-               ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26
+               ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28
              )
              ON CONFLICT(sha256) DO UPDATE SET
                source = CASE
@@ -375,7 +411,9 @@ impl Catalog {
                has_raw_pair = MAX(assets.has_raw_pair, excluded.has_raw_pair),
                tier0_ready = MAX(assets.tier0_ready, excluded.tier0_ready),
                tier1_ready = MAX(assets.tier1_ready, excluded.tier1_ready),
-               archived_b2 = MAX(assets.archived_b2, excluded.archived_b2)",
+               archived_b2 = MAX(assets.archived_b2, excluded.archived_b2),
+               media_kind = excluded.media_kind,
+               duration_ms = CASE WHEN excluded.duration_ms > 0 THEN excluded.duration_ms ELSE assets.duration_ms END",
             params![
                 a.sha256,
                 a.stem,
@@ -403,6 +441,8 @@ impl Catalog {
                 a.tier0_ready as i64,
                 a.tier1_ready as i64,
                 a.archived_b2 as i64,
+                resolved_kind,
+                a.duration_ms as i64,
             ],
         )?;
         Ok(())
@@ -652,6 +692,20 @@ impl Catalog {
         Ok(())
     }
 
+    pub fn update_asset_duration(
+        &self,
+        sha256: &str,
+        duration_ms: u64,
+    ) -> Result<(), CatalogError> {
+        if duration_ms > 0 {
+            self.conn.execute(
+                "UPDATE assets SET duration_ms = ?2, media_kind = 'video' WHERE sha256 = ?1",
+                params![sha256, duration_ms as i64],
+            )?;
+        }
+        Ok(())
+    }
+
     pub fn list_assets(&self, filter: &CatalogFilter) -> Result<Vec<AssetRecord>, CatalogError> {
         let mut sql = String::from(ASSET_SELECT_SQL);
         let mut clauses: Vec<String> = Vec::new();
@@ -663,6 +717,14 @@ impl Catalog {
         if let Some(src) = filter.source {
             bind_vals.push(rusqlite::types::Value::Text(src.as_str().to_string()));
             clauses.push(format!("a.source = ?{}", bind_vals.len()));
+        }
+        if let Some(kind) = &filter.media_kind {
+            let k = kind.trim().to_ascii_lowercase();
+            if k == "video" || k == "videos" {
+                clauses.push("a.media_kind = 'video'".into());
+            } else if k == "photo" || k == "photos" {
+                clauses.push("a.media_kind = 'photo'".into());
+            }
         }
         if filter.favorites_only {
             clauses.push("COALESCE(e.favorite, 0) = 1".into());
@@ -689,7 +751,7 @@ impl Catalog {
                 bind_vals.push(rusqlite::types::Value::Text(pat));
                 let idx = bind_vals.len();
                 clauses.push(format!(
-                    "(LOWER(a.stem) LIKE ?{idx} OR LOWER(COALESCE(a.camera_model,'')) LIKE ?{idx} OR LOWER(COALESCE(a.recipe_film,'')) LIKE ?{idx} OR LOWER(COALESCE(e.tags_json,'')) LIKE ?{idx} OR LOWER(COALESCE(e.caption,'')) LIKE ?{idx} OR a.month_key LIKE ?{idx})"
+                    "(LOWER(a.stem) LIKE ?{idx} OR LOWER(a.ext) LIKE ?{idx} OR LOWER(a.media_kind) LIKE ?{idx} OR LOWER(COALESCE(a.camera_model,'')) LIKE ?{idx} OR LOWER(COALESCE(a.recipe_film,'')) LIKE ?{idx} OR LOWER(COALESCE(e.tags_json,'')) LIKE ?{idx} OR LOWER(COALESCE(e.caption,'')) LIKE ?{idx} OR a.month_key LIKE ?{idx})"
                 ));
             }
         }
@@ -812,6 +874,11 @@ impl Catalog {
         let total_assets: i64 =
             self.conn
                 .query_row("SELECT COUNT(*) FROM assets", [], |r| r.get(0))?;
+        let videos: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM assets a LEFT JOIN asset_edits e ON e.asset_sha = a.sha256 WHERE a.media_kind = 'video' AND COALESCE(e.hidden, 0) = 0",
+            [],
+            |r| r.get(0),
+        )?;
         let archived_b2: i64 = self.conn.query_row(
             "SELECT COUNT(*) FROM assets WHERE archived_b2 = 1",
             [],
@@ -837,6 +904,7 @@ impl Catalog {
             })?;
         Ok(CatalogStats {
             total_assets: total_assets as u64,
+            videos: videos as u64,
             archived_b2: archived_b2 as u64,
             favorites: favorites as u64,
             pinned_favorites: pinned_favorites as u64,
@@ -953,23 +1021,32 @@ SELECT
   COALESCE(e.favorite, 0), COALESCE(e.rotate_cw, 0), e.crop_json,
   COALESCE(e.hidden, 0), COALESCE(e.pin_original, 0), e.caption,
   COALESCE(e.tags_json, '[]'), COALESCE(e.albums_json, '[]'),
-  v.local_path, a.gps_lat, a.gps_lon
+  v.local_path, a.gps_lat, a.gps_lon, a.media_kind, a.duration_ms
 FROM assets a
 LEFT JOIN asset_edits e ON e.asset_sha = a.sha256
 LEFT JOIN favorites_vault v ON v.asset_sha = a.sha256
 ";
 
 fn map_asset_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AssetRecord> {
+    let ext: String = r.get(2)?;
     let source_str: String = r.get(3)?;
     let recipe_json: Option<String> = r.get(18)?;
     let crop_json: Option<String> = r.get(26)?;
     let tags_json: String = r.get(30)?;
     let albums_json: String = r.get(31)?;
+    let raw_kind: Option<String> = r.get(35)?;
+    let media_kind = match raw_kind {
+        Some(k) if k.eq_ignore_ascii_case("video") || is_supported_video_ext(&ext) => "video".to_string(),
+        _ => media_kind_for_ext(&ext).to_string(),
+    };
+    let duration_ms = r.get::<_, Option<i64>>(36)?.unwrap_or(0).max(0) as u64;
 
     Ok(AssetRecord {
         sha256: r.get(0)?,
         stem: r.get(1)?,
-        ext: r.get(2)?,
+        ext,
+        media_kind,
+        duration_ms,
         source: PhotoSource::from_str_loose(&source_str),
         b2_original_key: r.get(4)?,
         local_path: r.get(5)?,
@@ -1015,6 +1092,8 @@ mod tests {
             sha256: sha.into(),
             stem: stem.into(),
             ext: "jpg".into(),
+            media_kind: "photo".into(),
+            duration_ms: 0,
             source: src,
             b2_original_key: format!("pictures/fuji/{stem}.JPG"),
             local_path: None,

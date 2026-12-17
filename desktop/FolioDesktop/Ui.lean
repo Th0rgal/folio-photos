@@ -40,11 +40,15 @@ open LeanUI.Kit.Shaper
 -- Stable EntityIds for interactive controls
 -- =============================================================================
 
+-- LeanUI reserved native text-input entity for search / CommandPalette IME & caret focus
+def widSearchInput : EntityId := 701
+
 -- Navigation & Sidebar (`SidebarTree` rows)
 def idNavAll : EntityId := 10
 def idNavFavorites : EntityId := 11
 def idNavRecentEdits : EntityId := 12
 def idNavSync : EntityId := 13
+def idNavVideos : EntityId := 14
 
 -- Source filters (both topbar segmented tabs & sidebar rows)
 def idSrcAll : EntityId := 20
@@ -93,6 +97,11 @@ def idViewerZoomOut : EntityId := 70
 def idViewerZoomReset : EntityId := 71
 def idViewerZoomIn : EntityId := 72
 def idViewerInfoCard : EntityId := 73
+def idVideoPlayPause : EntityId := 74
+def idVideoCenterPlay : EntityId := 75
+def idVideoMute : EntityId := 76
+def idVideoScrubBar : EntityId := 77
+def idVideoExternal : EntityId := 78
 
 -- Crop overlay preset bar
 def idCropFree : EntityId := 80
@@ -136,56 +145,70 @@ def quickTagChoices : List String :=
 /-- Catalog of `LeanUI.Kit.CommandPalette` actions & quick jumps. -/
 def buildPaletteCatalog (st : FolioState) : Array PaletteItem := Id.run do
   let mut items : Array PaletteItem := #[
-    { id := "nav:all", title := "All Photos", subtitle := "Browse full timeline grouped by month", icon := "grid", shortcut := "1" },
+    { id := "nav:all", title := "All Photos & Videos", subtitle := "Browse full timeline grouped by month", icon := "grid", shortcut := "1" },
     { id := "nav:fav", title := "Favorites & Offline Vault", subtitle := "Pinned high-resolution favorites", icon := "heart", shortcut := "2" },
-    { id := "nav:edits", title := "Recent Edits", subtitle := "Photos with crop or 90° rotation", icon := "sliders", shortcut := "3" },
-    { id := "nav:sync", title := "Backblaze B2 & Hub Sync", subtitle := "CRDT op-log, vault stats & cache", icon := "cloud", shortcut := "4" },
+    { id := "nav:videos", title := "Videos", subtitle := "Filter timeline to video clips with native playback", icon := "play", shortcut := "3" },
+    { id := "nav:edits", title := "Recent Edits", subtitle := "Photos with crop or 90° rotation", icon := "sliders", shortcut := "4" },
+    { id := "nav:sync", title := "Backblaze B2 & Hub Sync", subtitle := "CRDT op-log, vault stats & cache", icon := "cloud", shortcut := "5" },
     { id := "cmd:focus", title := "Toggle Focus Mode (Hide Sidebar)", subtitle := "Resizable 220px frosted sidebar", icon := "sidebar", shortcut := "⌘B" },
     { id := "cmd:theme", title := "Toggle Dark / Light Appearance", subtitle := "Syncs live with XDG Desktop Portal", icon := if st.theme.isDark then "sun" else "moon", shortcut := "T" },
-    { id := "cmd:selectAll", title := "Select All Visible Photos", subtitle := "Batch Favorite, Tag, Export, or Trash", icon := "check", shortcut := "⌘A" },
-    { id := "src:fuji", title := "Filter Source: Fujifilm", subtitle := "X-series RAF + MakerNote recipes", icon := "camera", shortcut := "F" },
-    { id := "src:canon", title := "Filter Source: Canon", subtitle := "EOS / RF library frames", icon := "camera" },
-    { id := "src:phone", title := "Filter Source: Phone", subtitle := "Android / Razr synced captures", icon := "phone" },
-    { id := "src:local", title := "Filter Source: Local", subtitle := "Imported desktop screenshots & exports", icon := "photo" },
+    { id := "cmd:selectAll", title := "Select All Visible Items", subtitle := "Batch Favorite, Tag, Export, or Trash", icon := "check", shortcut := "⌘A" },
+    { id := "src:fuji", title := "Filter Source: Fujifilm", subtitle := "X-series RAF, MOV + MakerNote recipes", icon := "camera", shortcut := "F" },
+    { id := "src:canon", title := "Filter Source: Canon", subtitle := "EOS / RF library frames & clips", icon := "camera" },
+    { id := "src:phone", title := "Filter Source: Phone", subtitle := "Android / Razr synced photos & videos", icon := "phone" },
+    { id := "src:local", title := "Filter Source: Local", subtitle := "Imported desktop screenshots & recordings", icon := "photo" },
     { id := "cmd:clear", title := "Clear Active Filters & Selection", subtitle := "Return to full unfiltered library", icon := "close", shortcut := "Esc" },
     { id := "cmd:sync", title := "Sync Now with Hub & Backblaze B2", subtitle := st.b2Remote, icon := "refresh", shortcut := "R" }
   ]
-  for t in (visibleTiles st).take 12 do
+  for t in (visibleTiles st).take 16 do
+    let vidBadge := if t.isVideo then s!"Video ({formatDurationMs t.durationMs}) · " else ""
+    let metaTail := if !t.recipeFilm.isEmpty then t.recipeFilm else t.monthKey
+    let camPart := if t.cameraModel.isEmpty then t.source else t.cameraModel
     items := items.push {
       id := s!"open:{t.sha256}"
       title := t.stem
-      subtitle := s!"{t.cameraModel} · {if t.recipeFilm.isEmpty then t.monthKey else t.recipeFilm}"
-      icon := if t.favorite then "heart" else "photo"
-      keywords := String.intercalate " " t.tags
+      subtitle := s!"{vidBadge}{camPart} · {metaTail}"
+      icon := if t.isVideo then "play" else if t.favorite then "heart" else "photo"
+      keywords := s!"{if t.isVideo then "video " else "photo "}{t.ext} {String.intercalate " " t.tags}"
     }
   return items
 
-/-- Build the theme-adaptive 2-level `LeanUI.Kit.ContextMenu` for one or `N` selected photos. -/
-def buildLibraryContextMenu (st : FolioState) (x y : Int) : LeanUI.Kit.ContextMenu.ContextMenuState :=
-  let selShas := st.selection.selected
+/-- Build the theme-adaptive 2-level `LeanUI.Kit.ContextMenu` for one or `N` selected photos/videos. -/
+def buildLibraryContextMenu (st : FolioState) (x y : Int) : LeanUI.Kit.ContextMenu.ContextMenuState := Id.run do
+  let selShas :=
+    if !st.selection.selected.isEmpty then st.selection.selected
+    else match st.viewerSha with | some v => [v] | none => []
   let count := max 1 selShas.length
   let suffix := if count > 1 then s!" ({count})" else ""
-  let allFav := !selShas.isEmpty && selShas.all fun sha =>
-    (findTileBySha st.tiles sha).map (·.favorite) |>.getD false
+  let selTiles := selShas.filterMap (findTileBySha st.tiles)
+  let allVideos := !selTiles.isEmpty && selTiles.all (·.isVideo)
+  let anyVideo := selTiles.any (·.isVideo)
+  let allFav := !selTiles.isEmpty && selTiles.all (·.favorite)
   let tagChildren : Array MenuItem :=
     (quickTagChoices.map fun tg =>
       MenuItem.action s!"tag:{tg}" s!"#{tg}" "tag").toArray
-  { x := x
-    y := y
-    items := #[
-      MenuItem.action "ctx:open" (if count > 1 then "Open Primary Photo" else "Open Photo") "expand" "↵",
-      MenuItem.action "ctx:folder" "Open in Folder" "folder",
-      MenuItem.separator,
-      MenuItem.action "ctx:fav" ((if allFav then "Unfavorite" else "Favorite") ++ suffix) "heart" "F",
-      MenuItem.folderSubmenu "ctx:tagMenu" ("Add Tag" ++ suffix) tagChildren "tag",
-      MenuItem.action "ctx:rotate" ("Rotate 90°" ++ suffix) "refresh" "R",
-      MenuItem.separator,
-      MenuItem.action "ctx:export" ("Export / Save As" ++ suffix ++ "…") "download" "⌘E",
-      MenuItem.action "ctx:copy" "Copy Edited JPEG" "copy" "⌘C",
-      MenuItem.action "ctx:path" "Copy File Path" "note",
-      MenuItem.separator,
-      MenuItem.action "ctx:trash" ("Move" ++ suffix ++ " to Trash") "trash" "⌫" (danger := true)
-    ] }
+  let openLbl :=
+    if count > 1 then "Open Primary Item"
+    else if allVideos then "Play Video"
+    else "Open Photo"
+  let mut menuItems : Array MenuItem := #[
+    MenuItem.action "ctx:open" openLbl (if allVideos then "play" else "expand") "↵"
+  ]
+  if count == 1 && allVideos then
+    menuItems := menuItems.push (MenuItem.action "ctx:extplayer" "Open in Video Player" "play")
+  menuItems := menuItems.push (MenuItem.action "ctx:folder" "Open in Folder" "folder")
+  menuItems := menuItems.push MenuItem.separator
+  menuItems := menuItems.push (MenuItem.action "ctx:fav" ((if allFav then "Unfavorite" else "Favorite") ++ suffix) "heart" "F")
+  menuItems := menuItems.push (MenuItem.folderSubmenu "ctx:tagMenu" ("Add Tag" ++ suffix) tagChildren "tag")
+  if !allVideos then
+    menuItems := menuItems.push (MenuItem.action "ctx:rotate" ("Rotate 90°" ++ suffix) "refresh" "R")
+  menuItems := menuItems.push MenuItem.separator
+  menuItems := menuItems.push (MenuItem.action "ctx:export" ("Export / Save As" ++ suffix ++ "…") "download" "⌘E")
+  menuItems := menuItems.push (MenuItem.action "ctx:copy" (if anyVideo then "Copy Poster JPEG" else "Copy Edited JPEG") "copy" "⌘C")
+  menuItems := menuItems.push (MenuItem.action "ctx:path" "Copy File Path" "note")
+  menuItems := menuItems.push MenuItem.separator
+  menuItems := menuItems.push (MenuItem.action "ctx:trash" ("Move" ++ suffix ++ " to Trash") "trash" "⌫" (danger := true))
+  return { x := x, y := y, items := menuItems }
 
 private def sourceIconName : SourceFilter → String
   | .all        => "grid"
@@ -208,6 +231,160 @@ def kitFontsOf {σ : Type} (rt : Runtime.RuntimeState σ) (extra : ExtraFonts) :
     serif := extra.serif
     mono := rt.monoFont }
 
+/-- Composite Slot-0 Lightbox `RasterImage` packing both the full-resolution viewer frame
+at `(0, 0, mainW, mainH)` and up to 9 padded filmstrip neighbor thumbnails at `y >= mainH + 4`
+so `LeanUI.Vulkan`'s single-slot `ImageStore[0]` renders both the stage and the filmstrip simultaneously. -/
+structure LightboxComposite where
+  viewerSha : String := ""
+  mainW : Nat := 0
+  mainH : Nat := 0
+  mainGen : Nat := 0
+  thumbsGen : Nat := 0
+  filmstripKeys : Array String := #[]
+  filmstripRects : Array (Option Rect) := #[]
+  image : RasterImage := default
+  deriving Inhabited
+
+/-- Build or reuse a cached `LightboxComposite` for the active Lightbox item and its 9-slot filmstrip window. -/
+def buildLightboxComposite (prev : Option LightboxComposite) (st : FolioState)
+    (bank : TwoTierImageBank) (viewerTexKey : Option String) (genBump : Nat := 1) :
+    Option LightboxComposite := Id.run do
+  let some sha := st.viewerSha | return none
+  let curTile := findTileBySha st.tiles sha
+  let activeKey : Option String :=
+    viewerTexKey.orElse (fun _ => curTile.map (·.thumbPath) |>.filter (!·.isEmpty))
+  let mainImg? : Option RasterImage :=
+    activeKey.bind (fun k => (bank.viewers.peekImage? k).orElse (fun _ => bank.thumbs.peekImage? k))
+  let visArr := (visibleTiles st).toArray
+  let curIdxOpt := visArr.findIdx? (·.sha256 == sha)
+  let (startIdx, count) := match curIdxOpt with
+    | some ci => computeFilmstripWindow visArr.size ci
+    | none => (0, 0)
+  let mut fKeys : Array String := Array.mkEmpty count
+  for k in [0:count] do
+    if let some ft := visArr[startIdx + k]? then
+      let fk := if !ft.thumbPath.isEmpty then ft.thumbPath else ft.sha256
+      fKeys := fKeys.push fk
+  let (mainW, mainH, mainGen) := match mainImg? with
+    | some im => if im.hasPixels then (im.width, im.height, im.generation) else (0, 0, 0)
+    | none => (0, 0, 0)
+  let thumbsGen := bank.thumbs.nextGeneration
+
+  if let some p := prev then
+    if p.viewerSha == sha && p.mainW == mainW && p.mainH == mainH &&
+       p.mainGen == mainGen && p.thumbsGen == thumbsGen && p.filmstripKeys == fKeys then
+      return some p
+
+  if count <= 1 then
+    match mainImg? with
+    | some im =>
+      if im.hasPixels then
+        let gen := 0x100000 + im.generation * 31 + genBump
+        return some {
+          viewerSha := sha, mainW := im.width, mainH := im.height,
+          mainGen := im.generation, thumbsGen := thumbsGen,
+          filmstripKeys := fKeys, filmstripRects := #[],
+          image := { im with generation := gen }
+        }
+      else return none
+    | none => return none
+
+  let cellW : Nat := 96
+  let cellH : Nat := 68
+  let pad : Nat := 2
+  let maxInnerW : Nat := cellW - 2 * pad
+  let maxInnerH : Nat := cellH - 2 * pad
+  let stripW : Nat := count * cellW
+  let atlasW : Nat := max (max 1 mainW) stripW
+  let stripY : Nat := if mainW > 0 && mainH > 0 then mainH + 4 else 0
+  let atlasH : Nat := stripY + cellH
+
+  let mut rgba : ByteArray :=
+    if mainW > 0 && mainH > 0 && atlasW == mainW then
+      match mainImg? with
+      | some im =>
+        let mainBytes := mainW * mainH * 4
+        let topSlice := im.rgba.extract 0 mainBytes
+        let tailZeros := ByteArray.mk (Array.replicate ((atlasH - mainH) * atlasW * 4) 0)
+        topSlice ++ tailZeros
+      | none => ByteArray.mk (Array.replicate (atlasW * atlasH * 4) 0)
+    else
+      let base := ByteArray.mk (Array.replicate (atlasW * atlasH * 4) 0)
+      if mainW > 0 && mainH > 0 then
+        match mainImg? with
+        | some im =>
+          Id.run do
+            let mut b := base
+            let rowBytes := mainW * 4
+            for y in [0:mainH] do
+              let sOff := y * rowBytes
+              let dOff := y * atlasW * 4
+              if sOff + rowBytes <= im.rgba.size && dOff + rowBytes <= b.size then
+                b := im.rgba.copySlice sOff b dOff rowBytes
+            return b
+        | none => base
+      else base
+
+  let mut fRects : Array (Option Rect) := Array.mkEmpty count
+  let mut anyThumb := false
+  for k in [0:count] do
+    let fk := fKeys[k]!
+    match bank.thumbs.peekImage? fk with
+    | none => fRects := fRects.push none
+    | some src =>
+      if !src.hasPixels then
+        fRects := fRects.push none
+      else
+        anyThumb := true
+        let (dw, dh) : Nat × Nat :=
+          if src.width * maxInnerH >= src.height * maxInnerW then
+            (maxInnerW, max 1 ((src.height * maxInnerW) / max 1 src.width))
+          else
+            (max 1 ((src.width * maxInnerH) / max 1 src.height), maxInnerH)
+        let ox := k * cellW + pad
+        let oy := stripY + pad
+        for dy in [0:dh] do
+          let sy := min (src.height - 1) (((2 * dy + 1) * src.height) / (2 * dh))
+          let dstRowOff := ((oy + dy) * atlasW + ox) * 4
+          let srcRowOff := (sy * src.width) * 4
+          for dx in [0:dw] do
+            let sx := min (src.width - 1) (((2 * dx + 1) * src.width) / (2 * dw))
+            let sIdx := srcRowOff + sx * 4
+            let dIdx := dstRowOff + dx * 4
+            if sIdx + 4 <= src.rgba.size && dIdx + 4 <= rgba.size then
+              rgba := rgba.set! dIdx (src.rgba.get! sIdx)
+              rgba := rgba.set! (dIdx + 1) (src.rgba.get! (sIdx + 1))
+              rgba := rgba.set! (dIdx + 2) (src.rgba.get! (sIdx + 2))
+              rgba := rgba.set! (dIdx + 3) (src.rgba.get! (sIdx + 3))
+        fRects := fRects.push (some ⟨(ox : Int), (oy : Int), (dw : Int), (dh : Int)⟩)
+
+  if mainW == 0 && !anyThumb then
+    return none
+
+  let compGen := 0x300000 + mainGen * 97 + thumbsGen * 13 + genBump
+  return some {
+    viewerSha := sha
+    mainW := mainW
+    mainH := mainH
+    mainGen := mainGen
+    thumbsGen := thumbsGen
+    filmstripKeys := fKeys
+    filmstripRects := fRects
+    image := { width := atlasW, height := atlasH, rgba := rgba, generation := compGen }
+  }
+
+/-- Shared logical coordinates `(x, y, w, h)` of the interactive video scrub timeline track in Lightbox. -/
+def videoScrubTrackLogical (stageW vh : Int) (hasFilmstrip : Bool) : Rect :=
+  let dockY := vh - 44 - 18
+  let baseAbove := if hasFilmstrip then dockY - 44 - 8 else dockY
+  let barW : Int := min 436 (stageW - 40)
+  let barH : Int := 38
+  let barX := (stageW - barW) / 2
+  let barY := baseAbove - barH - 8
+  let trackX := barX + 46
+  let trackW := max 80 (barW - 186)
+  { x := trackX, y := barY + 9, w := trackW, h := 20 }
+
 /-- Output of `buildFrame`: frame view, scroll regions, and exact SHA lookup arrays for grid & filmstrip hits. -/
 structure BuildFrameResult where
   view : Runtime.FrameView
@@ -227,12 +404,20 @@ private structure Builder where
   hits : Array (EntityId × Rect) := #[]
   focus : Array EntityId := #[]
 
-private def px (sc : Nat) (n : Int) : Int := (n * (sc : Int)) / (scaleDen : Int)
-private def pxN (sc : Nat) (n : Nat) : Nat := (n * sc) / scaleDen
+private def px (sc : Nat) (n : Int) : Int :=
+  let num := n * (sc : Int)
+  if num >= 0 then (num + (scaleDen : Int) / 2) / (scaleDen : Int)
+  else -(((-num) + (scaleDen : Int) / 2) / (scaleDen : Int))
+
+private def pxN (sc : Nat) (n : Nat) : Nat := (n * sc + scaleDen / 2) / scaleDen
 private def sub (n : Int) : Int := n * (subPerPx : Int)
 
 private def devRect (sc : Nat) (x y w h : Int) : Rect :=
-  { x := px sc x, y := px sc y, w := px sc w, h := px sc h }
+  let x0 := px sc x
+  let y0 := px sc y
+  let x1 := px sc (x + w)
+  let y1 := px sc (y + h)
+  { x := x0, y := y0, w := max 0 (x1 - x0), h := max 0 (y1 - y0) }
 
 private def subRect (x y w h : Int) : Rect :=
   { x := sub x, y := sub y, w := sub w, h := sub h }
@@ -379,16 +564,19 @@ private def activeSidebarRowId (st : FolioState) : String :=
   else if st.sourceFilter != .all then s!"src:{st.sourceFilter.toRpcString}"
   else match st.navSection with
     | .favorites => "nav:favorites"
+    | .videos => "nav:videos"
     | .recentEdits => "nav:edits"
     | _ => "nav:all"
 
 private def buildFolioSidebarRows (st : FolioState) : Array SidebarRow := Id.run do
   let totalCount := max st.stats.totalAssets st.tiles.length
   let favCount := max st.stats.favorites (st.tiles.filter (·.favorite)).length
+  let vidCount := max st.stats.videos (st.tiles.filter (·.isVideo)).length
   let editCount := (st.tiles.filter (·.hasEdits)).length
   let mut rows : Array SidebarRow := #[
     { widgetId := idNavAll, id := "nav:all", kind := .nav, title := "All Photos", icon := "grid", badge := some totalCount },
     { widgetId := idNavFavorites, id := "nav:favorites", kind := .nav, title := "Favorites", icon := "heart", badge := some favCount },
+    { widgetId := idNavVideos, id := "nav:videos", kind := .nav, title := "Videos", icon := "play", badge := if vidCount > 0 then some vidCount else none },
     { widgetId := idNavRecentEdits, id := "nav:edits", kind := .nav, title := "Recent Edits", icon := "sliders", badge := if editCount > 0 then some editCount else none },
     { widgetId := 9001, id := "sec:sources", kind := .sectionHeader, title := "SOURCES" }
   ]
@@ -471,13 +659,24 @@ private def buildFolioStageTopbar (theme : LeanUI.Theme) (st : FolioState)
     match st.navSection with
     | .allPhotos => "All Photos"
     | .favorites => "Favorites"
+    | .videos => "Videos"
     | .recentEdits => "Recent Edits"
     | .tags => if st.activeTag.isEmpty then "Tags" else s!"#{st.activeTag}"
     | .recipes => if st.activeRecipe.isEmpty then "Recipes" else st.activeRecipe
     | .sync => "B2 Vault"
+  let visList := visibleTiles st
+  let visVidCount := (visList.filter (·.isVideo)).length
+  let visPhotoCount := visList.length - visVidCount
   let subStr :=
     if selCount > 0 then s!"{selCount} selected"
-    else s!"{(visibleTiles st).length} photos"
+    else if st.navSection == .videos then
+      if visVidCount == 1 then "1 video" else s!"{visVidCount} videos"
+    else if visVidCount > 0 && visPhotoCount > 0 then
+      s!"{visPhotoCount} photos · {visVidCount} videos"
+    else if visVidCount > 0 then
+      if visVidCount == 1 then "1 video" else s!"{visVidCount} videos"
+    else
+      if visList.length == 1 then "1 photo" else s!"{visList.length} photos"
   let centerNodes : List WidgetNode :=
     if stageW >= 720 && st.navSection != .sync then
       [buildSegmentedTabs theme tabs st.sourceFilter.toRpcString hovered]
@@ -508,7 +707,8 @@ private def buildFolioStageTopbar (theme : LeanUI.Theme) (st : FolioState)
 def buildFrame (rt : Runtime.RuntimeState FolioState) (fonts : ExtraFonts)
     (bank : TwoTierImageBank)
     (viewerTexKey : Option String := none)
-    (spinnerPhase : Nat := 0) : IO BuildFrameResult := do
+    (spinnerPhase : Nat := 0)
+    (lightboxComp : Option LightboxComposite := none) : IO BuildFrameResult := do
   let st := rt.app
   let pal := palette st.theme
   let sc := rt.wayland.scale120
@@ -516,6 +716,7 @@ def buildFrame (rt : Runtime.RuntimeState FolioState) (fonts : ExtraFonts)
   let vw : Int := max 360 ((bw : Int) * (scaleDen : Int) / max 1 (sc : Int))
   let vh : Int := max 240 ((bh : Int) * (scaleDen : Int) / max 1 (sc : Int))
   let hov := rt.hoveredEntity
+  let effFocus : FocusState := if !rt.windowFocused then {} else rt.focus
   let headFont := if fonts.serif.facePtr != 0 then fonts.serif else rt.semiboldFont
   let kFonts := kitFontsOf rt fonts
 
@@ -524,15 +725,13 @@ def buildFrame (rt : Runtime.RuntimeState FolioState) (fonts : ExtraFonts)
   -- ===========================================================================
   if let some sha := st.viewerSha then
     let mut b : Builder := { sc := sc, ac := rt.atlas }
+    let mut missingThumbShas : Array String := #[]
     let curTile := findTileBySha st.tiles sha
+    let curIsVideo := curTile.map (·.isVideo) |>.getD false
     let visForViewer := visibleTiles st
     let visArrV := visForViewer.toArray
-    let curIdxOpt : Option Nat :=
-      let rec findI (xs : List PhotoTile) (i : Nat) : Option Nat :=
-        match xs with
-        | [] => none
-        | x :: rest => if x.sha256 == sha then some i else findI rest (i + 1)
-      findI visForViewer 0
+    let curIdxOpt : Option Nat := visArrV.findIdx? (·.sha256 == sha)
+    let comp? := lightboxComp.orElse (fun _ => buildLightboxComposite none st bank viewerTexKey 1)
 
     let drBg := pal.darkroom -- 0x0B0B0CFF
     let drBtnBg : Color := 0x1D1D20FF
@@ -547,14 +746,18 @@ def buildFrame (rt : Runtime.RuntimeState FolioState) (fonts : ExtraFonts)
 
     let activeKey : Option String :=
       viewerTexKey.orElse (fun _ => curTile.map (·.thumbPath) |>.filter (!·.isEmpty))
-    let slot0Img? : Option RasterImage :=
+    let mainImg? : Option RasterImage :=
       activeKey.bind (fun k => (bank.viewers.peekImage? k).orElse (fun _ => bank.thumbs.peekImage? k))
-      |>.orElse (fun _ => rt.vulkan.images[0]?)
 
     let (natW, natH) : Nat × Nat :=
-      match slot0Img? with
-      | some im => if im.width > 1 && im.height > 1 then (im.width, im.height) else (curTile.map (·.effectiveDims) |>.getD (3, 2))
-      | none => curTile.map (·.effectiveDims) |>.getD (3, 2)
+      match comp? with
+      | some c =>
+        if c.mainW > 1 && c.mainH > 1 then (c.mainW, c.mainH)
+        else (curTile.map (·.effectiveDims) |>.getD (3, 2))
+      | none =>
+        match mainImg? with
+        | some im => if im.width > 1 && im.height > 1 then (im.width, im.height) else (curTile.map (·.effectiveDims) |>.getD (3, 2))
+        | none => curTile.map (·.effectiveDims) |>.getD (3, 2)
 
     let g := computeLightboxGeom vw vh st.inspectorOpen st.cropActive natW natH
       st.viewerZoomPct st.viewerPanX st.viewerPanY
@@ -565,18 +768,22 @@ def buildFrame (rt : Runtime.RuntimeState FolioState) (fonts : ExtraFonts)
     let imgY := g.imgY
 
     b := { b with prims := b.prims.push (.clipPush (devRect sc 0 0 stageW vh)) }
-    match slot0Img? with
-    | some im =>
-      if im.hasPixels then
-        let vGen := im.generation + 0x100000
-        b := { b with prims := b.prims.push (.image 0 ⟨0, 0, im.width, im.height⟩ (devRect sc imgX imgY drawW drawH) (pxN sc 4) vGen) }
-        b := pushQuad b imgX imgY drawW drawH 0 4 1 0xFFFFFF18
-      else
-        b := pushQuad b imgX imgY drawW drawH 0x161618FF 4 1 drBorder
-        b ← drawCenteredText b rt.monoFont 12 imgX imgY drawW drawH drMuted "Rendering full-resolution photo…"
-    | none =>
+    let hasMainPixels : Bool :=
+      match comp? with
+      | some c => decide (c.mainW > 0) && decide (c.mainH > 0) && c.image.hasPixels
+      | none => mainImg?.map (fun im => im.hasPixels) |>.getD false
+    if hasMainPixels then
+      let (srcW, srcH, vGen) := match comp? with
+        | some c => (c.mainW, c.mainH, c.image.generation)
+        | none =>
+          let im : RasterImage := mainImg?.getD default
+          (im.width, im.height, im.generation + 0x100000)
+      b := { b with prims := b.prims.push (.image 0 ⟨0, 0, (srcW : Int), (srcH : Int)⟩ (devRect sc imgX imgY drawW drawH) (pxN sc 4) vGen) }
+      b := pushQuad b imgX imgY drawW drawH 0 4 1 0xFFFFFF18
+    else
       b := pushQuad b imgX imgY drawW drawH 0x161618FF 4 1 drBorder
-      b ← drawCenteredText b rt.monoFont 12 imgX imgY drawW drawH drMuted "Rendering full-resolution photo…"
+      let loadingTxt := if curIsVideo then "Loading video frame…" else "Rendering full-resolution photo…"
+      b ← drawCenteredText b rt.monoFont 12 imgX imgY drawW drawH drMuted loadingTxt
 
     if st.cropActive then
       let cb := st.cropBox.clamp
@@ -656,7 +863,11 @@ def buildFrame (rt : Runtime.RuntimeState FolioState) (fonts : ExtraFonts)
           cy := cy + 20
           let isoStr := if t.iso > 0 then s!"ISO {t.iso}" else ""
           let expParts := [t.focalLength, t.aperture, t.shutter, isoStr].filter (!·.isEmpty)
-          let expLine := if expParts.isEmpty then "No exposure data" else String.intercalate "  ·  " expParts
+          let expLine :=
+            if t.isVideo then
+              s!"VIDEO · {t.ext.toUpper} · {formatDurationMs (max st.videoDurationMs t.durationMs)}"
+            else if expParts.isEmpty then "No exposure data"
+            else String.intercalate "  ·  " expParts
           b := pushQuad b innerX (cy - 13) innerW 22 0xFFFFFF0A 6
           b ← drawText b rt.monoFont 10 (innerX + 8) (cy + 1) 0xE6E6E5EE (truncateStr expLine 38) "tnum"
           if let some rec := t.recipe then
@@ -686,7 +897,15 @@ def buildFrame (rt : Runtime.RuntimeState FolioState) (fonts : ExtraFonts)
         b := drawVectorIconButton b idViewerNext (stageW - 16 - 38) navY 38 38 "chevron-right"
               (hov == some idViewerNext) glassBg glassHov glassBorder drFg 16 19 15 true
 
-      if st.cropActive then
+      if curIsVideo && !st.videoPlaying && !st.tagPromptOpen then
+        let cBtnSz : Int := 64
+        let cBtnX := imgX + (drawW - cBtnSz) / 2
+        let cBtnY := imgY + (drawH - cBtnSz) / 2
+        if cBtnX >= 0 && cBtnY >= 56 && cBtnY + cBtnSz <= vh - 120 then
+          b := drawVectorIconButton b idVideoCenterPlay cBtnX cBtnY cBtnSz cBtnSz "play"
+                (hov == some idVideoCenterPlay) 0x131317C8 0x26262EE6 0xFFFFFF44 0xFFFFFFFF 24 32 18 true
+
+      if st.cropActive && !curIsVideo then
         let barW : Int := 488
         let barH : Int := 44
         let barX := (stageW - barW) / 2
@@ -716,15 +935,13 @@ def buildFrame (rt : Runtime.RuntimeState FolioState) (fonts : ExtraFonts)
         let dockX := (stageW - dockW) / 2
         let dockY := vh - dockH - 18
         let btnY := dockY + 5
+        let mut hasFilmstrip := false
 
         if let some curIdx := curIdxOpt then
           if visArrV.size > 1 && stageW >= 420 && vh >= 480 then
-            let halfWin : Nat := 4
-            let startIdx0 : Nat := if curIdx >= halfWin then curIdx - halfWin else 0
-            let endIdx : Nat := min visArrV.size (startIdx0 + 9)
-            let startIdx := if endIdx - startIdx0 < 9 && endIdx >= 9 then endIdx - 9 else startIdx0
-            let count := endIdx - startIdx
+            let (startIdx, count) := computeFilmstripWindow visArrV.size curIdx
             if count > 1 then
+              hasFilmstrip := true
               let thumbW : Int := 38
               let thumbH : Int := 26
               let curW : Int := 46
@@ -747,22 +964,86 @@ def buildFrame (rt : Runtime.RuntimeState FolioState) (fonts : ExtraFonts)
                 let isFHov := hov == some fid
                 if let some ft := visArrV[tidx]? then
                   let fCol : Color := if isCur then 0x343844FF else 0x242428FF
-                  b := pushQuad b fx fy fw fh fCol 4
+                  let dstDev := devRect sc fx fy fw fh
+                  let radDev := pxN sc 4
+                  let ftKey := if !ft.thumbPath.isEmpty then ft.thumbPath else ft.sha256
+                  if !bank.hasThumb ftKey && missingThumbShas.size < 32 then
+                    missingThumbShas := missingThumbShas.push ft.sha256
+                  let cellRect? : Option Rect :=
+                    match comp? with
+                    | some c => (c.filmstripRects[k]?).join
+                    | none => none
+                  match cellRect?, comp? with
+                  | some rCell, some c =>
+                    let localCrop := aspectCropSrc rCell.w.toNat rCell.h.toNat (max 1 dstDev.w.toNat) (max 1 dstDev.h.toNat)
+                    let srcRect : Rect := {
+                      x := rCell.x + localCrop.x
+                      y := rCell.y + localCrop.y
+                      w := localCrop.w
+                      h := localCrop.h
+                    }
+                    b := { b with prims := b.prims.push (.image 0 srcRect dstDev radDev c.image.generation) }
+                    if !isCur && !isFHov then
+                      b := pushQuad b fx fy fw fh 0x0B0B0C30 4
+                  | _, _ =>
+                    b := pushQuad b fx fy fw fh fCol 4
+                  if ft.isVideo then
+                    b := pushQuad b (fx + fw - 12) (fy + fh - 11) 10 9 0x0B0B0CCC 3
+                    b := drawKitIconInBox b "play" (fx + fw - 12) (fy + fh - 11) 10 9 7 0xFFFFFFFF 18
                   if isCur then b := pushQuad b fx fy fw fh 0 4 2 0xFFFFFFFF
                   else if isFHov then b := pushQuad b fx fy fw fh 0 4 1 pal.accent
-                  else b := pushQuad b fx fy fw fh 0 4 1 0xFFFFFF28
+                  else b := pushQuad b fx fy fw fh 0 4 1 0xFFFFFF30
                   b := pushHit b fid fx fy fw fh
                   filmstripHitShas := filmstripHitShas.push ft.sha256
                 fx := fx + fw + gap
 
+        if curIsVideo && stageW >= 380 && vh >= 420 then
+          let scrubHit := videoScrubTrackLogical stageW vh hasFilmstrip
+          let barW : Int := min 436 (stageW - 40)
+          let barH : Int := 38
+          let barX := (stageW - barW) / 2
+          let barY := scrubHit.y - 9
+          let durMs := max 1000 (max st.videoDurationMs (curTile.map (·.durationMs) |>.getD 0))
+          let posMs := min durMs st.videoPosMs
+          b := pushDarkroomGlass b barX barY barW barH glassBg glassBorder 19
+          b := drawVectorIconButton b idVideoPlayPause (barX + 7) (barY + 4) 30 30
+                (if st.videoPlaying then "pause" else "play")
+                (hov == some idVideoPlayPause) (if st.videoPlaying then glassActBg else 0) glassHov
+                0 (if st.videoPlaying then pal.accent else drFg) 14 15 16
+          let trackX := scrubHit.x
+          let trackW := scrubHit.w
+          let trackLineY := barY + 17
+          b := pushQuad b trackX trackLineY trackW 4 0xFFFFFF26 2
+          let fillW : Int := clampInt 0 trackW ((trackW * (posMs : Int)) / (durMs : Int))
+          if fillW > 0 then
+            b := pushQuad b trackX trackLineY fillW 4 pal.accent 2
+          let knobX := clampInt (trackX - 3) (trackX + trackW - 7) (trackX + fillW - 5)
+          b := pushQuad b knobX (barY + 14) 10 10 0xFFFFFFFF 5 1 0x0B0B0C88
+          b := pushHit b idVideoScrubBar trackX (barY + 6) trackW 26
+          let timeTxt := s!"{formatDurationMs posMs} / {formatDurationMs durMs}"
+          b ← drawText b rt.monoFont 10 (trackX + trackW + 10) (barY + 23) drFg timeTxt "tnum"
+          b := drawVectorIconButton b idVideoMute (barX + barW - 36) (barY + 4) 30 30
+                (if st.videoMuted then "minus" else "waveform")
+                (hov == some idVideoMute) (if st.videoMuted then 0x3A1E22B8 else 0) glassHov
+                0 (if st.videoMuted then pal.rose else drFg) 14 15 15
+
         b := pushDarkroomGlass b dockX dockY dockW dockH glassBg glassBorder 22
-        let editHov := hov == some idViewerCrop
-        let editX := dockX + 8
-        let editW : Int := 76
-        if editHov then b := pushQuad b editX btnY editW 34 glassHov 17
-        b := pushHit b idViewerCrop editX btnY editW 34
-        b := drawKitIconInBox b "sliders" (editX + 10) btnY 16 34 15 drFg 14
-        b ← drawText b rt.semiboldFont 12 (editX + 32) (btnY + 21) drFg "Edit"
+        if curIsVideo then
+          let extHov := hov == some idVideoExternal
+          let extX := dockX + 8
+          let extW : Int := 76
+          if extHov then b := pushQuad b extX btnY extW 34 glassHov 17
+          b := pushHit b idVideoExternal extX btnY extW 34
+          b := drawKitIconInBox b "play" (extX + 10) btnY 16 34 14 drFg 15
+          b ← drawText b rt.semiboldFont 12 (extX + 30) (btnY + 21) drFg "Player"
+        else
+          let editHov := hov == some idViewerCrop
+          let editX := dockX + 8
+          let editW : Int := 76
+          if editHov then b := pushQuad b editX btnY editW 34 glassHov 17
+          b := pushHit b idViewerCrop editX btnY editW 34
+          b := drawKitIconInBox b "sliders" (editX + 10) btnY 16 34 15 drFg 14
+          b ← drawText b rt.semiboldFont 12 (editX + 32) (btnY + 21) drFg "Edit"
         b := pushQuad b (dockX + 92) (dockY + 12) 1 20 0xFFFFFF1C 0
 
         let isFav := curTile.map (·.favorite) |>.getD false
@@ -812,18 +1093,33 @@ def buildFrame (rt : Runtime.RuntimeState FolioState) (fonts : ExtraFonts)
         chipX := chipX + cw + 8
         qIdx := qIdx + 1
 
+    let mut outHits : List (EntityId × Rect) := b.hits.toList
+    let mut outFocus : List EntityId := b.focus.toList
     if let some cm := st.kitContextMenu then
       let panels := buildContextMenuPanels darkroomKitTheme cm vw vh
+      let mut menuHits : List (EntityId × Rect) := []
       for (r, pNode) in panels do
-        let (acM, mOut) ← renderPlacedWidget (toTreeShaper kFonts) b.ac sc darkroomKitTheme rt.focus
+        let (acM, mOut) ← renderPlacedWidget (toTreeShaper kFonts) b.ac sc darkroomKitTheme effFocus
           r.x r.y r.w.toNat r.h.toNat pNode
         b := { b with ac := acM, prims := b.prims ++ mOut.prims }
+        menuHits := menuHits ++ mOut.hitRegionsSub
+      outHits := menuHits
+
+    if st.kitPalette.isOpen then
+      let filtered := st.kitPalette.filterItems (buildPaletteCatalog st)
+      let palNode := buildCommandPaletteWidget darkroomKitTheme vw.toNat vh.toNat st.kitPalette filtered
+      let (acP, pOut) ← renderPlacedWidget (toTreeShaper kFonts) b.ac sc darkroomKitTheme effFocus
+        0 0 vw.toNat vh.toNat palNode
+      b := { b with ac := acP, prims := b.prims ++ pOut.prims }
+      outHits := pOut.hitRegionsSub
+      outFocus := [widSearchInput]
 
     return {
-      view := (b.ac, drBg, b.prims, b.hits.toList, b.focus.toList)
+      view := (b.ac, drBg, b.prims, outHits, outFocus)
       scrollRegions := []
       gridHitShas := #[]
       filmstripHitShas := filmstripHitShas
+      missingThumbShas := missingThumbShas
     }
 
   -- ===========================================================================
@@ -940,7 +1236,9 @@ def buildFrame (rt : Runtime.RuntimeState FolioState) (fonts : ExtraFonts)
         if hy + 40 >= bodyY && hy <= bodyY + bodyH + 20 then
           let (bNext, advW) ← drawTextAdv b headFont 20 bodyX (hy + 26) pal.fgStrong hdr.label
           b := bNext
-          let countTxt := if hdr.count == 1 then "1 photo" else s!"{hdr.count} photos"
+          let unitWord := if st.navSection == .videos then (if hdr.count == 1 then "video" else "videos")
+                          else (if hdr.count == 1 then "item" else "items")
+          let countTxt := s!"{hdr.count} {unitWord}"
           b ← drawText b rt.monoFont 10 (bodyX + advW + 12) (hy + 25) pal.fgSubtle countTxt "tnum"
 
       let visArr := vis.toArray
@@ -1004,7 +1302,21 @@ def buildFrame (rt : Runtime.RuntimeState FolioState) (fonts : ExtraFonts)
               b := pushQuad b (tx + tw - 18) (ty + 10) 10 10 0x0B0B0CCC 5
               b := pushQuad b (tx + tw - 16) (ty + 12) 6 6 pal.good 3
 
-            if isHov || !bank.hasThumb key then
+            let showCaption := isHov || !bank.hasThumb key
+            if t.isVideo then
+              let durTxt := formatDurationMs (if t.durationMs > 0 then t.durationMs else 0)
+              let (bTmp, durAdv) ← drawTextAdv b rt.monoFont 10 0 0 0 durTxt "tnum"
+              b := { b with ac := bTmp.ac }
+              let badgeW : Int := max 52 (durAdv + 26)
+              let badgeH : Int := 21
+              let bx := tx + tw - badgeW - 7
+              let by0 := if showCaption then ty + th - 26 - badgeH - 5 else ty + th - badgeH - 7
+              if by0 > ty + 28 then
+                b := pushQuad b bx by0 badgeW badgeH 0x0B0B0CDD 6 1 0xFFFFFF2A
+                b := drawKitIconInBox b "play" (bx + 5) (by0 + 2) 14 17 10 0xF4F4F5FF 17
+                b ← drawText b rt.monoFont 10 (bx + 20) (by0 + 15) 0xF4F4F5FF durTxt "tnum"
+
+            if showCaption then
               b := pushQuad b tx (ty + th - 26) tw 26 0x0B0B0CD4 0
               let maxChars := max 8 ((tw.toNat - 14) / 7)
               let capRaw :=
@@ -1034,7 +1346,7 @@ def buildFrame (rt : Runtime.RuntimeState FolioState) (fonts : ExtraFonts)
     showSearch := true
     showNew := false
   }
-  let palItems := buildPaletteCatalog st
+  let palItems := st.kitPalette.filterItems (buildPaletteCatalog st)
   let shellSpec : AppShellFrameSpec := {
     theme := theme
     layout := shellLayout
@@ -1049,7 +1361,7 @@ def buildFrame (rt : Runtime.RuntimeState FolioState) (fonts : ExtraFonts)
     contextMenu := st.kitContextMenu
     palette := st.kitPalette
     paletteItems := palItems
-    focus := rt.focus
+    focus := effFocus
   }
 
   let (acFinal, clearCol, shellPrims, shellHits, shellFocus) ←
@@ -1068,8 +1380,12 @@ def buildFrame (rt : Runtime.RuntimeState FolioState) (fonts : ExtraFonts)
       shellPrims
   let finalClear : Color := if rt.wayland.headless then pal.bg else clearCol
 
+  let finalFocus : List EntityId :=
+    if st.kitPalette.isOpen then [widSearchInput]
+    else shellFocus ++ b.focus.toList
+
   return {
-    view := (acFinal, finalClear, finalPrims, shellHits, shellFocus ++ b.focus.toList)
+    view := (acFinal, finalClear, finalPrims, shellHits, finalFocus)
     scrollRegions := scrollRegions
     gridHitShas := gridHitShas
     filmstripHitShas := #[]

@@ -46,6 +46,7 @@ def SourceFilter.matchesSource (f : SourceFilter) (src : String) : Bool :=
 inductive NavSection where
   | allPhotos
   | favorites
+  | videos
   | recentEdits
   | tags
   | recipes
@@ -127,6 +128,8 @@ structure PhotoTile where
   sha256 : String
   stem : String
   ext : String := "jpg"
+  mediaKind : String := "photo"
+  durationMs : Nat := 0
   source : String := "fuji"
   b2OriginalKey : String := ""
   localPath : String := ""
@@ -160,8 +163,16 @@ structure PhotoTile where
   texId : Option Nat := none
   deriving DecidableEq, Repr, Inhabited
 
+def isVideoExt (ext : String) : Bool :=
+  let e := (ext.trimAscii.toString.dropWhile (· == '.')).toString.toLower
+  e == "mp4" || e == "mov" || e == "m4v" || e == "webm" ||
+  e == "mkv" || e == "avi" || e == "3gp" || e == "mts"
+
+def PhotoTile.isVideo (t : PhotoTile) : Bool :=
+  t.mediaKind.toLower == "video" || isVideoExt t.ext
+
 def PhotoTile.hasEdits (t : PhotoTile) : Bool :=
-  (t.rotateCw % 360) != 0 || t.crop.isSome
+  !t.isVideo && ((t.rotateCw % 360) != 0 || t.crop.isSome)
 
 /-- Effective display aspect dimensions for the justified grid.
 Prefers actual decoded thumbnail dimensions `(thumbW, thumbH)` (which already reflect EXIF orientation,
@@ -186,6 +197,25 @@ def PhotoTile.effectiveDims (t : PhotoTile) : Nat × Nat :=
 
 private def pad2 (n : Nat) : String :=
   if n < 10 then s!"0{n}" else toString n
+
+/-- Format video duration in milliseconds into tabular `M:SS` or `H:MM:SS` (`Lilex tnum`). -/
+def formatDurationMs (ms : Nat) : String :=
+  let totalSec := (ms + 500) / 1000
+  let hrs := totalSec / 3600
+  let mins := (totalSec % 3600) / 60
+  let secs := totalSec % 60
+  if hrs > 0 then s!"{hrs}:{pad2 mins}:{pad2 secs}"
+  else s!"{mins}:{pad2 secs}"
+
+/-- Pure 9-slot filmstrip window `(startIdx, count)` centered around `curIdx` inside `total` visible items. -/
+def computeFilmstripWindow (total curIdx : Nat) : Nat × Nat :=
+  if total <= 1 then (0, 0)
+  else
+    let halfWin : Nat := 4
+    let startIdx0 : Nat := if curIdx >= halfWin then curIdx - halfWin else 0
+    let endIdx : Nat := min total (startIdx0 + 9)
+    let startIdx := if endIdx - startIdx0 < 9 && endIdx >= 9 then endIdx - 9 else startIdx0
+    (startIdx, endIdx - startIdx)
 
 /-- Pure Gregorian civil date + UTC time formatter for Unix epoch seconds (Howard Hinnant algorithm). -/
 def formatEpochDateTime (epochSec : Int) : String :=
@@ -275,6 +305,7 @@ def lookupPlaceName (latMicro lonMicro : Int) : String :=
 
 structure CatalogStats where
   totalAssets : Nat := 0
+  videos : Nat := 0
   archivedB2 : Nat := 0
   favorites : Nat := 0
   pinnedFavorites : Nat := 0
@@ -441,6 +472,10 @@ structure FolioState where
   paletteQuery : String := ""
   tagPromptOpen : Bool := false
   tagDraft : String := ""
+  videoPlaying : Bool := false
+  videoMuted : Bool := false
+  videoPosMs : Nat := 0
+  videoDurationMs : Nat := 0
   rowHeightPx : Nat := 204
   scrollYSub : Nat := 0
   daemonOnline : Bool := false
@@ -469,7 +504,8 @@ def tileMatchesQuery (q : String) (t : PhotoTile) : Bool :=
   let ql := q.trimAscii.toString.toLower
   if ql.isEmpty then true
   else
-    let hay := s!"{t.stem} {t.cameraModel} {t.recipeFilm} {t.monthKey} {String.intercalate " " t.tags}".toLower
+    let kindTok := if t.isVideo then "video videos" else "photo photos"
+    let hay := s!"{t.stem} {t.ext} {kindTok} {t.cameraModel} {t.recipeFilm} {t.monthKey} {String.intercalate " " t.tags}".toLower
     (hay.splitOn ql).length > 1
 
 def visibleTiles (s : FolioState) : List PhotoTile :=
@@ -478,6 +514,7 @@ def visibleTiles (s : FolioState) : List PhotoTile :=
     let navOk := match s.navSection with
       | .allPhotos => true
       | .favorites => t.favorite
+      | .videos => t.isVideo
       | .recentEdits => t.hasEdits
       | .tags => s.activeTag.isEmpty || t.tags.any (fun tg => tg.toLower == s.activeTag.toLower)
       | .recipes => s.activeRecipe.isEmpty || t.recipeFilm == s.activeRecipe
@@ -547,6 +584,11 @@ inductive FolioAction where
   | batchSetFavorite (shas : List String) (fav : Bool)
   | batchAddTagLocal (shas : List String) (tag : String)
   | batchTrashLocal (shas : List String)
+  | toggleVideoPlay
+  | setVideoPlaying (playing : Bool)
+  | toggleVideoMute
+  | seekVideoTo (posMs : Nat)
+  | seekVideoBy (deltaMs : Int)
   | escape
   deriving DecidableEq, Repr
 
@@ -566,29 +608,33 @@ def reduce (s : FolioState) (act : FolioAction) : FolioState :=
     let nextTiles := mapTileBySha s.tiles sha (fun t => { t with rotateCw := rotateCcwAngle t.rotateCw })
     { s with tiles := nextTiles }
   | .toggleCrop =>
-    let nextActive := !s.cropActive
     let curTile := s.viewerSha.bind (findTileBySha s.tiles)
-    let initBox := match curTile.bind (·.crop) with
-      | some c => c
-      | none =>
-        if s.cropBox.isFull then { xM := 80, yM := 80, wM := 840, hM := 840 }
-        else s.cropBox
-    { s with
-      cropActive := nextActive
-      cropBox := if nextActive then initBox else s.cropBox
-      viewerZoomPct := if nextActive then minZoomPct else s.viewerZoomPct
-      viewerPanX := if nextActive then 0 else s.viewerPanX
-      viewerPanY := if nextActive then 0 else s.viewerPanY
-      hudVisible := true }
+    if curTile.map (·.isVideo) |>.getD false then s
+    else
+      let nextActive := !s.cropActive
+      let initBox := match curTile.bind (·.crop) with
+        | some c => c
+        | none =>
+          if s.cropBox.isFull then { xM := 80, yM := 80, wM := 840, hM := 840 }
+          else s.cropBox
+      { s with
+        cropActive := nextActive
+        cropBox := if nextActive then initBox else s.cropBox
+        viewerZoomPct := if nextActive then minZoomPct else s.viewerZoomPct
+        viewerPanX := if nextActive then 0 else s.viewerPanX
+        viewerPanY := if nextActive then 0 else s.viewerPanY
+        hudVisible := true }
   | .applyCropPreset preset =>
     let curTile := s.viewerSha.bind (findTileBySha s.tiles)
-    let (w, h) := match curTile with
-      | some t => t.effectiveDims
-      | none => (3, 2)
-    { s with
-      cropActive := true
-      cropPreset := preset
-      cropBox := cropBoxForPreset preset w h }
+    if curTile.map (·.isVideo) |>.getD false then s
+    else
+      let (w, h) := match curTile with
+        | some t => t.effectiveDims
+        | none => (3, 2)
+      { s with
+        cropActive := true
+        cropPreset := preset
+        cropBox := cropBoxForPreset preset w h }
   | .setCropBox box =>
     { s with
       cropActive := true
@@ -677,7 +723,9 @@ def reduce (s : FolioState) (act : FolioAction) : FolioState :=
   | .setSearchQuery q =>
     { s with searchQuery := q, scrollYSub := 0 }
   | .openViewer sha =>
-    let initCrop := (findTileBySha s.tiles sha).bind (·.crop) |>.getD {}
+    let curTile := findTileBySha s.tiles sha
+    let initCrop := curTile.bind (·.crop) |>.getD {}
+    let durMs := curTile.map (·.durationMs) |>.getD 0
     { s with
       viewerSha := some sha
       viewerZoomPct := minZoomPct
@@ -687,6 +735,9 @@ def reduce (s : FolioState) (act : FolioAction) : FolioState :=
       viewerTexId := none
       cropActive := false
       cropBox := initCrop
+      videoPlaying := false
+      videoPosMs := 0
+      videoDurationMs := durMs
       paletteOpen := false
       tagPromptOpen := false }
   | .stepViewer delta =>
@@ -719,6 +770,9 @@ def reduce (s : FolioState) (act : FolioAction) : FolioState :=
               hudVisible := true
               viewerTexId := none
               cropActive := false
+              videoPlaying := false
+              videoPosMs := 0
+              videoDurationMs := next.durationMs
               cropBox := next.crop.getD {} }
           | none => s
   | .toggleInspector =>
@@ -807,7 +861,30 @@ def reduce (s : FolioState) (act : FolioAction) : FolioState :=
       selection := {}
       tiles := nextTiles
       viewerSha := if closeViewer then none else s.viewerSha
+      videoPlaying := if closeViewer then false else s.videoPlaying
       viewerTexId := if closeViewer then none else s.viewerTexId }
+  | .toggleVideoPlay =>
+    let curTile := s.viewerSha.bind (findTileBySha s.tiles)
+    let dur := max s.videoDurationMs (curTile.map (·.durationMs) |>.getD 0)
+    let nextPlay := !s.videoPlaying
+    let restartPos := if nextPlay && dur > 0 && s.videoPosMs >= dur then 0 else s.videoPosMs
+    { s with videoPlaying := nextPlay, videoPosMs := restartPos, videoDurationMs := dur, hudVisible := true }
+  | .setVideoPlaying p =>
+    { s with videoPlaying := p, hudVisible := true }
+  | .toggleVideoMute =>
+    { s with videoMuted := !s.videoMuted, hudVisible := true }
+  | .seekVideoTo posMs =>
+    let curTile := s.viewerSha.bind (findTileBySha s.tiles)
+    let dur := max s.videoDurationMs (curTile.map (·.durationMs) |>.getD 0)
+    let clamped := if dur > 0 then min dur posMs else posMs
+    { s with videoPosMs := clamped, videoDurationMs := dur, hudVisible := true }
+  | .seekVideoBy deltaMs =>
+    let curTile := s.viewerSha.bind (findTileBySha s.tiles)
+    let dur := max s.videoDurationMs (curTile.map (·.durationMs) |>.getD 0)
+    let raw : Int := Int.ofNat s.videoPosMs + deltaMs
+    let nonNeg : Nat := if raw < 0 then 0 else raw.toNat
+    let clamped := if dur > 0 then min dur nonNeg else nonNeg
+    { s with videoPosMs := clamped, videoDurationMs := dur, hudVisible := true }
   | .escape =>
     if s.contextMenu.isSome || s.kitContextMenu.isSome then
       { s with contextMenu := none, kitContextMenu := none }
@@ -822,7 +899,7 @@ def reduce (s : FolioState) (act : FolioAction) : FolioState :=
     else if s.viewerSha.isSome && s.viewerZoomPct > minZoomPct then
       { s with viewerZoomPct := minZoomPct, viewerPanX := 0, viewerPanY := 0, hudVisible := true }
     else if s.viewerSha.isSome then
-      { s with viewerSha := none, viewerTexId := none, viewerZoomPct := minZoomPct, viewerPanX := 0, viewerPanY := 0, hudVisible := true, inspectorOpen := false }
+      { s with viewerSha := none, viewerTexId := none, viewerZoomPct := minZoomPct, viewerPanX := 0, viewerPanY := 0, hudVisible := true, inspectorOpen := false, videoPlaying := false, videoPosMs := 0 }
     else if !s.selection.selected.isEmpty then
       { s with selection := {} }
     else

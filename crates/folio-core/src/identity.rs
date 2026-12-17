@@ -109,6 +109,9 @@ pub fn classify_photo_source(
     if path_lower.contains("screenshot")
         || path_lower.contains("screen_shot")
         || path_lower.contains("screen shot")
+        || path_lower.contains("screen_recording")
+        || path_lower.contains("screenrecord")
+        || path_lower.contains("screencast")
         || path_lower.starts_with("download/")
         || path_lower.contains("/download/")
         || path_lower.starts_with("downloads/")
@@ -118,6 +121,10 @@ pub fn classify_photo_source(
         || file_lower.starts_with("screenshot")
         || file_lower.starts_with("screen_shot")
         || file_lower.starts_with("screen shot")
+        || file_lower.starts_with("screen_recording")
+        || file_lower.starts_with("screen-recording")
+        || file_lower.starts_with("screenrecord")
+        || file_lower.starts_with("screencast")
         || file_lower.starts_with("capture_")
         || file_lower.starts_with("grim_")
         || file_lower.starts_with("hyprshot")
@@ -134,11 +141,15 @@ pub fn classify_photo_source(
     {
         return PhotoSource::Fuji;
     }
-    if has_path_token(&path_lower, "canon") || path_lower.contains("100canon") {
+    if has_path_token(&path_lower, "canon")
+        || path_lower.contains("100canon")
+        || is_canon_video_stem(&file_lower)
+    {
         return PhotoSource::Canon;
     }
     if path_lower.contains("dcim/camera")
         || path_lower.contains("dcim/opencamera")
+        || path_lower.contains("movies/camera")
         || has_path_token(&path_lower, "phone")
         || file_lower.starts_with("pxl_")
         || file_lower.starts_with("mvimg_")
@@ -173,8 +184,18 @@ fn is_fuji_stem(stem_lower: &str) -> bool {
     false
 }
 
+fn is_canon_video_stem(stem_lower: &str) -> bool {
+    if let Some(rest) = stem_lower.strip_prefix("mvi_") {
+        return rest.len() >= 4 && rest.chars().take(4).all(|c| c.is_ascii_digit());
+    }
+    false
+}
+
 fn is_phone_dated_stem(stem_lower: &str) -> bool {
-    if let Some(rest) = stem_lower.strip_prefix("img_20") {
+    if let Some(rest) = stem_lower
+        .strip_prefix("img_20")
+        .or_else(|| stem_lower.strip_prefix("vid_20"))
+    {
         return rest.len() >= 6 && rest.chars().take(6).all(|c| c.is_ascii_digit());
     }
     false
@@ -337,6 +358,49 @@ pub fn is_supported_photo_ext(ext: &str) -> bool {
         ext.trim_start_matches('.').to_ascii_lowercase().as_str(),
         "jpg" | "jpeg" | "png" | "webp" | "tif" | "tiff" | "gif" | "heic" | "heif" | "raf" | "cr3" | "cr2" | "dng" | "arw"
     )
+}
+
+/// True if file extension is a supported video container.
+pub fn is_supported_video_ext(ext: &str) -> bool {
+    matches!(
+        ext.trim_start_matches('.').to_ascii_lowercase().as_str(),
+        "mp4" | "mov" | "m4v" | "webm" | "mkv" | "avi" | "3gp" | "mts"
+    )
+}
+
+/// True if file extension is any supported photo, RAW, or video format.
+pub fn is_supported_media_ext(ext: &str) -> bool {
+    is_supported_photo_ext(ext) || is_supported_video_ext(ext)
+}
+
+/// Canonical `"photo"` or `"video"` kind string inferred from extension.
+pub fn media_kind_for_ext(ext: &str) -> &'static str {
+    if is_supported_video_ext(ext) {
+        "video"
+    } else {
+        "photo"
+    }
+}
+
+/// Canonical HTTP/Android MIME type for a photo or video extension.
+pub fn media_mime_type(ext: &str) -> &'static str {
+    match ext.trim_start_matches('.').to_ascii_lowercase().as_str() {
+        "mp4" | "m4v" => "video/mp4",
+        "mov" => "video/quicktime",
+        "webm" => "video/webm",
+        "mkv" => "video/x-matroska",
+        "avi" => "video/x-msvideo",
+        "3gp" => "video/3gpp",
+        "mts" => "video/mp2t",
+        "jpg" | "jpeg" => "image/jpeg",
+        "png" => "image/png",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "heic" => "image/heic",
+        "heif" => "image/heif",
+        "tif" | "tiff" => "image/tiff",
+        _ => "application/octet-stream",
+    }
 }
 
 /// True if file extension is a camera RAW format.

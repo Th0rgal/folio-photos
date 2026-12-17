@@ -114,8 +114,12 @@ import md.th0rgal.foliophotos.data.FolioRepository
 import md.th0rgal.foliophotos.data.PhotoAsset
 import md.th0rgal.foliophotos.ui.components.FrostedCircleButton
 import md.th0rgal.foliophotos.ui.components.FrostedGlassPill
+import md.th0rgal.foliophotos.ui.components.FolioVideoController
+import md.th0rgal.foliophotos.ui.components.FolioVideoStage
+import md.th0rgal.foliophotos.ui.components.FolioVideoTransportBar
 import md.th0rgal.foliophotos.ui.components.MonolithFrostedHairline
 import md.th0rgal.foliophotos.ui.components.MonolithHeartRose
+import md.th0rgal.foliophotos.ui.components.rememberFolioVideoController
 import md.th0rgal.foliophotos.ui.components.formatBytes
 import md.th0rgal.foliophotos.ui.components.formatCaptureDate
 import md.th0rgal.foliophotos.ui.components.formatExifLine
@@ -191,11 +195,15 @@ fun ViewerScreen(
 
     var infoExpanded by remember { mutableStateOf(false) }
     var isSharing by remember { mutableStateOf(false) }
+    var activeVideoController by remember { mutableStateOf<FolioVideoController?>(null) }
 
     LaunchedEffect(currentAsset.sha256) {
         isCurrentPageZoomed = false
         toolsBarOpen = false
         cropMode = false
+        if (!currentAsset.isVideo) {
+            activeVideoController = null
+        }
     }
 
     // Prefetch adjacent full-res viewer images into Coil RAM + 512MiB disk cache,
@@ -304,7 +312,30 @@ fun ViewerScreen(
             ) { page ->
                 val pageAsset = assets.getOrNull(page) ?: return@HorizontalPager
                 val isCurrent = page == currentPage
-                val pageCropMode = cropMode && isCurrent
+                val isSettledCurrent = isCurrent && pagerState.settledPage == page
+                val pageCropMode = cropMode && isCurrent && !pageAsset.isVideo
+                val pageVideoCtrl = if (pageAsset.isVideo) {
+                    val playbackUri = remember(
+                        pageAsset.sha256,
+                        pageAsset.localPath,
+                        pageAsset.pinnedLocalPath,
+                    ) {
+                        repo.resolveVideoPlaybackUri(pageAsset)
+                    }
+                    val ctrl = rememberFolioVideoController(
+                        asset = pageAsset,
+                        playbackUri = playbackUri,
+                        isActivePage = isSettledCurrent,
+                    )
+                    LaunchedEffect(isCurrent, ctrl) {
+                        if (isCurrent) {
+                            activeVideoController = ctrl
+                        }
+                    }
+                    ctrl
+                } else {
+                    null
+                }
 
                 val imageModel = remember(
                     pageAsset.sha256,
@@ -338,7 +369,7 @@ fun ViewerScreen(
                     modifier = Modifier
                         .fillMaxSize()
                         .onSizeChanged { containerSize = it }
-                        .pointerInput(pageAsset.sha256, pageCropMode) {
+                        .pointerInput(pageAsset.sha256, pageCropMode, pageAsset.isVideo) {
                             if (pageCropMode) return@pointerInput
                             detectTapGestures(
                                 onTap = {
@@ -349,7 +380,7 @@ fun ViewerScreen(
                                     }
                                 },
                                 onLongPress = {
-                                    if (isCurrent && scaleAnim.value <= 1.05f && !isDismissDragging) {
+                                    if (!pageAsset.isVideo && isCurrent && scaleAnim.value <= 1.05f && !isDismissDragging) {
                                         haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                                         infoExpanded = false
                                         chromeVisible = true
@@ -357,32 +388,36 @@ fun ViewerScreen(
                                     }
                                 },
                                 onDoubleTap = {
-                                    scope.launch {
-                                        if (scaleAnim.value > 1.05f) {
-                                            offset = Offset.Zero
-                                            isCurrentPageZoomed = false
-                                            scaleAnim.animateTo(
-                                                targetValue = 1f,
-                                                animationSpec = spring(
-                                                    dampingRatio = Spring.DampingRatioNoBouncy,
-                                                    stiffness = Spring.StiffnessMediumLow,
-                                                ),
-                                            )
-                                        } else {
-                                            isCurrentPageZoomed = true
-                                            scaleAnim.animateTo(
-                                                targetValue = 2.4f,
-                                                animationSpec = spring(
-                                                    dampingRatio = Spring.DampingRatioNoBouncy,
-                                                    stiffness = Spring.StiffnessMediumLow,
-                                                ),
-                                            )
+                                    if (pageVideoCtrl != null) {
+                                        pageVideoCtrl.togglePlayPause()
+                                    } else {
+                                        scope.launch {
+                                            if (scaleAnim.value > 1.05f) {
+                                                offset = Offset.Zero
+                                                isCurrentPageZoomed = false
+                                                scaleAnim.animateTo(
+                                                    targetValue = 1f,
+                                                    animationSpec = spring(
+                                                        dampingRatio = Spring.DampingRatioNoBouncy,
+                                                        stiffness = Spring.StiffnessMediumLow,
+                                                    ),
+                                                )
+                                            } else {
+                                                isCurrentPageZoomed = true
+                                                scaleAnim.animateTo(
+                                                    targetValue = 2.4f,
+                                                    animationSpec = spring(
+                                                        dampingRatio = Spring.DampingRatioNoBouncy,
+                                                        stiffness = Spring.StiffnessMediumLow,
+                                                    ),
+                                                )
+                                            }
                                         }
                                     }
                                 },
                             )
                         }
-                        .pointerInput(pageAsset.sha256, pageCropMode, infoExpanded) {
+                        .pointerInput(pageAsset.sha256, pageCropMode, infoExpanded, pageAsset.isVideo) {
                             if (pageCropMode) return@pointerInput
                             awaitEachGesture {
                                 awaitFirstDown(requireUnconsumed = false)
@@ -396,9 +431,9 @@ fun ViewerScreen(
                                     val pressedCount = event.changes.count { it.pressed }
                                     val zoomChange = event.calculateZoom()
                                     val panChange = event.calculatePan()
-                                    val currentlyZoomed = scaleAnim.value > 1.05f
+                                    val currentlyZoomed = !pageAsset.isVideo && scaleAnim.value > 1.05f
 
-                                    if (pressedCount >= 2 || currentlyZoomed) {
+                                    if (!pageAsset.isVideo && (pressedCount >= 2 || currentlyZoomed)) {
                                         if (verticalDismissLocked) {
                                             verticalDismissLocked = false
                                             isDismissDragging = false
@@ -509,21 +544,38 @@ fun ViewerScreen(
                     }
                     val dragScale = if (isCurrent && !pageCropMode) (1f - dismissProgress * 0.16f) else 1f
                     val dragY = if (isCurrent && !pageCropMode) dismissOffsetY.value else 0f
-                    AsyncImage(
-                        model = imageRequest,
-                        onSuccess = { lastLoadedKey = viewerCacheKey },
-                        contentDescription = pageAsset.filename,
-                        contentScale = ContentScale.Fit,
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .graphicsLayer {
-                                scaleX = scaleAnim.value * dragScale
-                                scaleY = scaleAnim.value * dragScale
-                                translationX = offset.x
-                                translationY = offset.y + dragY
-                                rotationZ = visualRotation
-                            },
-                    )
+                    if (pageVideoCtrl != null) {
+                        FolioVideoStage(
+                            asset = pageAsset,
+                            posterRequest = imageRequest,
+                            controller = pageVideoCtrl,
+                            chromeVisible = chromeVisible && !isDismissDragging,
+                            hazeState = hazeState,
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .graphicsLayer {
+                                    scaleX = dragScale
+                                    scaleY = dragScale
+                                    translationY = dragY
+                                },
+                        )
+                    } else {
+                        AsyncImage(
+                            model = imageRequest,
+                            onSuccess = { lastLoadedKey = viewerCacheKey },
+                            contentDescription = pageAsset.filename,
+                            contentScale = ContentScale.Fit,
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .graphicsLayer {
+                                    scaleX = scaleAnim.value * dragScale
+                                    scaleY = scaleAnim.value * dragScale
+                                    translationX = offset.x
+                                    translationY = offset.y + dragY
+                                    rotationZ = visualRotation
+                                },
+                        )
+                    }
                 }
             }
         }
@@ -593,7 +645,11 @@ fun ViewerScreen(
                                 )
                             }
                             Text(
-                                text = currentAsset.source.label,
+                                text = if (currentAsset.isVideo) {
+                                    "${currentAsset.source.label} · ${currentAsset.formattedDuration}"
+                                } else {
+                                    currentAsset.source.label
+                                },
                                 style = folioMonoStyle(
                                     size = 10.sp,
                                     weight = FontWeight.Medium,
@@ -839,6 +895,15 @@ fun ViewerScreen(
                     )
                 }
 
+                // Monolith Darkroom Video Transport Bar (Play/Pause · Scrub · Lilex tnum · Mute)
+                val shownVideoCtrl = if (currentAsset.isVideo && !cropMode) activeVideoController else null
+                if (shownVideoCtrl != null) {
+                    FolioVideoTransportBar(
+                        controller = shownVideoCtrl,
+                        hazeState = hazeState,
+                    )
+                }
+
                 // Bottom dock: swaps cleanly between the 5-icon base dock
                 // (Heart · Edit/Settings · Info · Delete · Share) and the Edit Tools bar
                 // (Rotate CCW · Rotate CW · Crop · Reset · Close). Hidden while interactive crop card is open.
@@ -977,24 +1042,26 @@ fun ViewerScreen(
                                     onClick = { repo.toggleFavorite(currentAsset.sha256) },
                                 )
 
-                                // 2. Edit Tools icon (opens Rotate/Crop/Reset bar, same as long-press)
-                                FrostedCircleButton(
-                                    hazeState = hazeState,
-                                    icon = Icons.Rounded.Tune,
-                                    contentDescription = "Edit tools",
-                                    size = 42.dp,
-                                    iconSize = 20.dp,
-                                    tint = if (hasEdit) Color(0xFF86AEE4) else Color(0xFFF4F4F5),
-                                    borderColor = if (hasEdit) {
-                                        Color(0xFF86AEE4).copy(alpha = 0.45f)
-                                    } else {
-                                        MonolithFrostedHairline
-                                    },
-                                    onClick = {
-                                        infoExpanded = false
-                                        toolsBarOpen = true
-                                    },
-                                )
+                                // 2. Edit Tools icon (photo-only Rotate/Crop/Reset bar)
+                                if (!currentAsset.isVideo) {
+                                    FrostedCircleButton(
+                                        hazeState = hazeState,
+                                        icon = Icons.Rounded.Tune,
+                                        contentDescription = "Edit tools",
+                                        size = 42.dp,
+                                        iconSize = 20.dp,
+                                        tint = if (hasEdit) Color(0xFF86AEE4) else Color(0xFFF4F4F5),
+                                        borderColor = if (hasEdit) {
+                                            Color(0xFF86AEE4).copy(alpha = 0.45f)
+                                        } else {
+                                            MonolithFrostedHairline
+                                        },
+                                        onClick = {
+                                            infoExpanded = false
+                                            toolsBarOpen = true
+                                        },
+                                    )
+                                }
 
                                 // 3. Info icon (opens Recipe, Date, EXIF, Tags & Embedded Map)
                                 FrostedCircleButton(
@@ -1053,11 +1120,12 @@ fun ViewerScreen(
                                                 isSharing = false
                                                 if (uri != null) {
                                                     val sendIntent = Intent(Intent.ACTION_SEND).apply {
-                                                        type = "image/jpeg"
+                                                        type = currentAsset.mimeType
                                                         putExtra(Intent.EXTRA_STREAM, uri)
                                                         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                                                     }
-                                                    context.startActivity(Intent.createChooser(sendIntent, "Share photo"))
+                                                    val title = if (currentAsset.isVideo) "Share video" else "Share photo"
+                                                    context.startActivity(Intent.createChooser(sendIntent, title))
                                                 }
                                             }
                                         }
@@ -1136,7 +1204,11 @@ private fun FrostedInfoAndRecipeCard(
                 )
                 Spacer(modifier = Modifier.width(8.dp))
                 Text(
-                    text = if (hasRecipe) "MAKERNOTE 0x927C" else "EXIF · B2 VAULT",
+                    text = when {
+                        asset.isVideo -> "VIDEO · ${asset.ext.uppercase(Locale.US)} · ${asset.formattedDuration}"
+                        hasRecipe -> "MAKERNOTE 0x927C"
+                        else -> "EXIF · B2 VAULT"
+                    },
                     style = folioMonoStyle(
                         size = 10.sp,
                         color = Color(0xFFD2CBC0),
@@ -1345,6 +1417,9 @@ private fun FrostedInfoAndRecipeCard(
                     ),
                 )
                 FrostedMetadataRow("Source", asset.source.label)
+                if (asset.isVideo) {
+                    FrostedMetadataRow("Duration", "${asset.formattedDuration} (${asset.ext.uppercase(Locale.US)})")
+                }
                 FrostedMetadataRow("Captured", formatCaptureDate(asset.capturedAt))
                 val cameraLabel = listOfNotNull(asset.cameraMake, asset.cameraModel).joinToString(" ").trim()
                 if (cameraLabel.isNotBlank()) {
@@ -1387,6 +1462,8 @@ private fun FrostedInfoAndRecipeCard(
                 FrostedMetadataRow(
                     "Device Copy",
                     when {
+                        asset.isPinnedOffline && asset.isVideo && asset.pinnedTier == "t2" -> "Pinned Video Offline"
+                        asset.isPinnedOffline && asset.isVideo -> "Pinned Poster (2048px)"
                         asset.isPinnedOffline && asset.pinnedTier == "t2" -> "Pinned Original"
                         asset.isPinnedOffline -> "Pinned 2048px"
                         asset.localPath?.startsWith("content://") == true -> "On this phone"
