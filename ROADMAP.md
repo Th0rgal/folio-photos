@@ -1,4 +1,4 @@
-<!-- active-globs: desktop/FolioDesktop/*Icon*, android/**/*icon* -->
+<!-- active-globs: none -->
 # `folio-photos` Roadmap & Non-Overlapping Contribution Targets
 
 _Layer 3 — Sovereign Local-First Photo Library (`lean-ui` Desktop + Android)_
@@ -9,11 +9,7 @@ This file maps **what is actively in flight** (so contributors do not collide wi
 
 ## 1. Active Tracks (In-Flight — Avoid Overlapping Here)
 
-PRs touching the active path globs below are automatically tagged `warn:active-overlap` by `.github/workflows/triage.yml`.
-
-| Active Track | Active Path Globs | Current Scope |
-| :--- | :--- | :--- |
-| Adaptive Modernist Icon & `lean-ui` v2 Chrome (`#1`) | `desktop/FolioDesktop/*Icon*`, `android/**/*icon*` | Adaptive light/dark icon integration and shared `lean-ui` v2 frosted chrome |
+_None currently locked — all targets below are open._
 
 ---
 
