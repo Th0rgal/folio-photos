@@ -6,14 +6,14 @@ use std::time::Duration;
 
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, State};
-use axum::http::{StatusCode, header};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use folio_core::crdt::SyncOp;
-use folio_core::exif::parse_exif;
-use folio_core::identity::{b2_tier0_key, b2_tier1_key};
-use folio_core::media::build_derivatives;
+use folio_core::exif::{ExifMetadata, parse_exif, parse_video_metadata_from_file};
+use folio_core::identity::{b2_tier0_key, b2_tier1_key, media_mime_type};
+use folio_core::media::{build_derivatives, build_video_derivatives};
 use folio_core::{Catalog, CatalogFilter, PhotoSource};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
@@ -66,6 +66,7 @@ struct PushOpsBody {
 #[derive(Deserialize)]
 struct AssetsQuery {
     source: Option<String>,
+    media_kind: Option<String>,
     favorites_only: Option<bool>,
     tag: Option<String>,
     recipe: Option<String>,
@@ -99,7 +100,7 @@ pub fn build_router(state: HubState) -> Router {
         .route("/v1/original/:sha", get(get_original))
         .route("/v1/upload", post(upload_photo))
         .route("/v1/index-b2", post(trigger_index_b2))
-        .layer(DefaultBodyLimit::max(128 * 1024 * 1024))
+        .layer(DefaultBodyLimit::max(512 * 1024 * 1024))
         .with_state(state)
 }
 
@@ -247,6 +248,7 @@ async fn list_assets(
     let offset = q.offset.unwrap_or(0);
     let filter = CatalogFilter {
         source: q.source.as_deref().map(PhotoSource::from_str_loose),
+        media_kind: q.media_kind,
         favorites_only: q.favorites_only.unwrap_or(false),
         tag: q.tag,
         recipe_film: q.recipe,
@@ -344,13 +346,40 @@ async fn hydrate_derivative(st: &HubState, sha: &str, want_tier1: bool) -> Optio
             let cat = st_hyd.catalog.lock().ok()?;
             cat.get_asset(&sha_hyd).ok().flatten()?
         };
-        let orig = st_hyd
-            .store
-            .load_original_bytes(&asset, st_hyd.b2.as_ref())?;
-        let meta = parse_exif(&orig);
-        let deriv = build_derivatives(&orig).ok()?;
+        let (meta, deriv, vid_dur_ms) = if asset.is_video() {
+            let orig_path = st_hyd
+                .store
+                .ensure_local_original_path(&asset, st_hyd.b2.as_ref())?;
+            let vm = parse_video_metadata_from_file(&orig_path);
+            let d = build_video_derivatives(
+                Some(&orig_path),
+                None,
+                vm.width,
+                vm.height,
+                vm.duration_ms,
+            )
+            .ok()?;
+            let ex = ExifMetadata {
+                orientation: 1,
+                captured_at: vm.captured_at,
+                month_key: vm.month_key,
+                camera_make: vm.camera_make,
+                camera_model: vm.camera_model,
+                gps_lat: vm.gps_lat,
+                gps_lon: vm.gps_lon,
+                ..Default::default()
+            };
+            (ex, d, vm.duration_ms)
+        } else {
+            let orig = st_hyd
+                .store
+                .load_original_bytes(&asset, st_hyd.b2.as_ref())?;
+            let ex = parse_exif(&orig);
+            let d = build_derivatives(&orig).ok()?;
+            (ex, d, 0)
+        };
         // Release the cached full original if it came from B2 so hydrating thousands of
-        // archived Fuji/Canon photos keeps disk usage bounded to tiny WebP/JPEG derivatives.
+        // archived Fuji/Canon photos & videos keeps disk usage bounded to tiny WebP/JPEG derivatives.
         if asset.local_path.is_none() && !asset.b2_original_key.is_empty() {
             st_hyd.store.drop_cached_original(&asset);
         }
@@ -368,6 +397,9 @@ async fn hydrate_derivative(st: &HubState, sha: &str, want_tier1: bool) -> Optio
                     true,
                     true,
                 );
+                if vid_dur_ms > 0 {
+                    let _ = cat.update_asset_duration(&sha_hyd, vid_dur_ms);
+                }
             }
             // Persist derivatives back to B2 so future devices/restarts never re-download the original
             if let Some(b2_client) = st_hyd.b2.clone() {
@@ -409,27 +441,127 @@ async fn get_tier1(
     }
 }
 
+fn parse_http_byte_range(range_hdr: &str, total_len: u64) -> Option<Result<(u64, u64), ()>> {
+    let spec = range_hdr.trim().strip_prefix("bytes=")?;
+    let first = spec.split(',').next()?.trim();
+    let (start_s, end_s) = first.split_once('-')?;
+    if total_len == 0 {
+        return Some(Err(()));
+    }
+    if start_s.is_empty() {
+        // Suffix range `bytes=-500`
+        let suffix: u64 = end_s.parse().ok()?;
+        if suffix == 0 {
+            return Some(Err(()));
+        }
+        let start = total_len.saturating_sub(suffix);
+        Some(Ok((start, total_len - 1)))
+    } else {
+        let start: u64 = start_s.parse().ok()?;
+        if start >= total_len {
+            return Some(Err(()));
+        }
+        let end = if end_s.is_empty() {
+            total_len - 1
+        } else {
+            let e: u64 = end_s.parse().ok()?;
+            if e < start {
+                return Some(Err(()));
+            }
+            e.min(total_len - 1)
+        };
+        Some(Ok((start, end)))
+    }
+}
+
 async fn get_original(
     State(st): State<HubState>,
     AxumPath(sha): AxumPath<String>,
+    headers: HeaderMap,
 ) -> impl IntoResponse {
+    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+
     let st_clone = st.clone();
-    let res = tokio::task::spawn_blocking(move || {
+    let resolved = tokio::task::spawn_blocking(move || {
         let asset = {
             let cat = st_clone.catalog.lock().ok()?;
             cat.get_asset(&sha).ok().flatten()?
         };
-        st_clone
+        let path = st_clone
             .store
-            .load_original_bytes(&asset, st_clone.b2.as_ref())
+            .ensure_local_original_path(&asset, st_clone.b2.as_ref())?;
+        Some((path, media_mime_type(&asset.ext)))
     })
     .await
     .ok()
     .flatten();
-    match res {
-        Some(bytes) => ([(header::CONTENT_TYPE, "application/octet-stream")], bytes).into_response(),
-        None => StatusCode::NOT_FOUND.into_response(),
+
+    let Some((file_path, mime)) = resolved else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Ok(mut file) = tokio::fs::File::open(&file_path).await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Ok(md) = file.metadata().await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let total_len = md.len();
+
+    if let Some(range_val) = headers.get(header::RANGE).and_then(|v| v.to_str().ok())
+        && let Some(parsed) = parse_http_byte_range(range_val, total_len)
+    {
+        match parsed {
+            Err(()) => {
+                return (
+                    StatusCode::RANGE_NOT_SATISFIABLE,
+                    [
+                        (header::ACCEPT_RANGES, "bytes".to_string()),
+                        (header::CONTENT_RANGE, format!("bytes */{total_len}")),
+                    ],
+                )
+                    .into_response();
+            }
+            Ok((start, end)) => {
+                let slice_len = (end - start + 1) as usize;
+                if file.seek(std::io::SeekFrom::Start(start)).await.is_err() {
+                    return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                }
+                let mut buf = vec![0u8; slice_len];
+                if file.read_exact(&mut buf).await.is_err() {
+                    return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                }
+                return (
+                    StatusCode::PARTIAL_CONTENT,
+                    [
+                        (header::CONTENT_TYPE, mime.to_string()),
+                        (header::ACCEPT_RANGES, "bytes".to_string()),
+                        (
+                            header::CONTENT_RANGE,
+                            format!("bytes {start}-{end}/{total_len}"),
+                        ),
+                        (header::CONTENT_LENGTH, slice_len.to_string()),
+                    ],
+                    buf,
+                )
+                    .into_response();
+            }
+        }
     }
+
+    let mut buf = Vec::with_capacity(total_len as usize);
+    if file.read_to_end(&mut buf).await.is_err() {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, mime.to_string()),
+            (header::ACCEPT_RANGES, "bytes".to_string()),
+            (header::CONTENT_LENGTH, buf.len().to_string()),
+        ],
+        buf,
+    )
+        .into_response()
 }
 
 async fn upload_photo(

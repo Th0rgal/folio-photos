@@ -12,6 +12,7 @@
 , lld
 , binutils
 , rclone
+, ffmpeg-headless
 , sqlite
 , libjpeg_turbo
 , wl-clipboard
@@ -155,10 +156,10 @@ stdenv.mkDerivation {
     install -Dm0755 "${leanDesktop}/bin/folio-photos-desktop" "$out/bin/.folio-photos-desktop-unwrapped"
 
     wrapProgram "$out/bin/folio-photosd" \
-      --prefix PATH : "${lib.makeBinPath [ rclone wl-clipboard ]}" \
+      --prefix PATH : "${lib.makeBinPath [ rclone wl-clipboard ffmpeg-headless ]}" \
       --prefix LD_LIBRARY_PATH : "${lib.makeLibraryPath [ libjpeg_turbo ]}"
     wrapProgram "$out/bin/folio-photos-cli" \
-      --prefix PATH : "${lib.makeBinPath [ rclone ]}"
+      --prefix PATH : "${lib.makeBinPath [ rclone ffmpeg-headless ]}"
 
     cat > "$out/bin/folio-photos" <<'SH'
 #!${stdenv.shell}
@@ -168,7 +169,7 @@ RUNTIME_DIR="''${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 export XDG_RUNTIME_DIR="$RUNTIME_DIR"
 export FOLIO_SOCKET="''${FOLIO_SOCKET:-$RUNTIME_DIR/folio-photosd.sock}"
 export FOLIO_PHOTOS_CLI="$SELF_DIR/folio-photos-cli"
-export PATH="$SELF_DIR:$PATH"
+export PATH="$SELF_DIR:${lib.makeBinPath [ ffmpeg-headless ]}:$PATH"
 export LD_LIBRARY_PATH="${lib.makeLibraryPath [ vulkan-loader libjpeg_turbo ]}:/run/opengl-driver/lib''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
 "${python3}/bin/python3" -IS ${./ensure_daemon.py} \

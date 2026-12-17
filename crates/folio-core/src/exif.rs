@@ -50,13 +50,51 @@ pub struct AppleAaeInfo {
     pub format_identifier: Option<String>,
 }
 
+/// Core video container metadata extracted in pure Rust from ISO-BMFF (`mp4`/`mov`/`m4v`/`3gp`)
+/// or probed via `ffprobe` when available for WebM/MKV/AVI.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct VideoMetadata {
+    pub width: u32,
+    pub height: u32,
+    pub duration_ms: u64,
+    pub rotation_cw: u16,
+    pub captured_at: Option<i64>,
+    pub month_key: Option<String>,
+    pub gps_lat: Option<f64>,
+    pub gps_lon: Option<f64>,
+    pub camera_make: Option<String>,
+    pub camera_model: Option<String>,
+}
+
+/// True if `bytes` begins with a known video container header (MP4/MOV/M4V/3GP ISO-BMFF, WebM/MKV EBML, or AVI RIFF).
+pub fn is_video_container_bytes(bytes: &[u8]) -> bool {
+    if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
+        let brand = &bytes[8..12];
+        // Exclude still-image ISO-BMFF brands (Canon CR3 `crx `, HEIC/HEIF/AVIF)
+        return !matches!(
+            brand,
+            b"crx " | b"heic" | b"heix" | b"hevc" | b"hevx" | b"mif1" | b"msf1" | b"avif" | b"avis"
+        );
+    }
+    if bytes.len() >= 4 && bytes[0..4] == [0x1A, 0x45, 0xDF, 0xA3] {
+        return true; // Matroska / WebM EBML
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"AVI " {
+        return true;
+    }
+    false
+}
+
 /// Extract embedded JPEG slice from a Fujifilm `.RAF` or camera RAW container, or return raw JPEG slice if already JPEG.
 /// Never misclassifies standard non-JPEG raster formats (WebP, PNG, GIF) that may contain coincidental `FF D8 FF` bytes.
 pub fn jpeg_slice(bytes: &[u8]) -> Option<&[u8]> {
     if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
         return Some(bytes);
     }
-    // Standard raster formats should be decoded directly, never scanned for embedded JPEGs
+    // Standard raster & video containers should never be scanned for embedded RAW JPEGs
+    if is_video_container_bytes(bytes) {
+        return None;
+    }
     if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
         return None;
     }
@@ -155,6 +193,8 @@ pub fn parse_google_takeout_sidecar(json_str: &str, album_hint: Option<&str>) ->
     let v: Value = serde_json::from_str(json_str).ok()?;
     let captured_at = v
         .get("photoTakenTime")
+        .or_else(|| v.get("videoTakenTime"))
+        .or_else(|| v.get("creationTime"))
         .and_then(|o| o.get("timestamp"))
         .and_then(|t| t.as_str().and_then(|s| s.parse::<i64>().ok()).or_else(|| t.as_i64()));
 
@@ -561,6 +601,319 @@ fn format_shutter(num: u32, den: u32) -> String {
     }
 }
 
+// ============================================================================
+// Pure-Rust ISO-BMFF (`mp4` / `mov` / `m4v` / `3gp`) Video Metadata Parser
+// ============================================================================
+
+const QT_EPOCH_OFFSET_SECS: u64 = 2_082_844_800; // 1904-01-01 -> 1970-01-01
+
+/// Parse video dimensions, duration, display rotation, creation timestamp, and ISO-6709 GPS
+/// from an in-memory ISO-BMFF (`mp4`/`mov`/`m4v`/`3gp`) buffer in pure Rust (`0` external deps).
+pub fn parse_video_metadata(bytes: &[u8]) -> VideoMetadata {
+    let mut meta = VideoMetadata::default();
+    parse_bmff_boxes(bytes, 0, &mut meta);
+    if let Some(ts) = meta.captured_at {
+        meta.month_key = Some(month_key_from_epoch(ts));
+    }
+    meta
+}
+
+/// Fast streaming video metadata probe from a file on disk:
+/// - Reads only the first `1 MiB` and (for files `> 1 MiB` whose `moov` atom sits after `mdat`)
+///   the trailing `2 MiB` so multi-hundred-MB 4K videos never load completely into RAM.
+/// - Falls back to `ffprobe` CLI when available for non-BMFF containers (WebM, MKV, AVI).
+pub fn parse_video_metadata_from_file(path: &std::path::Path) -> VideoMetadata {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let mut meta = VideoMetadata::default();
+    if let Ok(mut f) = std::fs::File::open(path)
+        && let Ok(file_md) = f.metadata()
+    {
+        let total_len = file_md.len();
+        let head_cap = (total_len.min(1024 * 1024)) as usize;
+        let mut head = vec![0u8; head_cap];
+        if let Ok(n) = f.read(&mut head) {
+            head.truncate(n);
+            meta = parse_video_metadata(&head);
+        }
+        // Camera & phone recordings frequently write `[ftyp][mdat ...][moov]` at the tail of the file.
+        if (meta.duration_ms == 0 || meta.width == 0) && total_len > (head_cap as u64) {
+            let tail_cap = total_len.min(2 * 1024 * 1024);
+            if f.seek(SeekFrom::End(-(tail_cap as i64))).is_ok() {
+                let mut tail = vec![0u8; tail_cap as usize];
+                if let Ok(n) = f.read(&mut tail) {
+                    tail.truncate(n);
+                    scan_for_moov_in_tail(&tail, &mut meta);
+                }
+            }
+        }
+    }
+    if (meta.duration_ms == 0 || meta.width == 0)
+        && let Some(probed) = probe_video_via_ffprobe(path)
+    {
+        if meta.width == 0 || meta.height == 0 {
+            meta.width = probed.width;
+            meta.height = probed.height;
+        }
+        if meta.duration_ms == 0 {
+            meta.duration_ms = probed.duration_ms;
+        }
+        if meta.captured_at.is_none() {
+            meta.captured_at = probed.captured_at;
+        }
+    }
+    if let Some(ts) = meta.captured_at {
+        meta.month_key = Some(month_key_from_epoch(ts));
+    }
+    meta
+}
+
+fn scan_for_moov_in_tail(tail: &[u8], meta: &mut VideoMetadata) {
+    // Locate a valid `[size:u32][b"moov"]` header inside the trailing slice.
+    let mut i = 0usize;
+    while i + 8 <= tail.len() {
+        if &tail[i + 4..i + 8] == b"moov" {
+            let sz = u32::from_be_bytes([tail[i], tail[i + 1], tail[i + 2], tail[i + 3]]) as usize;
+            if sz >= 16 && i + sz <= tail.len() {
+                parse_bmff_boxes(&tail[i + 8..i + sz], 1, meta);
+                return;
+            }
+        }
+        i += 1;
+    }
+}
+
+fn parse_bmff_boxes(buf: &[u8], depth: u8, meta: &mut VideoMetadata) {
+    if depth > 7 {
+        return;
+    }
+    let mut pos = 0usize;
+    while pos + 8 <= buf.len() {
+        let raw_size = u32::from_be_bytes([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]]) as u64;
+        let box_type: [u8; 4] = [buf[pos + 4], buf[pos + 5], buf[pos + 6], buf[pos + 7]];
+        let (hdr_len, box_size): (usize, usize) = if raw_size == 1 {
+            if pos + 16 > buf.len() {
+                break;
+            }
+            let ext = u64::from_be_bytes(buf[pos + 8..pos + 16].try_into().unwrap_or([0; 8]));
+            if ext < 16 {
+                break;
+            }
+            (16, (ext as usize).min(buf.len() - pos))
+        } else if raw_size == 0 {
+            (8, buf.len() - pos)
+        } else if raw_size < 8 {
+            break;
+        } else {
+            (8, (raw_size as usize).min(buf.len() - pos))
+        };
+        if box_size < hdr_len || pos + box_size > buf.len() {
+            break;
+        }
+        let payload = &buf[pos + hdr_len..pos + box_size];
+        match &box_type {
+            b"moov" | b"trak" | b"mdia" | b"udta" | b"ilst" => {
+                parse_bmff_boxes(payload, depth + 1, meta);
+            }
+            b"meta" => {
+                // QuickTime `meta` may be direct container or FullBox (`4`-byte version+flags prefix).
+                if payload.len() >= 12 && matches!(&payload[4..8], b"hdlr" | b"keys" | b"ilst") {
+                    parse_bmff_boxes(payload, depth + 1, meta);
+                } else if payload.len() > 4 {
+                    parse_bmff_boxes(&payload[4..], depth + 1, meta);
+                }
+            }
+            b"mvhd" => parse_mvhd_box(payload, meta),
+            b"tkhd" => parse_tkhd_box(payload, meta),
+            [0xA9, b'x', b'y', b'z'] => parse_xyz_gps_box(payload, meta),
+            [0xA9, b'm', b'a', b'k'] => {
+                if let Some(s) = extract_qt_text_atom(payload) {
+                    meta.camera_make = Some(s);
+                }
+            }
+            [0xA9, b'm', b'o', b'd'] => {
+                if let Some(s) = extract_qt_text_atom(payload) {
+                    meta.camera_model = Some(s);
+                }
+            }
+            _ => {}
+        }
+        pos += box_size;
+    }
+}
+
+fn parse_mvhd_box(p: &[u8], meta: &mut VideoMetadata) {
+    if p.len() < 20 {
+        return;
+    }
+    let version = p[0];
+    let (creation, timescale, duration): (u64, u32, u64) = if version == 1 {
+        if p.len() < 32 {
+            return;
+        }
+        let c = u64::from_be_bytes(p[4..12].try_into().unwrap_or([0; 8]));
+        let ts = u32::from_be_bytes(p[20..24].try_into().unwrap_or([0; 4]));
+        let d = u64::from_be_bytes(p[24..32].try_into().unwrap_or([0; 8]));
+        (c, ts, d)
+    } else {
+        let c = u32::from_be_bytes(p[4..8].try_into().unwrap_or([0; 4])) as u64;
+        let ts = u32::from_be_bytes(p[12..16].try_into().unwrap_or([0; 4]));
+        let d = u32::from_be_bytes(p[16..20].try_into().unwrap_or([0; 4])) as u64;
+        (c, ts, d)
+    };
+    if timescale > 0 && duration > 0 && duration != u32::MAX as u64 && duration != u64::MAX {
+        meta.duration_ms = duration.saturating_mul(1000) / (timescale as u64);
+    }
+    if creation >= QT_EPOCH_OFFSET_SECS {
+        let unix_ts = (creation - QT_EPOCH_OFFSET_SECS) as i64;
+        // Sanity window: 2000-01-01 .. 2100-01-01
+        if (946_684_800..=4_102_444_800).contains(&unix_ts) {
+            meta.captured_at = Some(unix_ts);
+        }
+    }
+}
+
+fn parse_tkhd_box(p: &[u8], meta: &mut VideoMetadata) {
+    let version = *p.first().unwrap_or(&0);
+    // Matrix starts at offset 40 (v0) or 52 (v1); 9 * 4 = 36 bytes, followed by width (u32 16.16) & height (u32 16.16).
+    let matrix_off = if version == 1 { 52usize } else { 40usize };
+    if p.len() < matrix_off + 44 {
+        return;
+    }
+    let w_fp = u32::from_be_bytes(p[matrix_off + 36..matrix_off + 40].try_into().unwrap_or([0; 4]));
+    let h_fp = u32::from_be_bytes(p[matrix_off + 40..matrix_off + 44].try_into().unwrap_or([0; 4]));
+    let raw_w = w_fp >> 16;
+    let raw_h = h_fp >> 16;
+    if raw_w == 0 || raw_h == 0 {
+        return; // Audio or metadata track
+    }
+    let a = i32::from_be_bytes(p[matrix_off..matrix_off + 4].try_into().unwrap_or([0; 4]));
+    let b = i32::from_be_bytes(p[matrix_off + 4..matrix_off + 8].try_into().unwrap_or([0; 4]));
+    let c = i32::from_be_bytes(p[matrix_off + 12..matrix_off + 16].try_into().unwrap_or([0; 4]));
+    let d = i32::from_be_bytes(p[matrix_off + 16..matrix_off + 20].try_into().unwrap_or([0; 4]));
+
+    let rot: u16 = if a.abs() < 1024 && b > 0 && c < 0 && d.abs() < 1024 {
+        90
+    } else if a < 0 && b.abs() < 1024 && c.abs() < 1024 && d < 0 {
+        180
+    } else if a.abs() < 1024 && b < 0 && c > 0 && d.abs() < 1024 {
+        270
+    } else {
+        0
+    };
+    let (disp_w, disp_h) = if rot == 90 || rot == 270 {
+        (raw_h, raw_w)
+    } else {
+        (raw_w, raw_h)
+    };
+    if (disp_w as u64) * (disp_h as u64) > (meta.width as u64) * (meta.height as u64) {
+        meta.width = disp_w;
+        meta.height = disp_h;
+        meta.rotation_cw = rot;
+    }
+}
+
+fn extract_qt_text_atom(p: &[u8]) -> Option<String> {
+    if p.len() >= 16 && &p[4..8] == b"data" {
+        let s = std::str::from_utf8(&p[16..]).ok()?.trim_matches('\0').trim();
+        if !s.is_empty() {
+            return Some(s.to_string());
+        }
+    }
+    if p.len() >= 4 {
+        let str_len = u16::from_be_bytes([p[0], p[1]]) as usize;
+        if 4 + str_len <= p.len()
+            && let Ok(s) = std::str::from_utf8(&p[4..4 + str_len])
+        {
+            let trimmed = s.trim_matches('\0').trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn parse_xyz_gps_box(p: &[u8], meta: &mut VideoMetadata) {
+    let Some(raw) = extract_qt_text_atom(p) else {
+        return;
+    };
+    if let Some((lat, lon)) = parse_iso6709_coords(&raw) {
+        meta.gps_lat = Some(lat);
+        meta.gps_lon = Some(lon);
+    }
+}
+
+/// Parse ISO-6709 GPS string such as `"+35.0116+135.7681/"` or `"+38.7139-009.1394+042.0/"`.
+pub fn parse_iso6709_coords(s: &str) -> Option<(f64, f64)> {
+    let clean = s.trim().trim_end_matches('/');
+    let bytes = clean.as_bytes();
+    if bytes.len() < 6 || (bytes[0] != b'+' && bytes[0] != b'-') {
+        return None;
+    }
+    let mut sign_positions = Vec::new();
+    for (idx, &ch) in bytes.iter().enumerate() {
+        if ch == b'+' || ch == b'-' {
+            sign_positions.push(idx);
+        }
+    }
+    if sign_positions.len() < 2 {
+        return None;
+    }
+    let lat_end = sign_positions[1];
+    let lon_end = sign_positions.get(2).copied().unwrap_or(clean.len());
+    let lat: f64 = clean.get(0..lat_end)?.parse().ok()?;
+    let lon: f64 = clean.get(lat_end..lon_end)?.parse().ok()?;
+    if (-90.0..=90.0).contains(&lat) && (-180.0..=180.0).contains(&lon) && (lat.abs() > 1e-6 || lon.abs() > 1e-6) {
+        Some((lat, lon))
+    } else {
+        None
+    }
+}
+
+fn probe_video_via_ffprobe(path: &std::path::Path) -> Option<VideoMetadata> {
+    let out = std::process::Command::new("ffprobe")
+        .args([
+            "-v",
+            "quiet",
+            "-print_format",
+            "json",
+            "-show_format",
+            "-show_streams",
+        ])
+        .arg(path)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let v: Value = serde_json::from_slice(&out.stdout).ok()?;
+    let mut meta = VideoMetadata::default();
+    if let Some(dur_s) = v
+        .get("format")
+        .and_then(|f| f.get("duration"))
+        .and_then(|d| d.as_str())
+        .and_then(|s| s.parse::<f64>().ok())
+        && dur_s > 0.0
+    {
+        meta.duration_ms = (dur_s * 1000.0).round() as u64;
+    }
+    if let Some(streams) = v.get("streams").and_then(|s| s.as_array()) {
+        for st in streams {
+            if st.get("codec_type").and_then(|c| c.as_str()) == Some("video") {
+                let w = st.get("width").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+                let h = st.get("height").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+                if w > 0 && h > 0 {
+                    meta.width = w;
+                    meta.height = h;
+                    break;
+                }
+            }
+        }
+    }
+    Some(meta)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -619,5 +972,68 @@ mod tests {
         let recipe = parse_fuji_makernote(&mn).unwrap();
         assert_eq!(recipe.film, "Classic Neg.");
         assert_eq!(recipe.dynamic_range.as_deref(), Some("DR400"));
+    }
+
+    #[test]
+    fn parses_isobmff_mp4_duration_rotated_dims_and_gps() {
+        fn bmff_box(tag: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+            let mut out = Vec::with_capacity(8 + payload.len());
+            out.extend_from_slice(&((8 + payload.len()) as u32).to_be_bytes());
+            out.extend_from_slice(tag);
+            out.extend_from_slice(payload);
+            out
+        }
+
+        // ftyp mp42
+        let mut ftyp_p = Vec::new();
+        ftyp_p.extend_from_slice(b"mp42");
+        ftyp_p.extend_from_slice(&0u32.to_be_bytes());
+        let mut mp4 = bmff_box(b"ftyp", &ftyp_p);
+
+        // mvhd v0: creation = 1_764_300_000 + QT_EPOCH_OFFSET_SECS, timescale = 1000, duration = 14_500ms
+        let mut mvhd_p = vec![0u8; 100];
+        let qt_ts = (1_764_300_000u64 + QT_EPOCH_OFFSET_SECS) as u32;
+        mvhd_p[4..8].copy_from_slice(&qt_ts.to_be_bytes());
+        mvhd_p[12..16].copy_from_slice(&1000u32.to_be_bytes());
+        mvhd_p[16..20].copy_from_slice(&14_500u32.to_be_bytes());
+        let mvhd = bmff_box(b"mvhd", &mvhd_p);
+
+        // tkhd v0: 1920x1080 rotated 90° CW (portrait phone video -> 1080x1920!)
+        let mut tkhd_p = vec![0u8; 84];
+        // 90° CW matrix: a=0, b=0x00010000, c=-0x00010000, d=0
+        tkhd_p[40..44].copy_from_slice(&0i32.to_be_bytes());
+        tkhd_p[44..48].copy_from_slice(&0x0001_0000i32.to_be_bytes());
+        tkhd_p[52..56].copy_from_slice(&(-0x0001_0000i32).to_be_bytes());
+        tkhd_p[56..60].copy_from_slice(&0i32.to_be_bytes());
+        tkhd_p[76..80].copy_from_slice(&(1920u32 << 16).to_be_bytes());
+        tkhd_p[80..84].copy_from_slice(&(1080u32 << 16).to_be_bytes());
+        let trak = bmff_box(b"trak", &bmff_box(b"tkhd", &tkhd_p));
+
+        // udta -> ©xyz GPS
+        let gps_str = b"+35.0116+135.7681/";
+        let mut xyz_p = Vec::new();
+        xyz_p.extend_from_slice(&(gps_str.len() as u16).to_be_bytes());
+        xyz_p.extend_from_slice(&[0x15, 0xC7]);
+        xyz_p.extend_from_slice(gps_str);
+        let udta = bmff_box(b"udta", &bmff_box(&[0xA9, b'x', b'y', b'z'], &xyz_p));
+
+        let mut moov_p = Vec::new();
+        moov_p.extend_from_slice(&mvhd);
+        moov_p.extend_from_slice(&trak);
+        moov_p.extend_from_slice(&udta);
+        mp4.extend_from_slice(&bmff_box(b"moov", &moov_p));
+        // Embed coincidental JPEG SOI inside mdat to verify jpeg_slice ignores MP4 containers!
+        mp4.extend_from_slice(&bmff_box(b"mdat", &[0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0xFF, 0xD9]));
+
+        assert!(is_video_container_bytes(&mp4));
+        assert!(jpeg_slice(&mp4).is_none());
+        let vm = parse_video_metadata(&mp4);
+        assert_eq!((vm.width, vm.height), (1080, 1920));
+        assert_eq!(vm.rotation_cw, 90);
+        assert_eq!(vm.duration_ms, 14_500);
+        assert_eq!(vm.captured_at, Some(1_764_300_000));
+        assert_eq!(vm.month_key.as_deref(), Some("2025-11"));
+        assert!((vm.gps_lat.unwrap() - 35.0116).abs() < 1e-4);
+        assert!((vm.gps_lon.unwrap() - 135.7681).abs() < 1e-4);
     }
 }

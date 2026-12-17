@@ -58,8 +58,9 @@ private def loadRgbaIntoBank (bankRef : IO.Ref TwoTierImageBank) (path : String)
   catch _ =>
     return false
 
-/-- Synthesize a warm, film-inspired RGBA8 photographic scene buffer for `--demo` / `--headless-golden`. -/
-private def makeDemoPhotoImage (variant : Nat) (w h : Nat) : RasterImage := Id.run do
+/-- Synthesize a warm, film-inspired RGBA8 photographic scene buffer (with optional `animPhase`
+motion for in-window `--demo` video playback!) for `--demo` / `--headless-golden`. -/
+private def makeDemoPhotoImage (variant : Nat) (w h : Nat) (animPhase : Nat := 0) : RasterImage := Id.run do
   let mut bytes := ByteArray.emptyWithCapacity (w * h * 4)
   let (tR, tG, tB, mR, mG, mB, bR, bG, bB, sx, sy, aR, aG, aB) :
       (Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat) :=
@@ -72,7 +73,10 @@ private def makeDemoPhotoImage (variant : Nat) (w h : Nat) : RasterImage := Id.r
     | 5 => (38, 38, 40, 124, 124, 126, 22, 22, 24, 62, 38, 214, 214, 210) -- Acros + Ye monochrome
     | 6 => (44, 52, 42, 116, 128, 98, 28, 34, 28, 48, 28, 216, 196, 144)  -- Forest portrait bokeh
     | _ => (84, 48, 42, 186, 118, 76, 36, 28, 32, 55, 44, 244, 188, 108)  -- Nostalgic Neg autumn
-  let sunX := (w * sx) / 100
+  let drift : Nat := (animPhase * 2) % 36
+  let sunShift : Int := if drift <= 18 then (drift : Int) - 9 else 27 - (drift : Int)
+  let sxEff : Nat := (max 12 (min 88 ((sx : Int) + sunShift))).toNat
+  let sunX := (w * sxEff) / 100
   let sunY := (h * sy) / 100
   let horizonY := (h * 58) / 100
   for y in [0:h] do
@@ -88,7 +92,7 @@ private def makeDemoPhotoImage (variant : Nat) (w h : Nat) : RasterImage := Id.r
           let dy := y - horizonY
           let span := max 1 (h - horizonY)
           let t := (dy * 255) / span
-          let ridge := ((x * 7 + variant * 19) % 23) / 3
+          let ridge := (((x + animPhase * 3) * 7 + variant * 19) % 23) / 3
           if dy < 8 + ridge then
             (bR / 2 + 12, bG / 2 + 12, bB / 2 + 14)
           else
@@ -99,12 +103,12 @@ private def makeDemoPhotoImage (variant : Nat) (w h : Nat) : RasterImage := Id.r
       let dyS := if y >= sunY then y - sunY else sunY - y
       let dist2 := dxS * dxS + dyS * dyS
       let glow := if dist2 < 1200 then (1200 - dist2) / 14 else 0
-      let grain := ((x * 13 + y * 29 + variant * 7) % 7)
+      let grain := ((x * 13 + y * 29 + variant * 7 + animPhase) % 7)
       let r := min 255 (baseR + (aR * glow) / 255 + grain)
       let g := min 255 (baseG + (aG * glow) / 255 + grain)
       let b := min 255 (baseB + (aB * glow) / 255 + grain)
       bytes := bytes.push r.toUInt8 |>.push g.toUInt8 |>.push b.toUInt8 |>.push 255
-  return { width := w, height := h, rgba := bytes, generation := 1 }
+  return { width := w, height := h, rgba := bytes, generation := max 1 (animPhase + 1) }
 
 private def populateDemoBank (bankRef : IO.Ref TwoTierImageBank) (tiles : List PhotoTile) :
     IO (List PhotoTile) := do
@@ -166,6 +170,9 @@ inductive BgCommand where
   | batchAddTag (shas : List String) (tag : String)
   | copyClipboard (sha : String)
   | openInFolder (tile : PhotoTile)
+  | openVideoPlayer (tile : PhotoTile)
+  | startVideoStream (tile : PhotoTile) (startMs : Nat) (muted : Bool) (demoMode : Bool)
+  | stopVideoStream
   | saveAs (tile : PhotoTile)
   | batchExport (tiles : List PhotoTile)
   | copyText (txt : String)
@@ -187,14 +194,173 @@ inductive BgUpdate where
   | syncFinished (msg : String)
   | message (msg : String)
   | syncBusy (busy : Bool)
+  | videoFrame (sha : String) (texKey : String) (posMs durMs : Nat)
+  | videoStopped (sha : String) (atEnd : Bool)
 
 private def pushUpdate (qRef : IO.Ref (Array BgUpdate)) (notify : IO Unit) (u : BgUpdate) : IO Unit := do
   qRef.modify (·.push u)
   notify
 
+private def readExactBytes (h : IO.FS.Stream) (count : Nat) : IO (Option ByteArray) := do
+  let mut acc := ByteArray.emptyWithCapacity count
+  while acc.size < count do
+    let rem := count - acc.size
+    let chunk ← h.read (USize.ofNat (min rem 65536))
+    if chunk.isEmpty then
+      return none
+    acc := acc ++ chunk
+  return some acc
+
+private def runFfmpegStream (sourceUrl seekArg : String) (fw fh startMs durMs myGen : Nat)
+    (sha liveKey : String) (muted : Bool)
+    (videoGenRef : IO.Ref Nat) (qRef : IO.Ref (Array BgUpdate))
+    (bankRef : IO.Ref TwoTierImageBank) (notify : IO Unit) : IO Bool := do
+  let vChild? ←
+    try
+      let p ← IO.Process.spawn {
+        cmd := "ffmpeg"
+        args := #[
+          "-nostdin", "-hide_banner", "-loglevel", "quiet",
+          "-ss", seekArg, "-re", "-i", sourceUrl,
+          "-vf", s!"scale={fw}:{fh}",
+          "-r", "24", "-pix_fmt", "rgba", "-f", "rawvideo", "-"
+        ]
+        stdin := .null
+        stdout := .piped
+        stderr := .null
+      }
+      pure (some p)
+    catch _ =>
+      pure none
+  match vChild? with
+  | none => pure false
+  | some vChild =>
+    let aChild? ←
+      if muted then
+        pure none
+      else
+        try
+          let ac ← IO.Process.spawn {
+            cmd := "ffplay"
+            args := #["-nodisp", "-autoexit", "-loglevel", "quiet", "-ss", seekArg, sourceUrl]
+            stdin := .null, stdout := .null, stderr := .null
+          }
+          pure (some ac)
+        catch _ =>
+          pure none
+    let frameBytes := fw * fh * 4
+    let outStream := IO.FS.Stream.ofHandle vChild.stdout
+    let mut frameIdx : Nat := 0
+    let mut gotAnyFrame := false
+    while (← videoGenRef.get) == myGen do
+      let chunk? ←
+        try
+          readExactBytes outStream frameBytes
+        catch _ =>
+          pure none
+      match chunk? with
+      | none =>
+        break
+      | some buf =>
+        gotAnyFrame := true
+        frameIdx := frameIdx + 1
+        let posNow := min durMs (startMs + (frameIdx * 1000) / 24)
+        let img : RasterImage := { width := fw, height := fh, rgba := buf, generation := frameIdx + 1 }
+        bankRef.modify fun b => (b.putViewer liveKey img).1
+        pushUpdate qRef notify (.videoFrame sha liveKey posNow durMs)
+    try
+      vChild.kill
+    catch _ =>
+      pure ()
+    try
+      let _ ← vChild.wait
+    catch _ =>
+      pure ()
+    if let some ac := aChild? then
+      try
+        ac.kill
+      catch _ =>
+        pure ()
+      try
+        let _ ← ac.wait
+      catch _ =>
+        pure ()
+    pure gotAnyFrame
+
+private def spawnVideoPlayback (tile : PhotoTile) (startMs : Nat) (muted demoMode : Bool)
+    (videoGenRef : IO.Ref Nat) (qRef : IO.Ref (Array BgUpdate))
+    (bankRef : IO.Ref TwoTierImageBank) (notify : IO Unit) : IO Unit := do
+  let myGen ← videoGenRef.modifyGet fun g => (g + 1, g + 1)
+  let _ ← IO.asTask (prio := .dedicated) do
+    let sha := tile.sha256
+    let liveKey := s!"video-live://{sha}"
+    let mut sourceUrl := ""
+    let mut durMs := max 1000 tile.durationMs
+    let mut origW := if tile.widthPx > 0 then tile.widthPx else 1920
+    let mut origH := if tile.heightPx > 0 then tile.heightPx else 1080
+    if !demoMode then
+      if (← System.FilePath.pathExists ⟨tile.localPath⟩) then
+        sourceUrl := tile.localPath
+      else
+        match ← rpcResolveVideo sha with
+        | .ok r =>
+          sourceUrl := if !r.videoPath.isEmpty then r.videoPath else r.streamUrl
+          if r.durationMs > 0 then durMs := r.durationMs
+          if r.width > 0 && r.height > 0 then
+            origW := r.width
+            origH := r.height
+        | .error _ => pure ()
+
+    let mut streamedViaFfmpeg := false
+    if !sourceUrl.isEmpty then
+      let maxEdge : Nat := 960
+      let (fw0, fh0) :=
+        if origW >= origH then
+          let w := min maxEdge origW
+          (w, max 2 ((origH * w) / max 1 origW))
+        else
+          let h := min maxEdge origH
+          (max 2 ((origW * h) / max 1 origH), h)
+      let fw := max 2 ((fw0 / 2) * 2)
+      let fh := max 2 ((fh0 / 2) * 2)
+      let secWhole := startMs / 1000
+      let secMillis := startMs % 1000
+      let msPad :=
+        if secMillis < 10 then s!"00{secMillis}"
+        else if secMillis < 100 then s!"0{secMillis}"
+        else toString secMillis
+      let seekArg := s!"{secWhole}.{msPad}"
+      streamedViaFfmpeg ←
+        runFfmpegStream sourceUrl seekArg fw fh startMs durMs myGen sha liveKey muted videoGenRef qRef bankRef notify
+
+    if !streamedViaFfmpeg then
+      -- Offline `--demo` or no-ffmpeg host fallback: smooth 24 FPS animated cinema playback
+      let variant := sha.toList.foldl (fun acc c => acc + c.toNat) 0
+      let (dw, dh) := if origH > origW then (216, 320) else (320, 180)
+      let mut pos := startMs
+      let mut phase := startMs / 42
+      while (← videoGenRef.get) == myGen && pos < durMs do
+        phase := phase + 1
+        let img := makeDemoPhotoImage variant dw dh phase
+        bankRef.modify fun b => (b.putViewer liveKey img).1
+        pushUpdate qRef notify (.videoFrame sha liveKey pos durMs)
+        IO.sleep 42
+        pos := min durMs (pos + 42)
+
+    if (← videoGenRef.get) == myGen then
+      pushUpdate qRef notify (.videoStopped sha true)
+
 private def spawnCommand (cmd : BgCommand) (qRef : IO.Ref (Array BgUpdate))
     (bankRef : IO.Ref TwoTierImageBank) (inFlightRef : IO.Ref (Std.HashSet String))
-    (failedRef : IO.Ref (Std.HashSet String)) (notify : IO Unit) : IO Unit := do
+    (failedRef : IO.Ref (Std.HashSet String)) (videoGenRef : IO.Ref Nat) (notify : IO Unit) : IO Unit := do
+  match cmd with
+  | .startVideoStream tile startMs muted demoMode =>
+    spawnVideoPlayback tile startMs muted demoMode videoGenRef qRef bankRef notify
+    return
+  | .stopVideoStream =>
+    let _ ← videoGenRef.modifyGet fun g => (g + 1, g + 1)
+    return
+  | _ => pure ()
   let _ ← IO.asTask (prio := .dedicated) do
     match cmd with
     | .refreshAll demoForced =>
@@ -263,6 +429,12 @@ private def spawnCommand (cmd : BgCommand) (qRef : IO.Ref (Array BgUpdate))
       match ← openInFolder tile with
       | .ok msg => pushUpdate qRef notify (.message msg)
       | .error err => pushUpdate qRef notify (.message s!"Open folder: {err}")
+    | .openVideoPlayer tile =>
+      match ← openVideoExternal tile with
+      | .ok msg => pushUpdate qRef notify (.message msg)
+      | .error err => pushUpdate qRef notify (.message s!"Video player: {err}")
+    | .startVideoStream .. | .stopVideoStream =>
+      pure ()
     | .saveAs tile =>
       match ← savePhotoAs tile with
       | .ok msg => pushUpdate qRef notify (.message msg)
@@ -368,8 +540,11 @@ private structure LiveModel where
   cropDragStartX : Int := 0
   cropDragStartY : Int := 0
   cropDragOrigBox : CropBox := {}
+  videoScrubDragging : Bool := false
   viewerTexKey : Option String := none
   viewerHiResSha : Option String := none
+  lightboxComp : Option Ui.LightboxComposite := none
+  compSeq : Nat := 1
   sharpenPending : Bool := false
   zoomSeq : Nat := 0
   activitySeq : Nat := 0
@@ -431,6 +606,21 @@ private def applyUpdateModel (m : LiveModel) (u : BgUpdate) : LiveModel :=
   | .syncFinished msg => { m with ui := { st with syncBusy := false, statusMessage := msg } }
   | .message msg => { m with ui := { st with statusMessage := msg } }
   | .syncBusy b => { m with ui := { st with syncBusy := b } }
+  | .videoFrame sha texKey posMs durMs =>
+    if st.viewerSha == some sha && st.videoPlaying then
+      { m with
+        viewerTexKey := some texKey
+        compSeq := m.compSeq + 1
+        ui := { st with videoPosMs := posMs, videoDurationMs := max st.videoDurationMs durMs } }
+    else m
+  | .videoStopped sha atEnd =>
+    if st.viewerSha == some sha then
+      let dur := st.videoDurationMs
+      { m with ui := { st with
+          videoPlaying := false
+          videoPosMs := if atEnd && dur > 0 then dur else st.videoPosMs
+          hudVisible := true } }
+    else m
 
 private def currentViewportLogical (rt : Runtime.RuntimeState LiveModel) : Int × Int :=
   let sc := rt.wayland.scale120
@@ -443,11 +633,30 @@ private def currentLightboxGeom (rt : Runtime.RuntimeState LiveModel) (st : Foli
   let (vw, vh) := currentViewportLogical rt
   let curTile := st.viewerSha.bind (findTileBySha st.tiles)
   let (natW, natH) : Nat × Nat :=
-    match rt.vulkan.images[0]? with
-    | some im => if im.width > 1 && im.height > 1 then (im.width, im.height) else (curTile.map (·.effectiveDims) |>.getD (3, 2))
-    | none => curTile.map (·.effectiveDims) |>.getD (3, 2)
+    match rt.app.lightboxComp with
+    | some c =>
+      if c.mainW > 1 && c.mainH > 1 then (c.mainW, c.mainH)
+      else (curTile.map (·.effectiveDims) |>.getD (3, 2))
+    | none =>
+      match rt.vulkan.images[0]? with
+      | some im => if im.width > 1 && im.height > 1 then (im.width, im.height) else (curTile.map (·.effectiveDims) |>.getD (3, 2))
+      | none => curTile.map (·.effectiveDims) |>.getD (3, 2)
   computeLightboxGeom vw vh st.inspectorOpen st.cropActive natW natH
     (zoomOverride.getD st.viewerZoomPct) st.viewerPanX st.viewerPanY
+
+private def releaseAllDrags (m : LiveModel) : LiveModel :=
+  { m with
+    panDragging := false
+    cropDrag := .none
+    videoScrubDragging := false
+    pressDownOnStage := false
+    didDrag := false
+    ui := { m.ui with shellLayout := { m.ui.shellLayout with resizingDivider := false } } }
+
+private def paletteFocusChange (before after : LiveModel) (_ : Event) : Option Nat :=
+  if before.ui.kitPalette.isOpen == after.ui.kitPalette.isOpen then none
+  else if after.ui.kitPalette.isOpen then some Ui.widSearchInput
+  else none
 
 private def dragCropBox (mode : CropDragMode) (orig : CropBox) (dxM dyM : Int) : CropBox :=
   let minSz : Int := 80
@@ -496,7 +705,8 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
   let scheduleSharpen (mm : LiveModel) : LiveModel :=
     match mm.ui.viewerSha with
     | some sha =>
-      if mm.ui.viewerZoomPct >= 150 && mm.viewerHiResSha != some sha && !mm.ui.demoMode then
+      let isVid := (findTileBySha mm.ui.tiles sha).map (·.isVideo) |>.getD false
+      if !isVid && mm.ui.viewerZoomPct >= 150 && mm.viewerHiResSha != some sha && !mm.ui.demoMode then
         { mm with sharpenPending := true, zoomSeq := mm.zoomSeq + 1 }
       else mm
     | none => mm
@@ -508,8 +718,10 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
       ui := s1
       viewerTexKey := none
       viewerHiResSha := none
+      lightboxComp := none
+      videoScrubDragging := false
       sharpenPending := false
-      pendingCmds := m.pendingCmds ++ [.renderLightbox sha 2048 prefetch] }, some vp)
+      pendingCmds := m.pendingCmds ++ [.stopVideoStream, .renderLightbox sha 2048 prefetch] }, some vp)
 
   let stepLightbox (s : FolioState) (delta : Int) : LiveModel × Damage :=
     let s1 := reduce s (.stepViewer delta)
@@ -519,9 +731,45 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
         ui := s1
         viewerTexKey := none
         viewerHiResSha := none
+        lightboxComp := none
+        videoScrubDragging := false
         sharpenPending := false
-        pendingCmds := m.pendingCmds ++ [.renderLightbox nextSha 2048 (viewerNeighborShas s1)] }, some vp)
-    | none => onlyUi s1
+        pendingCmds := m.pendingCmds ++ [.stopVideoStream, .renderLightbox nextSha 2048 (viewerNeighborShas s1)] }, some vp)
+    | none => withCmd s1 .stopVideoStream
+
+  let toggleVideoPlayCmd (s : FolioState) : LiveModel × Damage :=
+    match s.viewerSha.bind (findTileBySha s.tiles) with
+    | some tile =>
+      if !tile.isVideo then (m, none)
+      else
+        let s1 := reduce s .toggleVideoPlay
+        if s1.videoPlaying then
+          withCmd s1 (.startVideoStream tile s1.videoPosMs s1.videoMuted s1.demoMode)
+        else
+          withCmd s1 .stopVideoStream
+    | none => (m, none)
+
+  let seekVideoCmd (s : FolioState) (nextPosMs : Nat) (restartIfPlaying : Bool := true) : LiveModel × Damage :=
+    match s.viewerSha.bind (findTileBySha s.tiles) with
+    | some tile =>
+      if !tile.isVideo then (m, none)
+      else
+        let s1 := reduce s (.seekVideoTo nextPosMs)
+        if s1.videoPlaying && restartIfPlaying then
+          withCmd s1 (.startVideoStream tile s1.videoPosMs s1.videoMuted s1.demoMode)
+        else
+          onlyUi s1
+    | none => (m, none)
+
+  let scrubPosAtX (s : FolioState) (lx : Int) : Nat :=
+    let g := currentLightboxGeom rt s
+    let visCount := (visibleTiles s).length
+    let hasStrip := visCount > 1 && g.stageW >= 420 && vh >= 480
+    let tr := Ui.videoScrubTrackLogical g.stageW vh hasStrip
+    let curTile := s.viewerSha.bind (findTileBySha s.tiles)
+    let dur := max 1000 (max s.videoDurationMs (curTile.map (·.durationMs) |>.getD 0))
+    let rel := clampInt 0 tr.w (lx - tr.x)
+    ((rel * (dur : Int)) / max 1 tr.w).toNat
 
   let doToggleFav (s : FolioState) (sha : String) : LiveModel × Damage :=
     let s1 := reduce s (.toggleFavorite sha)
@@ -545,6 +793,7 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
     let s := { s0 with paletteOpen := false, kitPalette := s0.kitPalette.close }
     if it.id == "nav:all" then onlyUi (reduce s (.setNavSection .allPhotos))
     else if it.id == "nav:fav" then onlyUi (reduce s (.setNavSection .favorites))
+    else if it.id == "nav:videos" then onlyUi (reduce s (.setNavSection .videos))
     else if it.id == "nav:edits" then onlyUi (reduce s (.setNavSection .recentEdits))
     else if it.id == "nav:sync" then onlyUi (reduce s (.setNavSection .sync))
     else if it.id == "cmd:focus" then onlyUi (reduce s .toggleSidebar)
@@ -567,7 +816,21 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
       else match s.viewerSha with | some v => [v] | none => []
     let primSha? := s.selection.primary.orElse (fun _ => targets.head?)
     if it.id == "ctx:open" then
-      match primSha? with | some sha => openSha s sha | none => onlyUi s
+      match primSha? with
+      | some sha =>
+        let (mOpen, dOpen) := openSha s sha
+        if (findTileBySha s.tiles sha).map (·.isVideo) |>.getD false then
+          match findTileBySha mOpen.ui.tiles sha with
+          | some tile =>
+            let sPlay := reduce mOpen.ui (.setVideoPlaying true)
+            ({ mOpen with ui := sPlay, pendingCmds := mOpen.pendingCmds ++ [.startVideoStream tile 0 sPlay.videoMuted sPlay.demoMode] }, dOpen)
+          | none => (mOpen, dOpen)
+        else (mOpen, dOpen)
+      | none => onlyUi s
+    else if it.id == "ctx:extplayer" then
+      match primSha?.bind (findTileBySha s.tiles) with
+      | some tile => withCmd { s with statusMessage := s!"Opening {tile.stem} in video player…" } (.openVideoPlayer tile)
+      | none => onlyUi s
     else if it.id == "ctx:folder" then
       match primSha?.bind (findTileBySha s.tiles) with
       | some tile => withCmd { s with statusMessage := s!"Opening {tile.stem} in folder…" } (.openInFolder tile)
@@ -618,7 +881,8 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
 
   | .imeBatch _ _ commit pre _ _ =>
     if st.kitPalette.isOpen then
-      let kp := (st.kitPalette.insertText commit).setPreedit pre
+      let kp1 := if commit.isEmpty then st.kitPalette else st.kitPalette.insertText commit
+      let kp := kp1.setPreedit pre
       onlyUi { st with kitPalette := kp, paletteQuery := kp.query }
     else (m, none)
 
@@ -642,6 +906,8 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
       onlyUi (reduce st (.setNavSection .allPhotos))
     else if eid == Ui.idNavFavorites then
       onlyUi (reduce st (.setNavSection .favorites))
+    else if eid == Ui.idNavVideos then
+      onlyUi (reduce st (.setNavSection .videos))
     else if eid == Ui.idNavRecentEdits then
       onlyUi (reduce st (.setNavSection .recentEdits))
     else if eid == Ui.idNavSync || eid == Ui.idBtnSyncPill then
@@ -683,8 +949,25 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
     else if eid == Ui.idBtnClearFilter then
       onlyUi { st with activeTag := "", activeRecipe := "", navSection := .allPhotos }
     else if eid == Ui.idViewerClose then
-      onlyUi { st with viewerSha := none, viewerTexId := none, viewerZoomPct := minZoomPct,
-                       viewerPanX := 0, viewerPanY := 0, hudVisible := true, inspectorOpen := false, cropActive := false }
+      withCmd { st with viewerSha := none, viewerTexId := none, viewerZoomPct := minZoomPct,
+                        viewerPanX := 0, viewerPanY := 0, hudVisible := true, inspectorOpen := false,
+                        cropActive := false, videoPlaying := false, videoPosMs := 0 } .stopVideoStream
+    else if eid == Ui.idVideoPlayPause || eid == Ui.idVideoCenterPlay then
+      toggleVideoPlayCmd st
+    else if eid == Ui.idVideoMute then
+      let s1 := reduce st .toggleVideoMute
+      match s1.viewerSha.bind (findTileBySha s1.tiles) with
+      | some tile =>
+        if s1.videoPlaying && !s1.demoMode then
+          withCmd s1 (.startVideoStream tile s1.videoPosMs s1.videoMuted s1.demoMode)
+        else onlyUi s1
+      | none => onlyUi s1
+    else if eid == Ui.idVideoExternal then
+      match st.viewerSha.bind (findTileBySha st.tiles) with
+      | some tile => withCmd { st with statusMessage := s!"Opening {tile.stem} in video player…" } (.openVideoPlayer tile)
+      | none => (m, none)
+    else if eid == Ui.idVideoScrubBar then
+      (bump m, none)
     else if eid == Ui.idViewerInfoCard then
       (bump m, none)
     else if eid == Ui.idViewerPrev then
@@ -778,7 +1061,15 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
     ({ m with lastEventMs := ms }, none)
 
   | .scroll x y dx dy =>
-    if st.kitPalette.isOpen || st.tagPromptOpen then (m, none)
+    let lx : Int := x / (subPerPx : Int)
+    let ly : Int := y / (subPerPx : Int)
+    if st.kitPalette.isOpen then
+      let filtered := st.kitPalette.filterItems (Ui.buildPaletteCatalog st)
+      let kp' := st.kitPalette.onScroll filtered.size dy
+      if kp' == st.kitPalette then (m, none)
+      else onlyUi { st with kitPalette := kp' }
+    else if st.tagPromptOpen || st.kitContextMenu.isSome then
+      (m, none)
     else if st.viewerSha.isSome then
       let ctrlHeld := (m.modsHeld &&& 0x0A) != 0
       if ctrlHeld && !st.cropActive then
@@ -788,8 +1079,6 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
         if targetPct == st.viewerZoomPct then (m, none)
         else
           let gNew := currentLightboxGeom rt st (some targetPct)
-          let lx : Int := x / (subPerPx : Int)
-          let ly : Int := y / (subPerPx : Int)
           let s1 := reduce { st with hudVisible := true }
             (.setZoomAt targetPct (lx - gNew.stageW / 2) (ly - vh / 2) gNew.maxPanX gNew.maxPanY)
           (scheduleSharpen (bump { m with ui := s1, swipeAccumX := 0 }), some vp)
@@ -806,12 +1095,15 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
         else ({ m with swipeAccumX := nextAcc }, none)
       else (m, none)
     else
-      let limit := (rt.scrollRegions.find? (·.id == Ui.idGridScroll)).map (·.limitY) |>.getD 0
-      let step := (dy * 165) / 100
-      let nextInt := Int.ofNat st.scrollYSub + step
-      let clamped := if nextInt < 0 then 0 else min limit nextInt.toNat
-      if clamped == st.scrollYSub then (m, none)
-      else onlyUi { st with scrollYSub := clamped }
+      let sbW : Int := if st.sidebarHidden then 0 else st.shellLayout.effectiveSidebarWidthPx
+      if lx < sbW then (m, none)
+      else
+        let limit := (rt.scrollRegions.find? (·.id == Ui.idGridScroll)).map (·.limitY) |>.getD 0
+        let step := (dy * 165) / 100
+        let nextInt := Int.ofNat st.scrollYSub + step
+        let clamped := if nextInt < 0 then 0 else min limit nextInt.toNat
+        if clamped == st.scrollYSub then (m, none)
+        else onlyUi { st with scrollYSub := clamped }
 
   | .scrollTo _ off =>
     onlyUi { st with scrollYSub := off }
@@ -826,6 +1118,13 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
         match activated? with
         | some it => executeContextAction { st with kitContextMenu := nextMenu? } it
         | none => onlyUi { st with kitContextMenu := nextMenu? }
+      else (m, none)
+    -- 1b. Outside-click dismissal when `CommandPalette` modal is open
+    else if btn == 0x110 && down && st.kitPalette.isOpen then
+      let hitsAt := rt.hitRegions.filter (fun (_, r) => r.contains x y)
+      let inCard := hitsAt.any (fun (id, _) => id == paletteCardHitId || id >= paletteRowHitBase)
+      if !inCard then
+        onlyUi { st with paletteOpen := false, kitPalette := st.kitPalette.close }
       else (m, none)
     -- 2. Resizable 220px sidebar divider grab & double-click reset (when in Library view)
     else if btn == 0x110 && st.viewerSha.isNone && !st.sidebarHidden && !st.kitPalette.isOpen then
@@ -854,14 +1153,19 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
         onlyUi { s1 with kitContextMenu := some menu }
       | none =>
         onlyUi { st with kitContextMenu := none }
-    -- 4. Lightbox stage pan/crop/double-click zoom
+    -- 4. Lightbox stage pan/crop/video-scrub/double-click zoom
     else if btn == 0x110 && st.viewerSha.isSome && !st.kitPalette.isOpen && !st.tagPromptOpen then
       let g := currentLightboxGeom rt st
+      let curIsVid := (st.viewerSha.bind (findTileBySha st.tiles)).map (·.isVideo) |>.getD false
       if down then
-        let hitControl := (hitTest rt.hitRegions x y).isSome
-        if hitControl || lx >= g.stageW then
-          (bump { m with pressDownOnStage := false, panDragging := false, cropDrag := .none }, none)
-        else if st.cropActive then
+        let hitOpt := hitTest rt.hitRegions x y
+        if hitOpt == some Ui.idVideoScrubBar && curIsVid then
+          let targetPos := scrubPosAtX st lx
+          let (mSeek, dSeek) := seekVideoCmd st targetPos false
+          ({ mSeek with videoScrubDragging := true, pressDownOnStage := false, panDragging := false, cropDrag := .none }, dSeek)
+        else if hitOpt.isSome || lx >= g.stageW then
+          (bump { m with pressDownOnStage := false, panDragging := false, cropDrag := .none, videoScrubDragging := false }, none)
+        else if st.cropActive && !curIsVid then
           let cb := st.cropBox.clamp
           let cropX := g.imgX + (g.drawW * (cb.xM : Int)) / 1000
           let cropY := g.imgY + (g.drawH * (cb.yM : Int)) / 1000
@@ -881,11 +1185,18 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
                          panDragging := st.viewerZoomPct > minZoomPct, panStartX := lx, panStartY := ly,
                          panOrigX := st.viewerPanX, panOrigY := st.viewerPanY }, none)
       else
-        if m.cropDrag != .none then
+        if m.videoScrubDragging then
+          let targetPos := scrubPosAtX st lx
+          let (mSeek, dSeek) := seekVideoCmd st targetPos true
+          ({ mSeek with videoScrubDragging := false, pressDownOnStage := false }, dSeek)
+        else if m.cropDrag != .none then
           (bump { m with cropDrag := .none, pressDownOnStage := false }, none)
         else if m.pressDownOnStage && !m.didDrag && !st.cropActive then
           if st.inspectorOpen then
             (bump { m with ui := { st with inspectorOpen := false }, pressDownOnStage := false, panDragging := false }, some vp)
+          else if curIsVid && st.viewerZoomPct <= minZoomPct then
+            let (mTog, dTog) := toggleVideoPlayCmd st
+            ({ mTog with pressDownOnStage := false, panDragging := false }, dTog)
           else
             let elapsed : UInt32 := m.lastEventMs - m.lastClickMs
             let isDbl := m.lastClickMs != 0 && elapsed <= 340 &&
@@ -910,13 +1221,18 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
     let m := { m with lastPointerX := lx, lastPointerY := ly }
     if let some cm := st.kitContextMenu then
       let cm' := ContextMenu.onPointerMove cm vw vh lx ly
-      ({ m with ui := { st with kitContextMenu := some cm' } }, some vp)
+      let changed := cm' != cm
+      ({ m with ui := { st with kitContextMenu := some cm' } }, if changed then some vp else none)
     else if st.shellLayout.resizingDivider then
       let (sh', changed) := st.shellLayout.onDividerDrag lx
       ({ m with ui := { st with shellLayout := sh' } }, if changed then some vp else none)
     else if st.viewerSha.isSome && !st.kitPalette.isOpen && !st.tagPromptOpen then
       let g := currentLightboxGeom rt st
-      if m.cropDrag != .none && st.cropActive then
+      if m.videoScrubDragging then
+        let targetPos := scrubPosAtX st lx
+        if targetPos == st.videoPosMs then (m, none)
+        else (bump { m with ui := reduce st (.seekVideoTo targetPos) }, some vp)
+      else if m.cropDrag != .none && st.cropActive then
         let dxM : Int := ((lx - m.cropDragStartX) * 1000) / max 1 g.drawW
         let dyM : Int := ((ly - m.cropDragStartY) * 1000) / max 1 g.drawH
         (bump { m with ui := reduce st (.setCropBox (dragCropBox m.cropDrag m.cropDragOrigBox dxM dyM)) }, some vp)
@@ -924,16 +1240,24 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
         let moved := Int.natAbs (lx - m.pressDownX) > 4 || Int.natAbs (ly - m.pressDownY) > 4
         let nextPanX := clampInt (-g.maxPanX) g.maxPanX (m.panOrigX + (lx - m.panStartX))
         let nextPanY := clampInt (-g.maxPanY) g.maxPanY (m.panOrigY + (ly - m.panStartY))
-        (bump { m with didDrag := m.didDrag || moved, ui := { st with viewerPanX := nextPanX, viewerPanY := nextPanY } }, some vp)
+        if nextPanX == st.viewerPanX && nextPanY == st.viewerPanY then
+          ({ m with didDrag := m.didDrag || moved }, none)
+        else
+          (bump { m with didDrag := m.didDrag || moved, ui := { st with viewerPanX := nextPanX, viewerPanY := nextPanY } }, some vp)
       else
         let m1 := bump m
         if !st.hudVisible then ({ m1 with ui := { st with hudVisible := true } }, some vp)
-        else (m1, some vp)
+        else (m1, none)
     else
-      (m, some vp)
+      -- Idle pointer motion relies on `LeanUI.Runtime.addHoverTransition` partial damage (0 full-window redraws)
+      (m, none)
 
   | .pointerLeave =>
-    ({ m with panDragging := false, cropDrag := .none, pressDownOnStage := false }, some vp)
+    (releaseAllDrags m, none)
+
+  | .windowFocus focused =>
+    if focused then (m, none)
+    else (releaseAllDrags { m with modsHeld := 0 }, none)
 
   | .modifiers mods =>
     ({ m with modsHeld := mods }, none)
@@ -959,87 +1283,134 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
     let shift := (nextMods &&& 0x01) != 0
     let onlyUi0 (nextUi : FolioState) : LiveModel × Damage := ({ m0 with ui := nextUi }, some vp)
 
-    -- Route to `LeanUI.Kit.CommandPalette` first
-    let catalog := Ui.buildPaletteCatalog st
-    let filtered := st.kitPalette.filterItems catalog
-    let (kpNext, activated?, palConsumed) := st.kitPalette.onKey filtered sym nextMods isRepeat
-    if palConsumed then
-      let s1 := { st with kitPalette := kpNext, paletteOpen := kpNext.isOpen, paletteQuery := kpNext.query }
-      match activated? with
-      | some it => executePaletteItem s1 it
+    -- 1. Route to open `LeanUI.Kit.ContextMenu` first (keyboard Up/Down/Left/Right/Enter/Esc)
+    if let some cm := st.kitContextMenu then
+      let (nextCm, chosen?) := ContextMenu.onKey cm sym
+      let s1 := { st with kitContextMenu := nextCm }
+      match chosen? with
+      | some it => executeContextAction s1 it
       | none => onlyUi0 s1
-    else if symBit != 0 then
-      ({ m0 with ui := st }, none)
-    else if sym == 0xFF1B then
-      onlyUi0 (reduce st .escape)
-    else if ctrl && (sym == 0x62 || sym == 0x42) then -- Cmd/Ctrl+B sidebar toggle
-      onlyUi0 (reduce st .toggleSidebar)
-    else if ctrl && (sym == 0x61 || sym == 0x41) && st.viewerSha.isNone then -- Cmd/Ctrl+A select all
-      onlyUi0 (reduce st .selectAllVisible)
-    else if sym == 0xFF0D && st.viewerSha.isNone && !st.selection.selected.isEmpty then -- Return opens primary selected
-      match st.selection.primary.orElse (fun _ => st.selection.selected.head?) with
-      | some sha => openSha st sha
-      | none => (m0, none)
-    else if (sym == 0xFFFF || sym == 0xFF08) && st.viewerSha.isNone && !st.selection.selected.isEmpty then -- Delete/Backspace batch trash
-      let targets := st.selection.selected
-      let s1 := reduce st (.batchTrashLocal targets)
-      ({ m0 with ui := { s1 with statusMessage := s!"Moved {targets.length} photos to Trash (30d)" },
-                 pendingCmds := m0.pendingCmds ++ [.batchTrash targets] }, some vp)
-    else if ctrl && (sym == 0x63 || sym == 0x43) && st.viewerSha.isSome then
-      match st.viewerSha with
-      | some sha => ({ m0 with pendingCmds := m0.pendingCmds ++ [.copyClipboard sha] }, some vp)
-      | none => (m0, none)
-    else if shift && (sym == 0x63 || sym == 0x43) && st.viewerSha.isSome then
-      onlyUi0 (reduce st .toggleCrop)
-    else if sym == 0xFF0D && st.cropActive then
-      match st.viewerSha with
-      | some sha =>
-        let s1 := reduce st (.saveCrop sha)
-        let tile := findTileBySha s1.tiles sha
-        ({ m0 with ui := s1, pendingCmds := m0.pendingCmds ++ [.setEdit sha (tile.map (·.rotateCw) |>.getD 0) (tile.bind (·.crop))] }, some vp)
-      | none => (m0, none)
-    else if sym == 0x20 && st.viewerSha.isSome && !st.cropActive then
-      onlyUi0 (reduce st .toggleHud)
-    else if (sym == 0x66 || sym == 0x46) && st.viewerSha.isSome then
-      match st.viewerSha with | some sha => doToggleFav st sha | none => (m0, none)
-    else if (sym == 0x66 || sym == 0x46) && st.viewerSha.isNone then
-      if st.selection.count > 1 then doBatchFav st st.selection.selected
-      else onlyUi0 (reduce st (.setSourceFilter (if st.sourceFilter == .fuji then .all else .fuji)))
-    else if sym == 0x5B && st.viewerSha.isSome then
-      match st.viewerSha with | some sha => doRotate st sha false | none => (m0, none)
-    else if sym == 0x5D && st.viewerSha.isSome then
-      match st.viewerSha with | some sha => doRotate st sha true | none => (m0, none)
-    else if (sym == 0x69 || sym == 0x49) && st.viewerSha.isSome then
-      onlyUi0 (reduce st .toggleInspector)
-    else if (sym == 0xFF51 || sym == 0x68) && st.viewerSha.isSome then
-      stepLightbox st (-1)
-    else if (sym == 0xFF53 || sym == 0x6C) && st.viewerSha.isSome then
-      stepLightbox st 1
-    else if sym == 0x2B || sym == 0x3D then
-      if st.viewerSha.isSome then (scheduleSharpen (bump { m0 with ui := reduce st (.zoomBy 50) }), some vp)
-      else onlyUi0 (reduce st (.gridZoomBy 24))
-    else if sym == 0x2D then
-      if st.viewerSha.isSome then onlyUi0 (reduce st (.zoomBy (-50)))
-      else onlyUi0 (reduce st (.gridZoomBy (-24)))
-    else if sym == 0x30 && st.viewerSha.isSome then
-      onlyUi0 (reduce st .resetZoom)
-    else if sym == 0x74 || sym == 0x54 then
-      onlyUi0 (reduce st .toggleTheme)
-    else if sym == 0x72 || sym == 0x52 then
-      ({ m0 with pendingCmds := m0.pendingCmds ++ [.refreshAll m0.demoForced] }, some vp)
-    else if sym == 0x31 && st.viewerSha.isNone then
-      onlyUi0 (reduce st (.setNavSection .allPhotos))
-    else if sym == 0x32 && st.viewerSha.isNone then
-      onlyUi0 (reduce st (.setNavSection .favorites))
-    else if sym == 0x33 && st.viewerSha.isNone then
-      onlyUi0 (reduce st (.setNavSection .recentEdits))
-    else if sym == 0x34 && st.viewerSha.isNone then
-      onlyUi0 (reduce st (.setNavSection .sync))
     else
-      (m0, none)
+      -- 2. Route to `LeanUI.Kit.CommandPalette` (only filtering catalog on navigation / activation keys)
+      let navOrEnter := [0xff0d, 0xff8d, 0xff52, 0xff97, 0xff54, 0xff99, 0xff50, 0xff57].contains sym
+      let filtered :=
+        if st.kitPalette.isOpen && navOrEnter then st.kitPalette.filterItems (Ui.buildPaletteCatalog st)
+        else #[]
+      let (kpNext, activated?, palConsumed) := st.kitPalette.onKey filtered sym nextMods isRepeat
+      if palConsumed then
+        let mClean := releaseAllDrags m0
+        let s1 := { mClean.ui with kitPalette := kpNext, paletteOpen := kpNext.isOpen, paletteQuery := kpNext.query }
+        match activated? with
+        | some it => executePaletteItem s1 it
+        | none => ({ mClean with ui := s1 }, some vp)
+      else if ctrl && !shift && (sym == 0x66 || sym == 0x46) then -- Cmd/Ctrl+F also opens search palette
+        let mClean := releaseAllDrags m0
+        ({ mClean with ui := reduce mClean.ui .togglePalette }, some vp)
+      else if symBit != 0 then
+        ({ m0 with ui := st }, none)
+      else if sym == 0xFF1B then
+        let mClean := releaseAllDrags m0
+        let sEsc := reduce mClean.ui .escape
+        let stopVid := mClean.ui.viewerSha.isSome && sEsc.viewerSha.isNone
+        ({ mClean with
+           ui := sEsc
+           lightboxComp := if sEsc.viewerSha.isNone then none else mClean.lightboxComp
+           pendingCmds := mClean.pendingCmds ++ (if stopVid then [.stopVideoStream] else []) }, some vp)
+      else if ctrl && (sym == 0x62 || sym == 0x42) then -- Cmd/Ctrl+B sidebar toggle
+        onlyUi0 (reduce st .toggleSidebar)
+      else if ctrl && (sym == 0x61 || sym == 0x41) && st.viewerSha.isNone then -- Cmd/Ctrl+A select all
+        onlyUi0 (reduce st .selectAllVisible)
+      else if sym == 0xFF0D && st.viewerSha.isNone && !st.selection.selected.isEmpty then -- Return opens primary selected
+        match st.selection.primary.orElse (fun _ => st.selection.selected.head?) with
+        | some sha => openSha st sha
+        | none => (m0, none)
+      else if (sym == 0xFFFF || sym == 0xFF08) && st.viewerSha.isNone && !st.selection.selected.isEmpty then -- Delete/Backspace batch trash
+        let targets := st.selection.selected
+        let s1 := reduce st (.batchTrashLocal targets)
+        ({ m0 with ui := { s1 with statusMessage := s!"Moved {targets.length} items to Trash (30d)" },
+                   pendingCmds := m0.pendingCmds ++ [.batchTrash targets] }, some vp)
+      else if ctrl && (sym == 0x63 || sym == 0x43) && st.viewerSha.isSome then
+        match st.viewerSha with
+        | some sha => ({ m0 with pendingCmds := m0.pendingCmds ++ [.copyClipboard sha] }, some vp)
+        | none => (m0, none)
+      else if shift && (sym == 0x63 || sym == 0x43) && st.viewerSha.isSome then
+        onlyUi0 (reduce st .toggleCrop)
+      else if sym == 0xFF0D && st.cropActive then
+        match st.viewerSha with
+        | some sha =>
+          let s1 := reduce st (.saveCrop sha)
+          let tile := findTileBySha s1.tiles sha
+          ({ m0 with ui := s1, pendingCmds := m0.pendingCmds ++ [.setEdit sha (tile.map (·.rotateCw) |>.getD 0) (tile.bind (·.crop))] }, some vp)
+        | none => (m0, none)
+      else if (sym == 0x20 || sym == 0x6B || sym == 0x4B) && st.viewerSha.isSome && !st.cropActive then
+        let curIsVid := (st.viewerSha.bind (findTileBySha st.tiles)).map (·.isVideo) |>.getD false
+        if curIsVid then toggleVideoPlayCmd st
+        else if sym == 0x20 then onlyUi0 (reduce st .toggleHud)
+        else (m0, none)
+      else if (sym == 0x6D || sym == 0x4D) && st.viewerSha.isSome then -- M toggles video mute
+        let curIsVid := (st.viewerSha.bind (findTileBySha st.tiles)).map (·.isVideo) |>.getD false
+        if curIsVid then
+          let s1 := reduce st .toggleVideoMute
+          match s1.viewerSha.bind (findTileBySha s1.tiles) with
+          | some tile =>
+            if s1.videoPlaying && !s1.demoMode then
+              ({ m0 with ui := s1, pendingCmds := m0.pendingCmds ++ [.startVideoStream tile s1.videoPosMs s1.videoMuted s1.demoMode] }, some vp)
+            else onlyUi0 s1
+          | none => onlyUi0 s1
+        else (m0, none)
+      else if (sym == 0x6A || sym == 0x4A) && st.viewerSha.isSome then -- J seeks -5s on video
+        let s1 := reduce st (.seekVideoBy (-5000))
+        seekVideoCmd st s1.videoPosMs true
+      else if (sym == 0x66 || sym == 0x46) && st.viewerSha.isSome then
+        match st.viewerSha with | some sha => doToggleFav st sha | none => (m0, none)
+      else if (sym == 0x66 || sym == 0x46) && st.viewerSha.isNone then
+        if st.selection.count > 1 then doBatchFav st st.selection.selected
+        else onlyUi0 (reduce st (.setSourceFilter (if st.sourceFilter == .fuji then .all else .fuji)))
+      else if sym == 0x5B && st.viewerSha.isSome then
+        let curIsVid := (st.viewerSha.bind (findTileBySha st.tiles)).map (·.isVideo) |>.getD false
+        if curIsVid then
+          let s1 := reduce st (.seekVideoBy (-5000))
+          seekVideoCmd st s1.videoPosMs true
+        else match st.viewerSha with | some sha => doRotate st sha false | none => (m0, none)
+      else if sym == 0x5D && st.viewerSha.isSome then
+        let curIsVid := (st.viewerSha.bind (findTileBySha st.tiles)).map (·.isVideo) |>.getD false
+        if curIsVid then
+          let s1 := reduce st (.seekVideoBy 5000)
+          seekVideoCmd st s1.videoPosMs true
+        else match st.viewerSha with | some sha => doRotate st sha true | none => (m0, none)
+      else if (sym == 0x69 || sym == 0x49) && st.viewerSha.isSome then
+        onlyUi0 (reduce st .toggleInspector)
+      else if (sym == 0xFF51 || sym == 0x68) && st.viewerSha.isSome then
+        stepLightbox st (-1)
+      else if (sym == 0xFF53 || sym == 0x6C) && st.viewerSha.isSome then
+        stepLightbox st 1
+      else if sym == 0x2B || sym == 0x3D then
+        if st.viewerSha.isSome then (scheduleSharpen (bump { m0 with ui := reduce st (.zoomBy 50) }), some vp)
+        else onlyUi0 (reduce st (.gridZoomBy 24))
+      else if sym == 0x2D then
+        if st.viewerSha.isSome then onlyUi0 (reduce st (.zoomBy (-50)))
+        else onlyUi0 (reduce st (.gridZoomBy (-24)))
+      else if sym == 0x30 && st.viewerSha.isSome then
+        onlyUi0 (reduce st .resetZoom)
+      else if sym == 0x74 || sym == 0x54 then
+        onlyUi0 (reduce st .toggleTheme)
+      else if sym == 0x72 || sym == 0x52 then
+        ({ m0 with pendingCmds := m0.pendingCmds ++ [.refreshAll m0.demoForced] }, some vp)
+      else if sym == 0x31 && st.viewerSha.isNone then
+        onlyUi0 (reduce st (.setNavSection .allPhotos))
+      else if sym == 0x32 && st.viewerSha.isNone then
+        onlyUi0 (reduce st (.setNavSection .favorites))
+      else if sym == 0x33 && st.viewerSha.isNone then
+        onlyUi0 (reduce st (.setNavSection .videos))
+      else if sym == 0x34 && st.viewerSha.isNone then
+        onlyUi0 (reduce st (.setNavSection .recentEdits))
+      else if sym == 0x35 && st.viewerSha.isNone then
+        onlyUi0 (reduce st (.setNavSection .sync))
+      else
+        (m0, none)
 
   | .resize _ _ | .scale _ =>
-    (m, some vp)
+    (releaseAllDrags m, some vp)
   | _ => (m, none)
 
 -- =============================================================================
@@ -1135,7 +1506,7 @@ def runSelfTest : IO UInt32 := do
     IO.eprintln "FAIL: double-click divider did not reset sidebar width to 220px"
     return 1
 
-  -- 6. Verify `TwoTierImageBank` Slot-0 Thumbnail Sheet packing & Viewer tier swap
+  -- 6. Verify `TwoTierImageBank` Slot-0 Thumbnail Sheet packing, Lightbox filmstrip composite atlas, & Video state
   let bank0 := TwoTierImageBank.create 16 4 128
   let sampleImg := makeDemoPhotoImage 0 120 80
   let (bank1, _) := bank0.putThumb "demo://1" sampleImg
@@ -1144,7 +1515,30 @@ def runSelfTest : IO UInt32 := do
     IO.eprintln "FAIL: TwoTierImageBank Slot-0 Thumbnail Sheet failed"
     return 1
 
-  IO.println s!"folio-photos-desktop self-test ok (tiles={grouped.tiles.length}, months={grouped.headers.length}, multiSelect=ok, sidebar220=ok, lightSidebar=0xF6F6F4DB)"
+  -- 7. Verify Lightbox 9-slot filmstrip composite atlas (`[Image #1]` fix) & video filtering/formatting
+  if formatDurationMs 24000 != "0:24" || formatDurationMs 3909000 != "1:05:09" then
+    IO.eprintln s!"FAIL: formatDurationMs mismatch ({formatDurationMs 24000}, {formatDurationMs 3909000})"
+    return 1
+  let demoBankRef ← IO.mkRef (TwoTierImageBank.create 64 12 256)
+  let demoSt ← demoStateWithBank .dark demoBankRef
+  let sVids := reduce demoSt (.setNavSection .videos)
+  let visVids := visibleTiles sVids
+  if visVids.length != 2 || !visVids.all (·.isVideo) then
+    IO.eprintln s!"FAIL: NavSection.videos expected 2 demo videos, got {visVids.length}"
+    return 1
+  let sOpenLb := reduce (reduce demoSt (.setNavSection .allPhotos)) (.openViewer (demoSt.tiles[2]!).sha256)
+  let demoBank ← demoBankRef.get
+  let comp? := Ui.buildLightboxComposite none sOpenLb demoBank none 1
+  match comp? with
+  | none =>
+    IO.eprintln "FAIL: buildLightboxComposite returned none for multi-photo Lightbox"
+    return 1
+  | some comp =>
+    if !comp.image.hasPixels || comp.filmstripRects.size != 9 || comp.filmstripRects.any (·.isNone) then
+      IO.eprintln s!"FAIL: Lightbox filmstrip composite expected 9 populated thumbnail rects, got {comp.filmstripRects.size}"
+      return 1
+
+  IO.println s!"folio-photos-desktop self-test ok (tiles={grouped.tiles.length}, videos={visVids.length}, months={grouped.headers.length}, filmstrip9=ok, multiSelect=ok, sidebar220=ok, lightSidebar=0xF6F6F4DB)"
   return 0
 
 -- =============================================================================
@@ -1165,6 +1559,16 @@ private def activeViewerImageKey (st : FolioState) (viewerTexKey : Option String
   | some sha =>
     viewerTexKey.orElse fun _ =>
       (findTileBySha st.tiles sha).map (·.thumbPath) |>.filter (!·.isEmpty)
+
+private def resolveSlot0Images (prevComp : Option Ui.LightboxComposite) (st : FolioState)
+    (bank : TwoTierImageBank) (viewerTexKey : Option String) (genBump : Nat := 1) :
+    Option Ui.LightboxComposite × ImageStore :=
+  if st.viewerSha.isNone then
+    (none, bank.toImageStore none)
+  else
+    match Ui.buildLightboxComposite prevComp st bank viewerTexKey genBump with
+    | some comp => (some comp, #[comp.image])
+    | none => (none, bank.toImageStore (activeViewerImageKey st viewerTexKey))
 
 private def spawnSystemThemeWatcher (initial : ThemeMode)
     (qRef : IO.Ref (Array BgUpdate)) (notify : IO Unit) : IO Unit := do
@@ -1189,6 +1593,8 @@ def main (args : List String) : IO UInt32 := do
     else detectSystemThemeMode .dark
   let demoForced := args.contains "--demo"
   let openViewerFlag := args.contains "--viewer"
+  let videosFlag := args.contains "--videos"
+  let videoViewerFlag := args.contains "--video-viewer"
   let fujiFlag := args.contains "--fuji"
   let allNavFlag := args.contains "--all-photos"
   let multiSelectFlag := args.contains "--multi-select"
@@ -1209,6 +1615,8 @@ def main (args : List String) : IO UInt32 := do
     let mut initSt ← demoStateWithBank mode bankRef
     if allNavFlag || multiSelectFlag || ctxMenuFlag then
       initSt := reduce initSt (.setNavSection .allPhotos)
+    if videosFlag then
+      initSt := reduce initSt (.setNavSection .videos)
     if fujiFlag then
       initSt := reduce initSt (.setSourceFilter .fuji)
     if multiSelectFlag || ctxMenuFlag then
@@ -1223,20 +1631,26 @@ def main (args : List String) : IO UInt32 := do
     if paletteFlag then
       initSt := reduce initSt .togglePalette
       initSt := { initSt with kitPalette := { initSt.kitPalette with query := "Kyoto", selectedIdx := 0 } }
-    if openViewerFlag then
-      if let some first := (visibleTiles initSt).head?.orElse (fun _ => initSt.tiles.head?) then
-        initSt := { (reduce initSt (.openViewer first.sha256)) with inspectorOpen := args.contains "--inspector" }
+    if videoViewerFlag then
+      initSt := reduce initSt (.setNavSection .allPhotos)
+      if let some vTile := (visibleTiles initSt).find? (·.isVideo) then
+        initSt := { (reduce initSt (.openViewer vTile.sha256)) with videoPosMs := 9000, inspectorOpen := args.contains "--inspector" }
+    else if openViewerFlag then
+      let vis := visibleTiles initSt
+      let target? := (vis.drop 2).head?.orElse (fun _ => vis.head?.orElse (fun _ => initSt.tiles.head?))
+      if let some chosen := target? then
+        initSt := { (reduce initSt (.openViewer chosen.sha256)) with inspectorOpen := args.contains "--inspector" }
         if args.contains "--zoom" then
           initSt := reduce initSt (.setZoomAt 220 90 (-40) 600 400)
         if args.contains "--crop" then
           initSt := reduce initSt (.applyCropPreset .ratio3x2)
     let bank ← bankRef.get
-    let imgStore := bank.toImageStore (activeViewerImageKey initSt none)
+    let (lbComp, imgStore) := resolveSlot0Images none initSt bank none 1
     let rt0 ← Runtime.initRuntime { rcfg with headless := true } initSt
     let extraFonts ← openExtraFonts
     let rtWithImgs := { rt0 with vulkan := { rt0.vulkan with images := imgStore } }
     let rt1 ← Runtime.stepFrameWithRegions rtWithImgs (fun _ s _ => (s, none)) fun rt => do
-      let res ← Ui.buildFrame rt extraFonts bank none 12
+      let res ← Ui.buildFrame rt extraFonts bank none 12 lbComp
       return (res.view, res.scrollRegions)
     if let some parent := outPath.parent then
       IO.FS.createDirAll parent
@@ -1259,8 +1673,10 @@ def main (args : List String) : IO UInt32 := do
     let bankRef ← IO.mkRef (TwoTierImageBank.create 64 12 256)
     let inFlightThumbsRef ← IO.mkRef ({} : Std.HashSet String)
     let failedThumbsRef ← IO.mkRef ({} : Std.HashSet String)
+    let videoGenRef ← IO.mkRef (0 : Nat)
     let hitMapsRef ← IO.mkRef ((#[] : Array String), (#[] : Array String), (#[] : Array String))
     let imgStoreRef ← IO.mkRef (#[] : ImageStore)
+    let lbCompRef ← IO.mkRef (none : Option Ui.LightboxComposite)
     let lastActSeqRef ← IO.mkRef (0 : Nat)
     let lastActMsRef ← IO.mkRef (← IO.monoMsNow)
     let hudTimerGenRef ← IO.mkRef (0 : Nat)
@@ -1269,14 +1685,16 @@ def main (args : List String) : IO UInt32 := do
     let sharpenTimerGenRef ← IO.mkRef (0 : Nat)
 
     let rt ← Runtime.withProducerWake fun wakeFd notify => do
-      spawnCommand (.refreshAll demoForced) qRef bankRef inFlightThumbsRef failedThumbsRef notify
+      spawnCommand (.refreshAll demoForced) qRef bankRef inFlightThumbsRef failedThumbsRef videoGenRef notify
       if !explicitTheme then
         spawnSystemThemeWatcher mode qRef notify
       Runtime.runWindow rt0
         handleEvent
         (fun rt => do
           let bank ← bankRef.get
-          let curStore := bank.toImageStore (activeViewerImageKey rt.app.ui rt.app.viewerTexKey)
+          let prevComp ← lbCompRef.get
+          let (lbComp, curStore) := resolveSlot0Images prevComp rt.app.ui bank rt.app.viewerTexKey rt.app.compSeq
+          lbCompRef.set lbComp
           imgStoreRef.set curStore
           let rtUi : Runtime.RuntimeState FolioState :=
             { app := rt.app.ui
@@ -1297,7 +1715,7 @@ def main (args : List String) : IO UInt32 := do
               activeScrollbarDrag := rt.activeScrollbarDrag
               focusableOrder := rt.focusableOrder
               pressedEntity := rt.pressedEntity }
-          let res ← Ui.buildFrame rtUi extraFonts bank rt.app.viewerTexKey rt.app.spinnerPhase
+          let res ← Ui.buildFrame rtUi extraFonts bank rt.app.viewerTexKey rt.app.spinnerPhase lbComp
           hitMapsRef.set (res.gridHitShas, res.filmstripHitShas, res.missingThumbShas)
           return (res.view, res.scrollRegions))
         (fun rt => do
@@ -1307,9 +1725,11 @@ def main (args : List String) : IO UInt32 := do
           model := { model with gridHitShas := gShas, filmstripHitShas := fShas }
 
           let bank ← bankRef.get
-          let nextStore := bank.toImageStore (activeViewerImageKey model.ui model.viewerTexKey)
+          let prevComp ← lbCompRef.get
+          let (lbComp, nextStore) := resolveSlot0Images prevComp model.ui bank model.viewerTexKey model.compSeq
+          lbCompRef.set lbComp
           imgStoreRef.set nextStore
-          model := { model with currentImages := nextStore }
+          model := { model with currentImages := nextStore, lightboxComp := lbComp }
 
           if model.ui.syncBusy then
             model := { model with spinnerPhase := (model.spinnerPhase + 1) % 60 }
@@ -1324,7 +1744,7 @@ def main (args : List String) : IO UInt32 := do
                 batch := batch.push sha
             if !batch.isEmpty then
               inFlightThumbsRef.modify fun s => batch.foldl (fun acc x => acc.insert x) s
-              spawnCommand (.loadViewportThumbs batch.toList) qRef bankRef inFlightThumbsRef failedThumbsRef notify
+              spawnCommand (.loadViewportThumbs batch.toList) qRef bankRef inFlightThumbsRef failedThumbsRef videoGenRef notify
 
           let nowMs ← IO.monoMsNow
           let prevZoomSeq ← lastZoomSeqRef.get
@@ -1339,7 +1759,8 @@ def main (args : List String) : IO UInt32 := do
           else if model.sharpenPending && nowMs >= (← lastZoomMsRef.get) + 220 then
             match model.ui.viewerSha with
             | some sha =>
-              if model.ui.viewerZoomPct >= 150 && model.viewerHiResSha != some sha && !model.ui.demoMode then
+              let isVid := (findTileBySha model.ui.tiles sha).map (·.isVideo) |>.getD false
+              if !isVid && model.ui.viewerZoomPct >= 150 && model.viewerHiResSha != some sha && !model.ui.demoMode then
                 model := { model with viewerHiResSha := some sha, sharpenPending := false,
                                       pendingCmds := model.pendingCmds ++ [.renderLightbox sha 3864 []] }
               else model := { model with sharpenPending := false }
@@ -1347,15 +1768,17 @@ def main (args : List String) : IO UInt32 := do
 
           if !model.pendingCmds.isEmpty then
             for c in model.pendingCmds do
-              spawnCommand c qRef bankRef inFlightThumbsRef failedThumbsRef notify
+              spawnCommand c qRef bankRef inFlightThumbsRef failedThumbsRef videoGenRef notify
             model := { model with pendingCmds := [] }
           let ups ← qRef.modifyGet (fun arr => (arr, #[]))
           if !ups.isEmpty then
             model := ups.foldl applyUpdateModel model
             let bank2 ← bankRef.get
-            let nextStore2 := bank2.toImageStore (activeViewerImageKey model.ui model.viewerTexKey)
+            let prevComp2 ← lbCompRef.get
+            let (lbComp2, nextStore2) := resolveSlot0Images prevComp2 model.ui bank2 model.viewerTexKey model.compSeq
+            lbCompRef.set lbComp2
             imgStoreRef.set nextStore2
-            model := { model with currentImages := nextStore2 }
+            model := { model with currentImages := nextStore2, lightboxComp := lbComp2 }
             dmg := some rt.viewportDeviceRect
 
           let prevSeq ← lastActSeqRef.get
@@ -1368,23 +1791,39 @@ def main (args : List String) : IO UInt32 := do
                 IO.sleep 2500
                 if (← hudTimerGenRef.get) == gen then notify
           else if model.ui.viewerSha.isSome && model.ui.hudVisible && !model.ui.cropActive &&
-                  !model.ui.inspectorOpen && !model.panDragging &&
+                  !model.ui.inspectorOpen && !model.panDragging && !model.videoScrubDragging &&
                   rt.hoveredEntity.isNone then
             if nowMs >= (← lastActMsRef.get) + 2400 then
               model := { model with ui := reduce model.ui (.setHudVisible false) }
               dmg := some rt.viewportDeviceRect
           return (model, dmg))
         (fun _ => true)
-        (fun _ _ _ => none)
+        paletteFocusChange
         (some wakeFd)
         (fun m => !m.pendingCmds.isEmpty)
-        (animationVisible := fun rt => rt.app.ui.syncBusy)
+        (animationVisible := fun rt => rt.app.ui.syncBusy || rt.app.ui.videoPlaying)
         (images := fun m => m.currentImages)
         (cursorShape := fun rt =>
-          if rt.app.ui.viewerSha.isNone && !rt.app.ui.sidebarHidden then
-            let sh := { rt.app.ui.shellLayout with sidebarVisible := !rt.app.ui.sidebarHidden }
-            sh.cursorOverride rt.app.lastPointerX
-          else none)
+          let st := rt.app.ui
+          if st.viewerSha.isNone && !st.sidebarHidden then
+            let sh := { st.shellLayout with sidebarVisible := !st.sidebarHidden }
+            if let some c := sh.cursorOverride rt.app.lastPointerX then
+              some c
+            else if st.kitContextMenu.isSome then some 4
+            else match rt.hoveredEntity with
+              | some hid =>
+                if hid == Ui.widSearchInput then some 9
+                else if hid == paletteCardHitId then some 1
+                else some 4
+              | none => some 1
+          else if st.kitContextMenu.isSome then some 4
+          else match rt.hoveredEntity with
+            | some hid =>
+              if hid == Ui.widSearchInput then some 9
+              else if hid == paletteCardHitId || hid == Ui.idViewerInfoCard || hid == Ui.idTagBackdrop then some 1
+              else some 4
+            | none => some 1)
+    let _ ← videoGenRef.modifyGet fun g => (g + 1, g + 1)
     closeExtraFonts extraFonts
     Runtime.shutdownRuntime rt
     return 0

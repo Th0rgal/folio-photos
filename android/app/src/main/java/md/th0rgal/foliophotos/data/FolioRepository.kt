@@ -131,12 +131,47 @@ class FolioRepository private constructor(private val appContext: Context) {
     }
 
     fun hasMediaPermission(): Boolean {
-        val perm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            Manifest.permission.READ_MEDIA_IMAGES
-        } else {
-            Manifest.permission.READ_EXTERNAL_STORAGE
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val hasImg = ContextCompat.checkSelfPermission(
+                appContext,
+                Manifest.permission.READ_MEDIA_IMAGES,
+            ) == PackageManager.PERMISSION_GRANTED
+            val hasVid = ContextCompat.checkSelfPermission(
+                appContext,
+                Manifest.permission.READ_MEDIA_VIDEO,
+            ) == PackageManager.PERMISSION_GRANTED
+            if (hasImg || hasVid) return true
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                return ContextCompat.checkSelfPermission(
+                    appContext,
+                    Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED,
+                ) == PackageManager.PERMISSION_GRANTED
+            }
+            return false
         }
-        return ContextCompat.checkSelfPermission(appContext, perm) == PackageManager.PERMISSION_GRANTED
+        return ContextCompat.checkSelfPermission(
+            appContext,
+            Manifest.permission.READ_EXTERNAL_STORAGE,
+        ) == PackageManager.PERMISSION_GRANTED
+    }
+
+    fun hasVideoMediaPermission(): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            ContextCompat.checkSelfPermission(
+                appContext,
+                Manifest.permission.READ_MEDIA_VIDEO,
+            ) == PackageManager.PERMISSION_GRANTED ||
+                (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
+                    ContextCompat.checkSelfPermission(
+                        appContext,
+                        Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED,
+                    ) == PackageManager.PERMISSION_GRANTED)
+        } else {
+            ContextCompat.checkSelfPermission(
+                appContext,
+                Manifest.permission.READ_EXTERNAL_STORAGE,
+            ) == PackageManager.PERMISSION_GRANTED
+        }
     }
 
     fun scanDeviceCameraRollAsync(maxItems: Int = 500) {
@@ -144,7 +179,7 @@ class FolioRepository private constructor(private val appContext: Context) {
         scope.launch {
             val added = scanDeviceCameraRoll(maxItems)
             if (added > 0 && !_isSyncing.value) {
-                _syncMessage.value = "Loaded ${_stats.value.localPhoneCount} camera roll photos"
+                _syncMessage.value = "Loaded ${_stats.value.localPhoneCount} camera roll items"
             }
         }
     }
@@ -357,6 +392,185 @@ class FolioRepository private constructor(private val appContext: Context) {
                 pendingBatch.clear()
                 reloadLocalState()
             }
+
+            // Index local camera roll & screen-recorded videos (`DCIM/%`, `Movies/%`, `Pictures/%`, `Download/%`)
+            if (hasVideoMediaPermission()) {
+                val videoProjection = arrayOf(
+                    MediaStore.Video.Media._ID,
+                    MediaStore.Video.Media.DISPLAY_NAME,
+                    MediaStore.Video.Media.RELATIVE_PATH,
+                    MediaStore.Video.Media.SIZE,
+                    MediaStore.Video.Media.WIDTH,
+                    MediaStore.Video.Media.HEIGHT,
+                    MediaStore.Video.Media.DURATION,
+                    MediaStore.Video.Media.DATE_TAKEN,
+                    MediaStore.Video.Media.DATE_ADDED,
+                    MediaStore.Video.Media.DATE_MODIFIED,
+                )
+                val videoSelection =
+                    "(${MediaStore.Video.Media.RELATIVE_PATH} LIKE ? OR " +
+                        "${MediaStore.Video.Media.RELATIVE_PATH} LIKE ? OR " +
+                        "${MediaStore.Video.Media.RELATIVE_PATH} LIKE ? OR " +
+                        "${MediaStore.Video.Media.RELATIVE_PATH} LIKE ? OR " +
+                        "${MediaStore.Video.Media.RELATIVE_PATH} LIKE ?) " +
+                        "AND ${MediaStore.Video.Media.RELATIVE_PATH} NOT LIKE ?"
+                val videoArgs = arrayOf(
+                    "DCIM/%",
+                    "Movies/%",
+                    "Pictures/%",
+                    "Download/%",
+                    "Downloads/%",
+                    "%Folio Favorites%",
+                )
+                val videoSort = "${MediaStore.Video.Media.DATE_ADDED} DESC"
+                var scannedVideos = 0
+                val maxVideoItems = (maxItems / 2).coerceAtLeast(150)
+
+                runCatching {
+                    resolver.query(
+                        MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+                        videoProjection,
+                        videoSelection,
+                        videoArgs,
+                        videoSort,
+                    )?.use { cursor ->
+                        val idCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media._ID)
+                        val nameCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.DISPLAY_NAME)
+                        val relPathCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.RELATIVE_PATH)
+                        val sizeCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.SIZE)
+                        val widthCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.WIDTH)
+                        val heightCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.HEIGHT)
+                        val durCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.DURATION)
+                        val takenCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.DATE_TAKEN)
+                        val addedCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.DATE_ADDED)
+                        val modCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.DATE_MODIFIED)
+
+                        while (cursor.moveToNext() && scannedVideos < maxVideoItems) {
+                            scannedVideos++
+                            val rawId = cursor.getLong(idCol)
+                            if (rawId <= 0L) continue
+                            // Negative namespace in `local_media_map` prevents collision with MediaStore.Images._ID
+                            val mapKey = -rawId
+                            val size = cursor.getLong(sizeCol).coerceAtLeast(0L)
+                            if (size == 0L) continue
+                            val dateMod = cursor.getLong(modCol)
+                            val uri = ContentUris.withAppendedId(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, rawId)
+                            val uriStr = uri.toString()
+                            val durationMs = cursor.getLong(durCol).coerceAtLeast(0L)
+
+                            val cached = cachedIndex[mapKey]
+                            if (cached != null && cached.sizeBytes == size && cached.dateModified == dateMod) {
+                                val existingAsset = db.getAsset(cached.sha256)
+                                if (existingAsset != null) {
+                                    if (existingAsset.localPath != uriStr ||
+                                        !existingAsset.isVideo ||
+                                        (durationMs > 0L && existingAsset.durationMs == 0L)
+                                    ) {
+                                        pendingBatch.add(
+                                            existingAsset.copy(
+                                                localPath = uriStr,
+                                                mediaKind = "video",
+                                                durationMs = if (existingAsset.durationMs > 0L) existingAsset.durationMs else durationMs,
+                                            ),
+                                        )
+                                    }
+                                    continue
+                                }
+                            }
+
+                            val sha = cached
+                                ?.takeIf { it.sizeBytes == size && it.dateModified == dateMod }
+                                ?.sha256
+                                ?: sha256UriStream(uri)
+                                ?: continue
+
+                            val displayName = cursor.getString(nameCol)?.takeIf { it.isNotBlank() } ?: "VID_$rawId.mp4"
+                            val relativePath = cursor.getString(relPathCol).orEmpty()
+                            val dotIdx = displayName.lastIndexOf('.')
+                            val stem = if (dotIdx > 0) displayName.substring(0, dotIdx) else displayName
+                            val ext = if (dotIdx > 0 && dotIdx < displayName.lastIndex) {
+                                displayName.substring(dotIdx + 1).lowercase(Locale.US)
+                            } else {
+                                "mp4"
+                            }
+                            if (!PhotoAsset.isSupportedVideoExt(ext)) continue
+
+                            val width = cursor.getInt(widthCol).coerceAtLeast(0)
+                            val height = cursor.getInt(heightCol).coerceAtLeast(0)
+                            val dateTakenMs = cursor.getLong(takenCol)
+                            val dateAddedSec = cursor.getLong(addedCol)
+                            val capturedAtSec = when {
+                                dateTakenMs > 0L -> dateTakenMs / 1000L
+                                dateAddedSec > 0L -> dateAddedSec
+                                dateMod > 0L -> dateMod
+                                else -> System.currentTimeMillis() / 1000L
+                            }
+                            val monthKey = formatMonthKey(capturedAtSec)
+
+                            val classifiedSource = PhotoSource.classify(
+                                cameraMake = null,
+                                cameraModel = null,
+                                relativePath = relativePath,
+                                displayName = displayName,
+                                ext = ext,
+                                fallbackHint = PhotoSource.PHONE,
+                            )
+
+                            val existing = db.getAsset(sha)
+                            val asset = if (existing != null) {
+                                existing.copy(
+                                    source = if (needsReclassify) classifiedSource else existing.source,
+                                    localPath = uriStr,
+                                    width = if (existing.width > 0) existing.width else width,
+                                    height = if (existing.height > 0) existing.height else height,
+                                    sizeBytes = if (existing.sizeBytes > 0L) existing.sizeBytes else size,
+                                    mediaKind = "video",
+                                    durationMs = if (existing.durationMs > 0L) existing.durationMs else durationMs,
+                                )
+                            } else {
+                                PhotoAsset(
+                                    sha256 = sha,
+                                    stem = stem,
+                                    ext = ext,
+                                    source = classifiedSource,
+                                    localPath = uriStr,
+                                    sizeBytes = size,
+                                    width = width,
+                                    height = height,
+                                    capturedAt = capturedAtSec,
+                                    monthKey = monthKey,
+                                    mediaKind = "video",
+                                    durationMs = durationMs,
+                                )
+                            }
+
+                            db.recordLocalMedia(
+                                FolioDatabase.LocalMediaRecord(
+                                    mediaStoreId = mapKey,
+                                    sha256 = sha,
+                                    sizeBytes = size,
+                                    dateModified = dateMod,
+                                    contentUri = uriStr,
+                                ),
+                            )
+                            pendingBatch.add(asset)
+                            newlyIndexed++
+
+                            if (pendingBatch.size >= 16) {
+                                db.upsertAssets(pendingBatch)
+                                pendingBatch.clear()
+                                reloadLocalState()
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (pendingBatch.isNotEmpty()) {
+                db.upsertAssets(pendingBatch)
+                pendingBatch.clear()
+                reloadLocalState()
+            }
             if (needsReclassify) {
                 db.setSyncValue(KEY_SOURCE_CLASSIFIER_V2, "1")
                 reloadLocalState()
@@ -530,10 +744,49 @@ class FolioRepository private constructor(private val appContext: Context) {
     }
 
     /**
+     * Resolve best playable Uri for ExoPlayer video playback:
+     * 1. Local MediaStore `content://` or local filesystem path (`0ms` start, offline-capable)
+     * 2. Offline Favorites Vault Tier-2 playable video copy (`<sha>_t2.<ext>`)
+     * 3. Direct HTTP Range stream (`206 Partial Content`) from `dgx-spark` over `lean-mesh`
+     */
+    fun resolveVideoPlaybackUri(asset: PhotoAsset): Uri {
+        asset.localPath?.let { p ->
+            if (p.startsWith("content://")) return Uri.parse(p)
+            val f = File(p)
+            if (f.exists() && f.length() > 0L) return Uri.fromFile(f)
+        }
+        val pinned = asset.pinnedLocalPath?.let(::File)
+        if (pinned != null && pinned.exists() && pinned.length() > 0L &&
+            PhotoAsset.isSupportedVideoExt(pinned.extension)
+        ) {
+            return Uri.fromFile(pinned)
+        }
+        val base = _settings.value.hubUrl.trimEnd('/')
+        return Uri.parse("$base/v1/original/${asset.sha256}")
+    }
+
+    /**
      * Resolve best high-res image model for Lightbox / Cover Screen viewer (prefers pinned vault,
-     * Tier-1 cache, or local MediaStore `content://` URI).
+     * Tier-1 cache, or local MediaStore `content://` URI). For videos, resolves the poster frame
+     * rather than a remote raw `.mp4` URL so ambient backdrops and transitions stay lightweight.
      */
     fun resolveViewerModel(asset: PhotoAsset): Any {
+        if (asset.isVideo) {
+            val t1 = vaultManager.tier1File(asset.sha256)
+            if (t1.exists() && t1.length() > 0L) return t1
+            asset.localPath?.let { p ->
+                if (p.startsWith("content://")) return Uri.parse(p)
+                val f = File(p)
+                if (f.exists() && f.length() > 0L) return f
+            }
+            if (asset.isPinnedOffline && !asset.pinnedLocalPath.isNullOrBlank()) {
+                return File(asset.pinnedLocalPath)
+            }
+            val t0 = vaultManager.tier0File(asset.sha256)
+            if (t0.exists() && t0.length() > 0L) return t0
+            val base = _settings.value.hubUrl.trimEnd('/')
+            return "$base/v1/deriv/t1/${asset.sha256}"
+        }
         if (asset.isPinnedOffline && !asset.pinnedLocalPath.isNullOrBlank()) {
             val entry = db.getVaultEntry(asset.sha256)
             if (entry != null && entry.editSignature == asset.editSignature) {
@@ -1033,6 +1286,12 @@ class FolioRepository private constructor(private val appContext: Context) {
                 return@launch
             }
             val settings = _settings.value
+            if (asset.isVideo) {
+                if (vaultManager.pinFavoriteVideoAsset(asset, syncClient, settings, allowNetwork = true) != null) {
+                    reloadLocalState()
+                }
+                return@launch
+            }
             val tier = vaultManager.desiredTier(asset, settings)
             val bytes = if (tier == "t2") {
                 vaultManager.readLocalPathBytes(asset.localPath)
@@ -1127,6 +1386,13 @@ class FolioRepository private constructor(private val appContext: Context) {
     }
 
     suspend fun prepareShareUri(asset: PhotoAsset): Uri? = withContext(Dispatchers.IO) {
+        if (asset.isVideo) {
+            return@withContext vaultManager.prepareVideoShareUri(
+                asset = asset,
+                syncClient = syncClient,
+                hubUrl = _settings.value.hubUrl,
+            )
+        }
         val local = vaultManager.loadBestLocalBytes(asset)
         val raw = local ?: syncClient.downloadTier1(_settings.value.hubUrl, asset.sha256)?.also { bytes ->
             runCatching { vaultManager.tier1File(asset.sha256).writeBytes(bytes) }
@@ -1285,7 +1551,11 @@ class FolioRepository private constructor(private val appContext: Context) {
                             .filter { !vaultManager.tier0File(it.sha256).exists() }
                             .take(warmLimit)
                         for (a in missingT0) {
-                            val bytes = if (!a.localPath.isNullOrBlank()) {
+                            if (a.isVideo && !a.localPath.isNullOrBlank()) {
+                                vaultManager.ensureLocalVideoDerivatives(a, settings.thumbCompression)
+                                continue
+                            }
+                            val bytes = if (!a.localPath.isNullOrBlank() && !a.isVideo) {
                                 vaultManager.readLocalPathBytes(a.localPath)
                             } else {
                                 syncClient.downloadTier0(activeHubUrl, a.sha256)
@@ -1355,7 +1625,7 @@ class FolioRepository private constructor(private val appContext: Context) {
     companion object {
         private const val PERIODIC_DCIM_WORK = "folio_dcim_periodic_backup"
         private const val ONESHOT_DCIM_WORK = "folio_dcim_oneshot_backup"
-        private const val KEY_SOURCE_CLASSIFIER_V2 = "migration.source_classifier_v3"
+        private const val KEY_SOURCE_CLASSIFIER_V2 = "migration.source_classifier_v4_video"
         const val TRASH_RETENTION_DAYS = 30L
 
         @Volatile

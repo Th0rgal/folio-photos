@@ -346,11 +346,23 @@ structure RenderPhotoResponse where
   rgbaPath : String := ""
   width : Nat := 0
   height : Nat := 0
+  streamUrl : String := ""
   asset : Option PhotoTile := none
+  deriving Repr, Inhabited
+
+structure ResolveVideoResponse where
+  sha256 : String := ""
+  ext : String := "mp4"
+  videoPath : String := ""
+  streamUrl : String := ""
+  durationMs : Nat := 0
+  width : Nat := 0
+  height : Nat := 0
   deriving Repr, Inhabited
 
 private def parseStats (v : JsonVal) : CatalogStats :=
   { totalAssets := v.getNat "total_assets" 0
+    videos := v.getNat "videos" 0
     archivedB2 := v.getNat "archived_b2" 0
     favorites := v.getNat "favorites" 0
     pinnedFavorites := v.getNat "pinned_favorites" 0
@@ -475,9 +487,15 @@ private def parseAsset (v : JsonVal) (thumbPath : String := "") (thumbW thumbH :
   let locLabel := match latM, lonM with
     | some la, some lo => lookupPlaceName la lo
     | _, _ => ""
+  let extStr := v.getStr "ext" "jpg"
+  let rawKind := v.getStr "media_kind" ""
+  let resolvedKind :=
+    if rawKind.toLower == "video" || isVideoExt extStr then "video" else "photo"
   { sha256 := v.getStr "sha256" ""
     stem := v.getStr "stem" ""
-    ext := v.getStr "ext" "jpg"
+    ext := extStr
+    mediaKind := resolvedKind
+    durationMs := v.getNat "duration_ms" 0
     source := v.getStr "source" "local"
     b2OriginalKey := v.getStr "b2_original_key" ""
     localPath := v.getStr "local_path" ""
@@ -604,7 +622,22 @@ def renderPhoto (sha : String) (maxEdge : Nat := 2048) (prefetch : List String :
         rgbaPath := res.getStr "rgba_path" ""
         width := res.getNat "width" 0
         height := res.getNat "height" 0
+        streamUrl := res.getStr "stream_url" ""
         asset := asset }
+
+def rpcResolveVideo (sha : String) : IO (Except String ResolveVideoResponse) := do
+  let params := s!"\{\"sha\":{jsonQuote sha}}"
+  match ← runRpcRaw "resolve_video" params with
+  | .error e => return .error e
+  | .ok res =>
+    return .ok
+      { sha256 := res.getStr "sha256" sha
+        ext := res.getStr "ext" "mp4"
+        videoPath := res.getStr "video_path" ""
+        streamUrl := res.getStr "stream_url" ""
+        durationMs := res.getNat "duration_ms" 0
+        width := res.getNat "width" 0
+        height := res.getNat "height" 0 }
 
 def rpcToggleFavorite (sha : String) : IO (Except String Bool) := do
   let params := s!"\{\"sha\":{jsonQuote sha}}"
@@ -710,17 +743,28 @@ def openInFolder (tile : PhotoTile) : IO (Except String String) := do
   return .ok s!"Opened folder {dir}"
 
 def savePhotoAs (tile : PhotoTile) : IO (Except String String) := do
+  let ext := if tile.ext.isEmpty then (if tile.isVideo then "mp4" else "jpg") else tile.ext
+  let defaultName := s!"{tile.stem}.{ext}"
+  -- 1. Non-blocking XDG Desktop Portal (`org.freedesktop.portal.FileChooser.SaveFile` -> Flea) via daemon RPC!
+  let portalParams := s!"\{\"sha\":{jsonQuote tile.sha256},\"default_name\":{jsonQuote defaultName}}"
+  match ← runRpcRaw "save_media_portal" portalParams with
+  | .ok res =>
+    if res.getBool "cancelled" false then
+      return .ok "Save cancelled"
+    let savedPath := res.getStr "path" ""
+    if !savedPath.isEmpty then
+      return .ok s!"Saved to {savedPath}"
+  | .error _ => pure ()
+  -- 2. Offline / older daemon fallback
   let home ← homeDir
-  let ext := if tile.ext.isEmpty then "jpg" else tile.ext
-  let defaultDest := s!"{home}/Downloads/{tile.stem}.{ext}"
-  -- Use native zenity save dialog when available
+  let defaultDest := s!"{home}/Downloads/{defaultName}"
   let chosen ← do
     try
       let z ← IO.Process.output {
         cmd := "zenity"
         args := #[
           "--file-selection", "--save", "--confirm-overwrite",
-          s!"--title=Save {tile.stem}.{ext}",
+          s!"--title=Save {defaultName}",
           s!"--filename={defaultDest}"
         ]
       }
@@ -728,7 +772,6 @@ def savePhotoAs (tile : PhotoTile) : IO (Except String String) := do
         let p := z.stdout.trimAscii.toString
         if p.isEmpty then pure none else pure (some p)
       else
-        -- User cancelled dialog (exit code 1)
         return .ok "Save cancelled"
     catch _ =>
       let _ ← IO.Process.output { cmd := "mkdir", args := #["-p", s!"{home}/Downloads"] }
@@ -739,6 +782,27 @@ def savePhotoAs (tile : PhotoTile) : IO (Except String String) := do
     match ← exportPhotoToPath tile dest with
     | .ok p => return .ok s!"Saved to {p}"
     | .error e => return .error e
+
+def openVideoExternal (tile : PhotoTile) : IO (Except String String) := do
+  let target ←
+    if (← fileExists tile.localPath) then
+      pure (some tile.localPath)
+    else
+      match ← rpcResolveVideo tile.sha256 with
+      | .ok r =>
+        if !r.videoPath.isEmpty then pure (some r.videoPath)
+        else if !r.streamUrl.isEmpty then pure (some r.streamUrl)
+        else pure none
+      | .error _ => pure none
+  match target with
+  | some p =>
+    try
+      let _ ← IO.Process.spawn { cmd := "xdg-open", args := #[p], stdin := .null, stdout := .null, stderr := .null }
+      return .ok s!"Opened {tile.stem} in video player"
+    catch e =>
+      return .error s!"xdg-open failed: {e}"
+  | none =>
+    return .error "Video file unavailable locally or on hub"
 
 def copyTextToClipboard (txt : String) : IO (Except String String) := do
   try
@@ -779,6 +843,14 @@ def curatedDemoTiles : List PhotoTile :=
       recipe := some { film := "Classic Neg.", dynamicRange := "DR400", highlightTone := some (-1),
                        shadowTone := some 2, color := some 2, sharpness := some 0, grainEffect := "Weak / Small" }
       hasRawPair := true, archivedB2 := true, favorite := true, pinnedOffline := true
+      tags := ["kyoto", "street", "dusk"] }
+  , { sha256 := "a1f49c01e8b24d77a01234567890abcdef0123456789abcdef01234567890011"
+      stem := "VID_20261124_Gion_Rain", ext := "mp4", mediaKind := "video", durationMs := 24_000, source := "phone"
+      b2OriginalKey := "photos/originals/2026/2026-11/20261124_201500_a1f49c11.mp4"
+      sizeBytes := 48_620_400, widthPx := 1920, heightPx := 1080, capturedAt := 1795551300, monthKey := "2026-11"
+      cameraMake := "Motorola", cameraModel := "Razr 60 Ultra"
+      gpsLatMicro := some 35003660, gpsLonMicro := some 135778550, locationLabel := "Kyoto, Japan"
+      archivedB2 := true, favorite := true, pinnedOffline := true
       tags := ["kyoto", "street", "dusk"] }
   , { sha256 := "a1f49c01e8b24d77a01234567890abcdef0123456789abcdef01234567890002"
       stem := "DSCF4819", ext := "jpg", source := "fuji"
@@ -822,6 +894,15 @@ def curatedDemoTiles : List PhotoTile :=
       gpsLatMicro := some 40634000, gpsLonMicro := some 14602700, locationLabel := "Amalfi Coast, Italy"
       archivedB2 := true, favorite := true, pinnedOffline := true
       tags := ["coast", "portraits"] }
+  , { sha256 := "a1f49c01e8b24d77a01234567890abcdef0123456789abcdef01234567890012"
+      stem := "DSCF4708_Kamogawa", ext := "mov", mediaKind := "video", durationMs := 48_000, source := "fuji"
+      b2OriginalKey := "pictures/fuji/2026-10/DSCF4708_Kamogawa.MOV"
+      sizeBytes := 96_410_220, widthPx := 3840, heightPx := 2160, capturedAt := 1793041200, monthKey := "2026-10"
+      cameraMake := "FUJIFILM", cameraModel := "X100VI"
+      gpsLatMicro := some 35011600, gpsLonMicro := some 135768100, locationLabel := "Kyoto, Japan"
+      recipeFilm := "Eterna"
+      archivedB2 := true, favorite := false, pinnedOffline := false
+      tags := ["kyoto", "coast"] }
   , { sha256 := "a1f49c01e8b24d77a01234567890abcdef0123456789abcdef01234567890006"
       stem := "DSCF4690", ext := "jpg", source := "fuji"
       b2OriginalKey := "pictures/fuji/2026-10/DSCF4690.JPG"
@@ -881,18 +962,19 @@ def curatedDemoTiles : List PhotoTile :=
 def curatedDemoLibrary : LibraryResponse :=
   { stats :=
       { totalAssets := curatedDemoTiles.length
+        videos := (curatedDemoTiles.filter (·.isVideo)).length
         archivedB2 := curatedDemoTiles.length
         favorites := (curatedDemoTiles.filter (·.favorite)).length
         pinnedFavorites := (curatedDemoTiles.filter (·.pinnedOffline)).length
-        pinnedBytes := 59_610_870
-        totalOps := 42
+        pinnedBytes := 108_231_270
+        totalOps := 46
         lastHlc := "2026-11-29T07:45:00Z-0001-folio-desktop" }
     tags :=
-      [ { tag := "street", count := 4 }
-      , { tag := "kyoto", count := 3 }
-      , { tag := "coast", count := 3 }
+      [ { tag := "kyoto", count := 5 }
+      , { tag := "street", count := 5 }
+      , { tag := "coast", count := 4 }
       , { tag := "architecture", count := 3 }
-      , { tag := "dusk", count := 2 }
+      , { tag := "dusk", count := 3 }
       , { tag := "portraits", count := 2 }
       ]
     recipes :=
@@ -901,10 +983,11 @@ def curatedDemoLibrary : LibraryResponse :=
       , { film := "Reala Ace", count := 1 }
       , { film := "Acros + Ye", count := 1 }
       , { film := "Nostalgic Neg.", count := 1 }
+      , { film := "Eterna", count := 1 }
       ]
     months :=
-      [ { monthKey := "2026-11", count := 5 }
-      , { monthKey := "2026-10", count := 3 }
+      [ { monthKey := "2026-11", count := 6 }
+      , { monthKey := "2026-10", count := 4 }
       , { monthKey := "2026-09", count := 2 }
       ]
     tiles := curatedDemoTiles }

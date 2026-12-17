@@ -4,9 +4,15 @@ use std::sync::Mutex;
 
 use chrono::Utc;
 use folio_core::crdt::{CropRect, Hlc, HlcClock, OpKind, SyncOp};
-use folio_core::exif::{month_key_from_epoch, parse_exif};
-use folio_core::identity::{b2_original_key, sha256_bytes, stack_id_for};
-use folio_core::media::{build_derivatives, decode_rgba_scaled, materialize_edited_jpeg};
+use folio_core::exif::{
+    is_video_container_bytes, month_key_from_epoch, parse_exif, parse_video_metadata_from_file,
+};
+use folio_core::identity::{
+    b2_original_key, is_supported_video_ext, sha256_bytes, sha256_file, stack_id_for,
+};
+use folio_core::media::{
+    build_derivatives, build_video_derivatives, decode_rgba_scaled, materialize_edited_jpeg,
+};
 use folio_core::{AssetRecord, Catalog, CatalogFilter, PhotoSource, VaultEntry};
 
 uniffi::setup_scaffolding!();
@@ -26,6 +32,8 @@ pub struct FfiAsset {
     pub sha256: String,
     pub stem: String,
     pub ext: String,
+    pub media_kind: String,
+    pub duration_ms: u64,
     pub source: String,
     pub b2_original_key: String,
     pub local_path: Option<String>,
@@ -53,6 +61,7 @@ pub struct FfiAsset {
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct FfiStats {
     pub total_assets: u64,
+    pub videos: u64,
     pub archived_b2: u64,
     pub favorites: u64,
     pub pinned_favorites: u64,
@@ -73,6 +82,8 @@ fn to_ffi_asset(a: AssetRecord) -> FfiAsset {
         sha256: a.sha256,
         stem: a.stem,
         ext: a.ext,
+        media_kind: a.media_kind,
+        duration_ms: a.duration_ms,
         source: a.source.as_str().to_string(),
         b2_original_key: a.b2_original_key,
         local_path: a.local_path,
@@ -137,6 +148,7 @@ impl FolioMobileCore {
             .map_err(|e| FolioFfiError::Storage { msg: e.to_string() })?;
         Ok(FfiStats {
             total_assets: s.total_assets,
+            videos: s.videos,
             archived_b2: s.archived_b2,
             favorites: s.favorites,
             pinned_favorites: s.pinned_favorites,
@@ -277,18 +289,13 @@ impl FolioMobileCore {
         serde_json::to_string(&ops).map_err(|e| FolioFfiError::Storage { msg: e.to_string() })
     }
 
-    /// Ingest a local Android DCIM photo file, computing SHA-256 + Tier-0/1 derivatives locally.
+    /// Ingest a local Android DCIM photo or video file, computing SHA-256 + Tier-0/1 derivatives locally.
     pub fn ingest_local_file(
         &self,
         path: String,
         source: String,
     ) -> Result<FfiAsset, FolioFfiError> {
         let p = Path::new(&path);
-        let bytes = fs::read(p).map_err(|e| FolioFfiError::Storage { msg: e.to_string() })?;
-        let sha = sha256_bytes(&bytes);
-        let exif = parse_exif(&bytes);
-        let captured = exif.captured_at.unwrap_or_else(|| Utc::now().timestamp());
-        let month_key = month_key_from_epoch(captured);
         let stem = p
             .file_stem()
             .and_then(|s| s.to_str())
@@ -300,8 +307,29 @@ impl FolioMobileCore {
             .unwrap_or("jpg")
             .to_ascii_lowercase();
         let src = PhotoSource::from_str_loose(&source);
-        let deriv = build_derivatives(&bytes)
-            .map_err(|e| FolioFfiError::Media { msg: e.to_string() })?;
+        let is_video = is_supported_video_ext(&ext);
+
+        let (sha, size_bytes, exif, vid_meta, deriv) = if is_video {
+            let sha = sha256_file(p).map_err(|e| FolioFfiError::Storage { msg: e.to_string() })?;
+            let sz = fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+            let vm = parse_video_metadata_from_file(p);
+            let d = build_video_derivatives(Some(p), None, vm.width, vm.height, vm.duration_ms)
+                .map_err(|e| FolioFfiError::Media { msg: e.to_string() })?;
+            (sha, sz, folio_core::ExifMetadata::default(), vm, d)
+        } else {
+            let bytes = fs::read(p).map_err(|e| FolioFfiError::Storage { msg: e.to_string() })?;
+            let sha = sha256_bytes(&bytes);
+            let ex = parse_exif(&bytes);
+            let d = build_derivatives(&bytes)
+                .map_err(|e| FolioFfiError::Media { msg: e.to_string() })?;
+            (sha, bytes.len() as u64, ex, folio_core::VideoMetadata::default(), d)
+        };
+
+        let captured = exif
+            .captured_at
+            .or(vid_meta.captured_at)
+            .unwrap_or_else(|| Utc::now().timestamp());
+        let month_key = month_key_from_epoch(captured);
 
         let t0_path = self.data_dir.join(format!("deriv/t0/{sha}.webp"));
         let t1_path = self.data_dir.join(format!("deriv/t1/{sha}.jpg"));
@@ -312,22 +340,24 @@ impl FolioMobileCore {
             sha256: sha.clone(),
             stem: stem.clone(),
             ext: ext.clone(),
+            media_kind: if is_video { "video".into() } else { "photo".into() },
+            duration_ms: vid_meta.duration_ms,
             source: src,
             b2_original_key: b2_original_key(captured, &sha, &ext),
             local_path: Some(path),
-            size_bytes: bytes.len() as u64,
+            size_bytes,
             width: deriv.orig_width,
             height: deriv.orig_height,
             captured_at: captured,
             month_key: month_key.clone(),
-            camera_make: exif.camera_make,
-            camera_model: exif.camera_model,
+            camera_make: exif.camera_make.or(vid_meta.camera_make),
+            camera_model: exif.camera_model.or(vid_meta.camera_model),
             focal_length_mm: exif.focal_length_mm,
             aperture: exif.aperture,
             shutter: exif.shutter,
             iso: exif.iso,
-            gps_lat: exif.gps_lat,
-            gps_lon: exif.gps_lon,
+            gps_lat: exif.gps_lat.or(vid_meta.gps_lat),
+            gps_lon: exif.gps_lon.or(vid_meta.gps_lon),
             recipe_film: exif.recipe.as_ref().map(|r| r.film.clone()),
             recipe: exif.recipe,
             stack_id: Some(stack_id_for(src, &month_key, &stem)),
@@ -365,21 +395,49 @@ impl FolioMobileCore {
             .catalog
             .lock()
             .map_err(|_| FolioFfiError::Storage { msg: "lock poisoned".into() })?;
-        let edit = cat.load_edit_state(&sha256).unwrap_or_default();
-        let max_edge = if tier == "t2" { None } else { Some(2048) };
-        let edited = materialize_edited_jpeg(&raw_bytes, &edit, max_edge)
-            .map_err(|e| FolioFfiError::Media { msg: e.to_string() })?;
-        let out_path = self
-            .data_dir
-            .join("favorites")
-            .join(format!("{sha256}_{tier}.jpg"));
-        fs::write(&out_path, &edited).map_err(|e| FolioFfiError::Storage { msg: e.to_string() })?;
+        let asset_opt = cat.get_asset(&sha256).ok().flatten();
+        let is_video = asset_opt.as_ref().is_some_and(|a| a.is_video())
+            || is_video_container_bytes(&raw_bytes);
+        let (out_path, payload) = if is_video && tier == "t2" {
+            let ext = asset_opt
+                .as_ref()
+                .map(|a| a.ext.as_str())
+                .filter(|e| !e.is_empty())
+                .unwrap_or("mp4");
+            (
+                self.data_dir
+                    .join("favorites")
+                    .join(format!("{sha256}_t2.{ext}")),
+                raw_bytes,
+            )
+        } else if is_video {
+            let d = build_video_derivatives(None, Some(&raw_bytes), 0, 0, 0)
+                .map_err(|e| FolioFfiError::Media { msg: e.to_string() })?;
+            (
+                self.data_dir
+                    .join("favorites")
+                    .join(format!("{sha256}_{tier}.jpg")),
+                d.tier1_jpeg,
+            )
+        } else {
+            let edit = cat.load_edit_state(&sha256).unwrap_or_default();
+            let max_edge = if tier == "t2" { None } else { Some(2048) };
+            let edited = materialize_edited_jpeg(&raw_bytes, &edit, max_edge)
+                .map_err(|e| FolioFfiError::Media { msg: e.to_string() })?;
+            (
+                self.data_dir
+                    .join("favorites")
+                    .join(format!("{sha256}_{tier}.jpg")),
+                edited,
+            )
+        };
+        fs::write(&out_path, &payload).map_err(|e| FolioFfiError::Storage { msg: e.to_string() })?;
         let path_str = out_path.to_string_lossy().to_string();
         cat.set_vault_entry(&VaultEntry {
             asset_sha: sha256,
             tier,
             local_path: path_str.clone(),
-            size_bytes: edited.len() as u64,
+            size_bytes: payload.len() as u64,
             updated_at: Utc::now().timestamp(),
         })
         .map_err(|e| FolioFfiError::Storage { msg: e.to_string() })?;

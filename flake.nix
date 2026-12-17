@@ -4,7 +4,7 @@
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
     lean-ui = {
-      url = "github:Th0rgal/lean-ui/9d45fee13bd50eaba0f20e983bf3ce134b6393a1";
+      url = "github:Th0rgal/lean-ui/882bc96fd863207cad800b56c92de36fb2e6984d";
       flake = false;
     };
   };
@@ -48,6 +48,7 @@
               pkgs.lld
               pkgs.pkg-config
               pkgs.rclone
+              pkgs.ffmpeg-headless
               pkgs.sqlite
               pkgs.libjpeg_turbo
               pkgs.wl-clipboard

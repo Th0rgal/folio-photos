@@ -4,8 +4,8 @@ use std::sync::LazyLock;
 use std::time::{Duration, SystemTime};
 
 use folio_core::crdt::EditRecipe;
-use folio_core::identity::{b2_tier0_key, b2_tier1_key};
-use folio_core::media::decode_rgba_scaled;
+use folio_core::identity::{b2_tier0_key, b2_tier1_key, is_supported_video_ext};
+use folio_core::media::{build_video_derivatives, decode_rgba_scaled};
 use folio_core::AssetRecord;
 use serde::{Deserialize, Serialize};
 
@@ -45,6 +45,46 @@ fn fetch_hub_url_bytes(url: &str) -> Option<Vec<u8>> {
             .ok()?
             .block_on(fut)
     }
+}
+
+fn download_hub_url_to_file(url: &str, dest: &Path) -> bool {
+    let url_owned = url.to_string();
+    let dest_owned = dest.to_path_buf();
+    let fut = async move {
+        if let Some(parent) = dest_owned.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let mut resp = shared_http_client().get(&url_owned).send().await.ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let tmp = dest_owned.with_extension("part");
+        let mut file = fs::File::create(&tmp).ok()?;
+        use std::io::Write;
+        let mut total = 0usize;
+        while let Ok(Some(chunk)) = resp.chunk().await {
+            if file.write_all(&chunk).is_err() {
+                let _ = fs::remove_file(&tmp);
+                return None;
+            }
+            total += chunk.len();
+        }
+        if total == 0 || fs::rename(&tmp, &dest_owned).is_err() {
+            let _ = fs::remove_file(&tmp);
+            return None;
+        }
+        Some(())
+    };
+    let res = if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        tokio::task::block_in_place(|| handle.block_on(fut))
+    } else {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .ok()
+            .and_then(|rt| rt.block_on(fut))
+    };
+    res.is_some()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -191,41 +231,60 @@ impl MediaStore {
         None
     }
 
-    pub fn load_original_bytes(
+    /// Resolve a playable/streamable local disk `PathBuf` for an original photo or video
+    /// without reading multi-hundred-MB video payloads into a `Vec<u8>` in RAM.
+    pub fn ensure_local_original_path(
         &self,
         asset: &AssetRecord,
         b2: Option<&B2Client>,
-    ) -> Option<Vec<u8>> {
+    ) -> Option<PathBuf> {
         if let Some(lp) = &asset.local_path {
             let p = Path::new(lp);
             if p.exists() {
-                return fs::read(p).ok();
+                return Some(p.to_path_buf());
+            }
+        }
+        if let Some(vp) = &asset.pinned_local_path {
+            let p = Path::new(vp);
+            if p.exists()
+                && (!asset.is_video()
+                    || p.extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(is_supported_video_ext))
+            {
+                return Some(p.to_path_buf());
             }
         }
         let cached = self
             .orig_cache_dir
             .join(format!("{}.{}", asset.sha256, asset.ext));
         if cached.exists() {
-            return fs::read(&cached).ok();
+            return Some(cached);
         }
         if let Some(base) = &self.hub_url
-            && let Some(bytes) =
-                fetch_hub_url_bytes(&format!("{base}/v1/original/{}", asset.sha256))
+            && download_hub_url_to_file(&format!("{base}/v1/original/{}", asset.sha256), &cached)
         {
-            let _ = fs::create_dir_all(&self.orig_cache_dir);
-            let _ = fs::write(&cached, &bytes);
             self.evict_orig_cache_if_needed();
-            return Some(bytes);
+            return Some(cached);
         }
         if let Some(client) = b2
             && !asset.b2_original_key.is_empty()
             && client.download_file(&asset.b2_original_key, &cached).is_ok()
+            && cached.exists()
         {
-            let res = fs::read(&cached).ok();
             self.evict_orig_cache_if_needed();
-            return res;
+            return Some(cached);
         }
         None
+    }
+
+    pub fn load_original_bytes(
+        &self,
+        asset: &AssetRecord,
+        b2: Option<&B2Client>,
+    ) -> Option<Vec<u8>> {
+        let p = self.ensure_local_original_path(asset, b2)?;
+        fs::read(p).ok()
     }
 
     /// Remove a cached original file after derivative hydration so large multi-thousand-photo
@@ -282,6 +341,7 @@ impl MediaStore {
     }
 
     /// Instant local-only RGBA frame decode (zero network I/O; returns Err if media not yet cached).
+    #[allow(dead_code)]
     pub fn ensure_rgba_frame_local_only(
         &self,
         asset: &AssetRecord,
@@ -307,6 +367,46 @@ impl MediaStore {
                     .join(format!("{}.{}", asset.sha256, asset.ext)),
             )
         };
+        if asset.is_video() {
+            let poster_bytes = if max_edge > 0 && max_edge <= 360 {
+                load_local(self.tier0_path(&asset.sha256))
+                    .or_else(|| load_local(self.tier1_path(&asset.sha256)))
+            } else {
+                load_local(self.tier1_path(&asset.sha256))
+                    .or_else(|| load_local(self.tier0_path(&asset.sha256)))
+            };
+            if let Some(pb) = poster_bytes {
+                return self.decode_and_store_rgba(&pb, recipe, max_edge, &rgba_path, &meta_path);
+            }
+            let local_vid = asset
+                .local_path
+                .as_deref()
+                .map(PathBuf::from)
+                .filter(|p| p.exists())
+                .or_else(|| {
+                    let cached = self
+                        .orig_cache_dir
+                        .join(format!("{}.{}", asset.sha256, asset.ext));
+                    cached.exists().then_some(cached)
+                })
+                .ok_or_else(|| format!("no local video cached for {}", asset.sha256))?;
+            let deriv = build_video_derivatives(
+                Some(&local_vid),
+                None,
+                asset.width,
+                asset.height,
+                asset.duration_ms,
+            )
+            .map_err(|e| e.to_string())?;
+            let _ = self.store_derivatives(&asset.sha256, &deriv.tier0_webp, &deriv.tier1_jpeg);
+            let chosen = if max_edge > 0 && max_edge <= 360 {
+                &deriv.tier0_webp
+            } else {
+                &deriv.tier1_jpeg
+            };
+            return self.decode_and_store_rgba(chosen, recipe, max_edge, &rgba_path, &meta_path);
+        }
+
         let bytes = if max_edge > 0 && max_edge <= 360 {
             load_local(self.tier0_path(&asset.sha256))
                 .or_else(|| load_local(self.tier1_path(&asset.sha256)))
@@ -377,6 +477,35 @@ impl MediaStore {
 
         if let Some(hit) = read_rgba_meta(&rgba_path, &meta_path) {
             return Ok(hit);
+        }
+
+        if asset.is_video() {
+            let poster_bytes = if max_edge > 0 && max_edge <= 360 {
+                self.load_tier0_bytes(&asset.sha256, b2)
+                    .or_else(|| self.load_tier1_bytes(&asset.sha256, b2))
+            } else {
+                self.load_tier1_bytes(&asset.sha256, b2)
+                    .or_else(|| self.load_tier0_bytes(&asset.sha256, b2))
+            };
+            if let Some(pb) = poster_bytes {
+                return self.decode_and_store_rgba(&pb, recipe, max_edge, &rgba_path, &meta_path);
+            }
+            let local_vid = self.ensure_local_original_path(asset, b2);
+            let deriv = build_video_derivatives(
+                local_vid.as_deref(),
+                None,
+                asset.width,
+                asset.height,
+                asset.duration_ms,
+            )
+            .map_err(|e| e.to_string())?;
+            let _ = self.store_derivatives(&asset.sha256, &deriv.tier0_webp, &deriv.tier1_jpeg);
+            let chosen = if max_edge > 0 && max_edge <= 360 {
+                &deriv.tier0_webp
+            } else {
+                &deriv.tier1_jpeg
+            };
+            return self.decode_and_store_rgba(chosen, recipe, max_edge, &rgba_path, &meta_path);
         }
 
         let bytes = if max_edge > 0 && max_edge <= 360 {

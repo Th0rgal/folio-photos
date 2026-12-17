@@ -47,7 +47,9 @@ class FolioDatabase(context: Context) : SQLiteOpenHelper(
                 tier1_ready INTEGER NOT NULL DEFAULT 0,
                 archived_b2 INTEGER NOT NULL DEFAULT 0,
                 gps_lat REAL,
-                gps_lon REAL
+                gps_lon REAL,
+                media_kind TEXT NOT NULL DEFAULT 'photo',
+                duration_ms INTEGER NOT NULL DEFAULT 0
             )
             """.trimIndent(),
         )
@@ -142,6 +144,15 @@ class FolioDatabase(context: Context) : SQLiteOpenHelper(
             runCatching { db.execSQL("ALTER TABLE assets ADD COLUMN gps_lat REAL") }
             runCatching { db.execSQL("ALTER TABLE assets ADD COLUMN gps_lon REAL") }
         }
+        if (oldVersion < 4) {
+            runCatching { db.execSQL("ALTER TABLE assets ADD COLUMN media_kind TEXT NOT NULL DEFAULT 'photo'") }
+            runCatching { db.execSQL("ALTER TABLE assets ADD COLUMN duration_ms INTEGER NOT NULL DEFAULT 0") }
+            runCatching {
+                db.execSQL(
+                    "UPDATE assets SET media_kind = 'video' WHERE LOWER(ext) IN ('mp4','mov','m4v','webm','mkv','avi','3gp','mts')",
+                )
+            }
+        }
     }
 
     @Synchronized
@@ -179,9 +190,9 @@ class FolioDatabase(context: Context) : SQLiteOpenHelper(
                 width, height, captured_at, month_key, camera_make, camera_model,
                 focal_length_mm, aperture, shutter, iso, recipe_film, recipe_json,
                 stack_id, has_raw_pair, tier0_ready, tier1_ready, archived_b2,
-                gps_lat, gps_lon
+                gps_lat, gps_lon, media_kind, duration_ms
             ) VALUES (
-                ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
             )
             ON CONFLICT(sha256) DO UPDATE SET
                 source = CASE
@@ -213,7 +224,9 @@ class FolioDatabase(context: Context) : SQLiteOpenHelper(
                 tier1_ready = MAX(assets.tier1_ready, excluded.tier1_ready),
                 archived_b2 = MAX(assets.archived_b2, excluded.archived_b2),
                 gps_lat = COALESCE(excluded.gps_lat, assets.gps_lat),
-                gps_lon = COALESCE(excluded.gps_lon, assets.gps_lon)
+                gps_lon = COALESCE(excluded.gps_lon, assets.gps_lon),
+                media_kind = CASE WHEN excluded.media_kind = 'video' OR assets.media_kind = 'video' THEN 'video' ELSE 'photo' END,
+                duration_ms = CASE WHEN excluded.duration_ms > 0 THEN excluded.duration_ms ELSE assets.duration_ms END
             """.trimIndent(),
             arrayOf<Any?>(
                 a.sha256,
@@ -242,6 +255,8 @@ class FolioDatabase(context: Context) : SQLiteOpenHelper(
                 if (a.archivedB2) 1 else 0,
                 a.gpsLat,
                 a.gpsLon,
+                if (a.isVideo) "video" else "photo",
+                a.durationMs,
             ),
         )
 
@@ -678,6 +693,7 @@ class FolioDatabase(context: Context) : SQLiteOpenHelper(
     fun computeVaultStats(): VaultStats {
         val db = readableDatabase
         val total = querySingleInt(db, "SELECT COUNT(*) FROM assets a LEFT JOIN asset_edits e ON e.asset_sha = a.sha256 WHERE COALESCE(e.hidden, 0) = 0", null)
+        val videos = querySingleInt(db, "SELECT COUNT(*) FROM assets a LEFT JOIN asset_edits e ON e.asset_sha = a.sha256 WHERE COALESCE(e.hidden, 0) = 0 AND a.media_kind = 'video'", null)
         val archived = querySingleInt(db, "SELECT COUNT(*) FROM assets WHERE archived_b2 = 1", null)
         val favs = querySingleInt(db, "SELECT COUNT(*) FROM asset_edits WHERE favorite = 1 AND hidden = 0", null)
         var pinnedCount = 0
@@ -699,6 +715,7 @@ class FolioDatabase(context: Context) : SQLiteOpenHelper(
         val lastSyncAt = getSyncValue(KEY_LAST_SYNC_AT)?.toLongOrNull() ?: 0L
         return VaultStats(
             totalAssets = total,
+            videos = videos,
             archivedB2 = archived,
             favorites = favs,
             pinnedFavorites = pinnedCount,
@@ -758,6 +775,8 @@ class FolioDatabase(context: Context) : SQLiteOpenHelper(
         pinnedTier = if (c.isNull(33)) null else c.getString(33),
         gpsLat = if (c.isNull(34)) null else c.getDouble(34),
         gpsLon = if (c.isNull(35)) null else c.getDouble(35),
+        mediaKind = if (c.isNull(36)) "photo" else c.getString(36),
+        durationMs = if (c.isNull(37)) 0L else c.getLong(37),
     )
 
     private fun querySingleString(db: SQLiteDatabase, sql: String, args: Array<String>?): String? {
@@ -774,7 +793,7 @@ class FolioDatabase(context: Context) : SQLiteOpenHelper(
 
     companion object {
         private const val DB_NAME = "folio_photos.db"
-        private const val DB_VERSION = 3
+        private const val DB_VERSION = 4
 
         const val KEY_HUB_URL = "settings.hub_url"
         const val KEY_DEVICE_ID = "settings.device_id"
@@ -801,7 +820,7 @@ class FolioDatabase(context: Context) : SQLiteOpenHelper(
                 COALESCE(e.favorite, 0), COALESCE(e.rotate_cw, 0), e.crop_json,
                 COALESCE(e.hidden, 0), COALESCE(e.pin_original, 0), e.caption,
                 COALESCE(e.tags_json, '[]'), COALESCE(e.albums_json, '[]'),
-                v.local_path, v.tier, a.gps_lat, a.gps_lon
+                v.local_path, v.tier, a.gps_lat, a.gps_lon, a.media_kind, a.duration_ms
             FROM assets a
             LEFT JOIN asset_edits e ON e.asset_sha = a.sha256
             LEFT JOIN favorites_vault v ON v.asset_sha = a.sha256

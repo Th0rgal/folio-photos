@@ -21,6 +21,7 @@ import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FavoriteBorder
 import androidx.compose.material.icons.rounded.PhotoLibrary
+import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.RestoreFromTrash
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.Icon
@@ -369,7 +370,7 @@ fun UndoTrashToastPill(
     hazeState: HazeState? = null,
 ) {
     val c = FolioThemeTokens.colors
-    val label = if (count == 1) "Moved 1 photo to Trash" else "Moved $count photos to Trash"
+    val label = if (count == 1) "Moved 1 item to Trash" else "Moved $count items to Trash"
     FrostedGlassPill(
         hazeState = hazeState,
         cornerRadius = 999.dp,
@@ -682,6 +683,37 @@ fun PhotoGridTile(
                     .clip(CircleShape)
                     .background(if (asset.isPinnedOffline) c.green else c.green.copy(alpha = 0.75f)),
             )
+        }
+
+        // Frosted Darkroom video duration badge (bottom-right, Lilex tabular figures)
+        if (asset.isVideo) {
+            Row(
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(5.dp)
+                    .clip(RoundedCornerShape(5.dp))
+                    .background(Color(0xFF141414).copy(alpha = 0.74f))
+                    .border(0.5.dp, Color(0xFFEAE5DC).copy(alpha = 0.22f), RoundedCornerShape(5.dp))
+                    .padding(horizontal = 5.dp, vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.PlayArrow,
+                    contentDescription = "Video",
+                    tint = Color(0xFFF4F4F5),
+                    modifier = Modifier.size(11.dp),
+                )
+                Text(
+                    text = asset.formattedDuration,
+                    style = folioMonoStyle(
+                        size = 9.5.sp,
+                        weight = FontWeight.Medium,
+                        color = Color(0xFFF4F4F5),
+                    ),
+                    maxLines = 1,
+                )
+            }
         }
     }
 }

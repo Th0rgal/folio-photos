@@ -6,6 +6,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Matrix
 import android.media.ExifInterface
+import android.media.MediaMetadataRetriever
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.Uri
@@ -16,6 +17,10 @@ import androidx.core.content.FileProvider
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.io.InputStream
+import java.util.Locale
 import kotlin.math.max
 import kotlin.math.roundToInt
 
@@ -31,6 +36,146 @@ class FavoritesVaultManager(
     fun tier0File(sha256: String): File = File(tier0Dir, "$sha256.webp")
     fun tier1File(sha256: String): File = File(tier1Dir, "$sha256.jpg")
     fun vaultFile(sha256: String, tier: String): File = File(favoritesDir, "${sha256}_${tier}.jpg")
+    fun videoVaultFile(sha256: String, ext: String): File {
+        val cleanExt = ext.trim().trimStart('.').lowercase(Locale.US).ifEmpty { "mp4" }
+        return File(favoritesDir, "${sha256}_t2.$cleanExt")
+    }
+    fun videoPosterVaultFile(sha256: String): File = File(favoritesDir, "${sha256}_t1_poster.jpg")
+
+    /**
+     * Open a streaming InputStream for either a `content://` MediaStore URI or a filesystem path
+     * without loading the entire file into memory.
+     */
+    fun openLocalPathStream(path: String?): InputStream? {
+        if (path.isNullOrBlank()) return null
+        return runCatching {
+            if (path.startsWith("content://")) {
+                context.contentResolver.openInputStream(Uri.parse(path))
+            } else {
+                val f = File(path)
+                if (f.exists() && f.length() > 0L) FileInputStream(f) else null
+            }
+        }.getOrNull()
+    }
+
+    /**
+     * Copy a local `content://` URI or filesystem path directly to `destFile` in 64 KiB chunks.
+     */
+    fun copyLocalPathToFile(path: String?, destFile: File): Boolean {
+        val tmpFile = File(destFile.parentFile, "${destFile.name}.part")
+        return try {
+            destFile.parentFile?.mkdirs()
+            val stream = openLocalPathStream(path) ?: return false
+            var total = 0L
+            stream.use { input ->
+                FileOutputStream(tmpFile).use { out ->
+                    val buf = ByteArray(64 * 1024)
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n <= 0) break
+                        out.write(buf, 0, n)
+                        total += n
+                    }
+                    out.flush()
+                }
+            }
+            if (total <= 0L) {
+                tmpFile.delete()
+                false
+            } else {
+                if (destFile.exists()) destFile.delete()
+                tmpFile.renameTo(destFile)
+            }
+        } catch (_: Throwable) {
+            runCatching { tmpFile.delete() }
+            false
+        }
+    }
+
+    /**
+     * Extract a hardware-decoded poster frame from a local `content://` or file video and encode
+     * it downscaled to `maxEdge` so local videos render instant WebP/JPEG thumbnails offline.
+     */
+    fun extractLocalVideoFrame(
+        path: String?,
+        maxEdge: Int,
+        format: Bitmap.CompressFormat = Bitmap.CompressFormat.JPEG,
+        quality: Int = 86,
+    ): ByteArray? {
+        if (path.isNullOrBlank()) return null
+        val retriever = MediaMetadataRetriever()
+        return try {
+            if (path.startsWith("content://")) {
+                retriever.setDataSource(context, Uri.parse(path))
+            } else {
+                val f = File(path)
+                if (!f.exists() || f.length() <= 0L) return null
+                retriever.setDataSource(f.absolutePath)
+            }
+            var bmp = retriever.getFrameAtTime(500_000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                ?: retriever.getFrameAtTime(0L)
+                ?: return null
+            val longest = max(bmp.width, bmp.height)
+            if (longest > maxEdge && maxEdge > 0) {
+                val scale = maxEdge.toFloat() / longest.toFloat()
+                val dstW = (bmp.width * scale).roundToInt().coerceAtLeast(1)
+                val dstH = (bmp.height * scale).roundToInt().coerceAtLeast(1)
+                val scaled = Bitmap.createScaledBitmap(bmp, dstW, dstH, true)
+                if (scaled !== bmp) {
+                    bmp.recycle()
+                    bmp = scaled
+                }
+            }
+            val out = ByteArrayOutputStream()
+            bmp.compress(format, quality.coerceIn(60, 100), out)
+            bmp.recycle()
+            out.toByteArray().takeIf { it.isNotEmpty() }
+        } catch (_: Throwable) {
+            null
+        } finally {
+            runCatching { retriever.release() }
+        }
+    }
+
+    /**
+     * Ensure local Tier-0 WebP and Tier-1 JPEG poster derivatives exist for a local phone video.
+     */
+    fun ensureLocalVideoDerivatives(
+        asset: PhotoAsset,
+        compression: ThumbCompression = ThumbCompression.BALANCED,
+    ): Pair<Boolean, Boolean> {
+        val t0 = tier0File(asset.sha256)
+        val t1 = tier1File(asset.sha256)
+        val webpFmt = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            Bitmap.CompressFormat.WEBP_LOSSY
+        } else {
+            @Suppress("DEPRECATION")
+            Bitmap.CompressFormat.WEBP
+        }
+        val t0Ready = if (t0.exists() && t0.length() > 0L) {
+            true
+        } else {
+            val bytes = extractLocalVideoFrame(
+                path = asset.localPath,
+                maxEdge = compression.maxPx,
+                format = webpFmt,
+                quality = compression.quality,
+            )
+            bytes != null && runCatching { t0.writeBytes(bytes) }.isSuccess
+        }
+        val t1Ready = if (t1.exists() && t1.length() > 0L) {
+            true
+        } else {
+            val bytes = extractLocalVideoFrame(
+                path = asset.localPath,
+                maxEdge = 2048,
+                format = Bitmap.CompressFormat.JPEG,
+                quality = 88,
+            )
+            bytes != null && runCatching { t1.writeBytes(bytes) }.isSuccess
+        }
+        return t0Ready to t1Ready
+    }
 
     /**
      * Transcodes and stores a high-compression local WebP Tier-0 thumbnail (`deriv/t0/<sha>.webp`)
@@ -165,7 +310,118 @@ class FavoritesVaultManager(
     }
 
     /**
-     * Unpin a photo from the Offline Favorites Vault and clean any mirrored gallery copy.
+     * Pin a favorite video in `filesDir/favorites/`:
+     * - When `targetTier == "t2"`, streams the playable video file (`<sha>_t2.<ext>`) from local
+     *   MediaStore or `dgx-spark` and optionally mirrors it into `Movies/Folio Favorites`.
+     * - Otherwise pins a crisp 2048px poster frame (`<sha>_t1_poster.jpg`) for instant offline cover display.
+     */
+    fun pinFavoriteVideoAsset(
+        asset: PhotoAsset,
+        syncClient: FolioSyncClient,
+        settings: SyncSettings,
+        allowNetwork: Boolean = true,
+    ): VaultEntry? {
+        val targetTier = desiredTier(asset, settings)
+        val existing = db.getVaultEntry(asset.sha256)
+
+        if (targetTier == "t2") {
+            val outVideo = videoVaultFile(asset.sha256, asset.ext)
+            val copied = (outVideo.exists() && outVideo.length() > 0L) ||
+                copyLocalPathToFile(asset.localPath, outVideo) ||
+                (allowNetwork && syncClient.streamOriginalToFile(settings.hubUrl, asset.sha256, outVideo))
+            if (copied && outVideo.exists() && outVideo.length() > 0L) {
+                if (existing != null && existing.localPath != outVideo.absolutePath) {
+                    runCatching { File(existing.localPath).delete() }
+                }
+                ensureLocalVideoDerivatives(asset.copy(localPath = asset.localPath ?: outVideo.absolutePath), settings.thumbCompression)
+                val galleryUri = if (settings.mirrorFavoritesToGallery) {
+                    upsertVideoGalleryMirror(asset, outVideo, existing?.galleryUri)
+                } else {
+                    existing?.galleryUri?.let { deleteGalleryMirror(it) }
+                    null
+                }
+                val entry = VaultEntry(
+                    assetSha = asset.sha256,
+                    tier = "t2",
+                    localPath = outVideo.absolutePath,
+                    sizeBytes = outVideo.length(),
+                    updatedAt = System.currentTimeMillis(),
+                    editSignature = asset.editSignature,
+                    galleryUri = galleryUri,
+                )
+                db.setVaultEntry(entry)
+                return entry
+            }
+        }
+
+        // Poster fallback (`t1` or offline when original video isn't on device yet)
+        val posterBytes: ByteArray = tier1File(asset.sha256).takeIf { it.exists() && it.length() > 0L }?.readBytes()
+            ?: extractLocalVideoFrame(asset.localPath, maxEdge = 2048)
+            ?: (if (allowNetwork) {
+                syncClient.downloadTier1(settings.hubUrl, asset.sha256)?.also { bytes ->
+                    runCatching { tier1File(asset.sha256).writeBytes(bytes) }
+                }
+            } else {
+                null
+            })
+            ?: tier0File(asset.sha256).takeIf { it.exists() && it.length() > 0L }?.readBytes()
+            ?: return null
+
+        val outPoster = videoPosterVaultFile(asset.sha256)
+        if (existing != null && existing.localPath != outPoster.absolutePath) {
+            runCatching { File(existing.localPath).delete() }
+        }
+        outPoster.writeBytes(posterBytes)
+        if (!settings.mirrorFavoritesToGallery) {
+            existing?.galleryUri?.let { deleteGalleryMirror(it) }
+        }
+        val entry = VaultEntry(
+            assetSha = asset.sha256,
+            tier = "t1",
+            localPath = outPoster.absolutePath,
+            sizeBytes = posterBytes.size.toLong(),
+            updatedAt = System.currentTimeMillis(),
+            editSignature = asset.editSignature,
+            galleryUri = if (settings.mirrorFavoritesToGallery) existing?.galleryUri else null,
+        )
+        db.setVaultEntry(entry)
+        return entry
+    }
+
+    /**
+     * Prepare a shareable FileProvider URI for a video asset (reusing a pinned playable vault copy
+     * directly when present, or streaming from local MediaStore / hub into `exports/`).
+     */
+    fun prepareVideoShareUri(
+        asset: PhotoAsset,
+        syncClient: FolioSyncClient,
+        hubUrl: String,
+    ): Uri? {
+        val pinned = asset.pinnedLocalPath?.let(::File)
+        if (pinned != null && pinned.exists() && pinned.length() > 0L &&
+            PhotoAsset.isSupportedVideoExt(pinned.extension)
+        ) {
+            return FileProvider.getUriForFile(
+                context,
+                "${context.packageName}.fileprovider",
+                pinned,
+            )
+        }
+        val cleanExt = asset.ext.trim().trimStart('.').lowercase(Locale.US).ifEmpty { "mp4" }
+        val safeStem = asset.stem.replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank { asset.sha256.take(12) }
+        val exportFile = File(exportsDir, "${safeStem}_folio.$cleanExt")
+        val ok = copyLocalPathToFile(asset.localPath, exportFile) ||
+            syncClient.streamOriginalToFile(hubUrl, asset.sha256, exportFile)
+        if (!ok || !exportFile.exists() || exportFile.length() <= 0L) return null
+        return FileProvider.getUriForFile(
+            context,
+            "${context.packageName}.fileprovider",
+            exportFile,
+        )
+    }
+
+    /**
+     * Unpin a photo or video from the Offline Favorites Vault and clean any mirrored gallery copy.
      */
     fun unpinFavorite(sha256: String) {
         val existing = db.removeVaultEntry(sha256) ?: return
@@ -285,12 +541,25 @@ class FavoritesVaultManager(
                 if (needsMirrorCleanup) {
                     existing.galleryUri?.let { deleteGalleryMirror(it) }
                     db.setVaultEntry(existing.copy(galleryUri = null))
+                } else if (asset.isVideo) {
+                    val existingFile = File(existing.localPath)
+                    if (existing.tier == "t2" && existingFile.exists()) {
+                        val uri = upsertVideoGalleryMirror(asset, existingFile, null)
+                        db.setVaultEntry(existing.copy(galleryUri = uri))
+                    }
                 } else {
                     val bytes = runCatching { File(existing.localPath).readBytes() }.getOrNull()
                     if (bytes != null) {
                         val uri = upsertGalleryMirror(asset, bytes, null)
                         db.setVaultEntry(existing.copy(galleryUri = uri))
                     }
+                }
+                continue
+            }
+
+            if (asset.isVideo) {
+                if (pinFavoriteVideoAsset(asset, syncClient, settings, allowNetwork = allowNetwork) != null) {
+                    updatedCount++
                 }
                 continue
             }
@@ -362,6 +631,66 @@ class FavoritesVaultManager(
             }
             val doneValues = ContentValues().apply {
                 put(MediaStore.Images.Media.IS_PENDING, 0)
+            }
+            resolver.update(uri, doneValues, null, null)
+            uri.toString()
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun upsertVideoGalleryMirror(
+        asset: PhotoAsset,
+        videoFile: File,
+        existingUriStr: String?,
+    ): String? {
+        if (!videoFile.exists() || videoFile.length() <= 0L) return null
+        val resolver = context.contentResolver
+        val cleanExt = asset.ext.trim().trimStart('.').lowercase(Locale.US).ifEmpty { "mp4" }
+        val displayName = "${asset.stem}_${asset.sha256.take(6)}.$cleanExt"
+
+        if (!existingUriStr.isNullOrBlank()) {
+            try {
+                val uri = Uri.parse(existingUriStr)
+                resolver.openOutputStream(uri, "wt")?.use { out ->
+                    FileInputStream(videoFile).use { input ->
+                        val buf = ByteArray(64 * 1024)
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n <= 0) break
+                            out.write(buf, 0, n)
+                        }
+                    }
+                    out.flush()
+                    return existingUriStr
+                }
+            } catch (_: Throwable) {
+                // Fall through and recreate
+            }
+        }
+
+        return try {
+            val relPath = "${Environment.DIRECTORY_MOVIES}/Folio Favorites"
+            val values = ContentValues().apply {
+                put(MediaStore.Video.Media.DISPLAY_NAME, displayName)
+                put(MediaStore.Video.Media.MIME_TYPE, asset.mimeType)
+                put(MediaStore.Video.Media.RELATIVE_PATH, relPath)
+                put(MediaStore.Video.Media.IS_PENDING, 1)
+            }
+            val uri = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values) ?: return null
+            resolver.openOutputStream(uri)?.use { out ->
+                FileInputStream(videoFile).use { input ->
+                    val buf = ByteArray(64 * 1024)
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n <= 0) break
+                        out.write(buf, 0, n)
+                    }
+                }
+                out.flush()
+            }
+            val doneValues = ContentValues().apply {
+                put(MediaStore.Video.Media.IS_PENDING, 0)
             }
             resolver.update(uri, doneValues, null, null)
             uri.toString()

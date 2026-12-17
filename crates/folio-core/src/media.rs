@@ -1,14 +1,16 @@
 use std::ffi::{CString, c_int, c_uchar, c_ulong, c_void};
 use std::io::Cursor;
+use std::path::Path;
+use std::process::Command;
 use std::sync::LazyLock;
 
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
-use image::{DynamicImage, GenericImageView, ImageFormat, RgbaImage};
+use image::{DynamicImage, GenericImageView, ImageFormat, Rgba, RgbaImage};
 use thiserror::Error;
 
 use crate::crdt::{CropRect, EditRecipe};
-use crate::exif::{jpeg_slice, parse_exif};
+use crate::exif::{is_video_container_bytes, jpeg_slice, parse_exif, parse_video_metadata};
 
 #[derive(Debug, Error)]
 pub enum MediaError {
@@ -408,6 +410,11 @@ pub fn decode_rgba_scaled(
     max_edge: u32,
     recipe: Option<&EditRecipe>,
 ) -> Result<RgbaFrame, MediaError> {
+    if is_video_container_bytes(bytes) {
+        let vm = parse_video_metadata(bytes);
+        let deriv = build_video_derivatives(None, Some(bytes), vm.width, vm.height, vm.duration_ms)?;
+        return decode_rgba_scaled(&deriv.tier1_jpeg, max_edge, recipe);
+    }
     let meta = parse_exif(bytes);
     let mut img = if let Some(jpeg) = jpeg_slice(bytes) {
         if let Some(tj) = turbojpeg()
@@ -440,8 +447,13 @@ pub fn decode_rgba_scaled(
     })
 }
 
-/// Generate Tier-0 (`320px` WebP) and Tier-1 (`2048px` JPEG) derivatives from original photo bytes.
+/// Generate Tier-0 (`320px` WebP) and Tier-1 (`2048px` JPEG) derivatives from original photo bytes
+/// (or video bytes if a video container is passed directly).
 pub fn build_derivatives(bytes: &[u8]) -> Result<Derivatives, MediaError> {
+    if is_video_container_bytes(bytes) {
+        let vm = parse_video_metadata(bytes);
+        return build_video_derivatives(None, Some(bytes), vm.width, vm.height, vm.duration_ms);
+    }
     let meta = parse_exif(bytes);
     let source_img = if let Some(jpeg) = jpeg_slice(bytes) {
         if let Some(tj) = turbojpeg()
@@ -485,6 +497,167 @@ pub fn build_derivatives(bytes: &[u8]) -> Result<Derivatives, MediaError> {
         tier0_webp,
         tier1_jpeg,
     })
+}
+
+/// Extract Tier-0 (`320px` WebP) and Tier-1 (`2048px` JPEG) poster-frame derivatives for a video:
+/// - Uses `ffmpeg` CLI when available on `PATH` to decode a crisp hardware/software poster frame
+///   (seeking past initial black lead-in at `0.5s` when `duration_ms >= 1500`, falling back to `0.0s`).
+/// - Gracefully synthesizes an aspect-accurate Darkroom cinema slate poster when `ffmpeg` is absent
+///   (e.g. minimal unit-test sandboxes or mobile offline metadata imports) so thumbnails never 404.
+pub fn build_video_derivatives(
+    video_path: Option<&Path>,
+    video_bytes: Option<&[u8]>,
+    hint_width: u32,
+    hint_height: u32,
+    duration_ms: u64,
+) -> Result<Derivatives, MediaError> {
+    let mut tmp_guard: Option<std::path::PathBuf> = None;
+    let resolved_path: Option<std::path::PathBuf> = if let Some(p) = video_path {
+        Some(p.to_path_buf())
+    } else if let Some(bytes) = video_bytes {
+        let tmp = std::env::temp_dir().join(format!(
+            "folio-vid-poster-{}-{}.mp4",
+            std::process::id(),
+            crate::identity::sha256_bytes(&bytes[..bytes.len().min(4096)])
+                .get(..12)
+                .unwrap_or("tmp")
+        ));
+        if std::fs::write(&tmp, bytes).is_ok() {
+            tmp_guard = Some(tmp.clone());
+            Some(tmp)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let extracted_img = resolved_path
+        .as_deref()
+        .and_then(|p| extract_poster_via_ffmpeg(p, duration_ms));
+
+    if let Some(tmp) = tmp_guard {
+        let _ = std::fs::remove_file(tmp);
+    }
+
+    let poster = match extracted_img {
+        Some(img) => img,
+        None => {
+            let w = if hint_width > 0 { hint_width } else { 1920 };
+            let h = if hint_height > 0 { hint_height } else { 1080 };
+            DynamicImage::ImageRgba8(synthesize_video_poster_rgba(w, h))
+        }
+    };
+
+    let (pw, ph) = poster.dimensions();
+    let orig_width = if hint_width > 0 { hint_width } else { pw };
+    let orig_height = if hint_height > 0 { hint_height } else { ph };
+
+    let t1_img = if pw > 2048 || ph > 2048 {
+        poster.resize(2048, 2048, FilterType::Triangle)
+    } else {
+        poster
+    };
+    let tier1_jpeg = encode_jpeg(&t1_img, 88)?;
+
+    let t0_img = if pw > 320 || ph > 320 {
+        t1_img.resize(320, 320, FilterType::Triangle)
+    } else {
+        t1_img
+    };
+    let mut tier0_webp = Vec::new();
+    t0_img
+        .write_to(&mut Cursor::new(&mut tier0_webp), ImageFormat::WebP)
+        .map_err(|e| MediaError::Encode(e.to_string()))?;
+
+    Ok(Derivatives {
+        orig_width,
+        orig_height,
+        tier0_webp,
+        tier1_jpeg,
+    })
+}
+
+fn extract_poster_via_ffmpeg(path: &Path, duration_ms: u64) -> Option<DynamicImage> {
+    let seeks: &[&str] = if duration_ms >= 1500 {
+        &["0.5", "0"]
+    } else {
+        &["0"]
+    };
+    for seek in seeks {
+        let out = Command::new("ffmpeg")
+            .args([
+                "-nostdin",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-ss",
+                seek,
+                "-i",
+            ])
+            .arg(path)
+            .args([
+                "-frames:v",
+                "1",
+                "-vf",
+                "scale='min(2048,iw)':-2",
+                "-f",
+                "image2pipe",
+                "-vcodec",
+                "png",
+                "-",
+            ])
+            .output()
+            .ok()?;
+        if out.status.success()
+            && !out.stdout.is_empty()
+            && let Ok(img) = image::load_from_memory(&out.stdout)
+        {
+            return Some(img);
+        }
+    }
+    None
+}
+
+fn synthesize_video_poster_rgba(orig_w: u32, orig_h: u32) -> RgbaImage {
+    let max_edge = 640u32;
+    let (w, h) = if orig_w >= orig_h {
+        let sw = orig_w.clamp(64, max_edge);
+        let sh = ((orig_h as u64 * sw as u64) / (orig_w.max(1) as u64)).max(48) as u32;
+        (sw, sh)
+    } else {
+        let sh = orig_h.clamp(64, max_edge);
+        let sw = ((orig_w as u64 * sh as u64) / (orig_h.max(1) as u64)).max(48) as u32;
+        (sw, sh)
+    };
+    let mut img = RgbaImage::new(w, h);
+    let cx = w as f32 * 0.5;
+    let cy = h as f32 * 0.5;
+    let radius = (w.min(h) as f32 * 0.16).max(12.0);
+    for (x, y, px) in img.enumerate_pixels_mut() {
+        let ny = y as f32 / (h.max(1) as f32);
+        let nx = x as f32 / (w.max(1) as f32);
+        let base_r = (20.0 + 18.0 * (1.0 - ny) + 8.0 * nx) as u8;
+        let base_g = (22.0 + 17.0 * (1.0 - ny) + 6.0 * nx) as u8;
+        let base_b = (28.0 + 22.0 * (1.0 - ny)) as u8;
+        let dx = x as f32 - cx;
+        let dy = y as f32 - cy;
+        let dist = (dx * dx + dy * dy).sqrt();
+        // Subtle center darkroom play disc
+        let in_tri = dx >= -radius * 0.28
+            && dx <= radius * 0.44
+            && dy.abs() <= (radius * 0.44 - dx) * 0.62;
+        if in_tri {
+            *px = Rgba([238, 236, 230, 255]);
+        } else if dist <= radius {
+            *px = Rgba([16, 16, 19, 255]);
+        } else if (dist - radius).abs() <= 1.3 {
+            *px = Rgba([92, 94, 102, 255]);
+        } else {
+            *px = Rgba([base_r, base_g, base_b, 255]);
+        }
+    }
+    img
 }
 
 /// Materialize a photo with non-destructive `EditRecipe` applied into a shareable JPEG.

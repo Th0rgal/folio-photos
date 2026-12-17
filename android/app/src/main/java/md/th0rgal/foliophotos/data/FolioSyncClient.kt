@@ -4,6 +4,9 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileOutputStream
+import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
@@ -34,6 +37,7 @@ class FolioSyncClient {
                     deviceId = json.optString("device_id", "dgx-spark"),
                     b2Remote = json.optString("b2_remote", ""),
                     hubTotalAssets = stats?.optInt("total_assets", 0) ?: 0,
+                    hubVideos = stats?.optInt("videos", 0) ?: 0,
                     hubArchivedB2 = stats?.optInt("archived_b2", 0) ?: 0,
                     hubFavorites = stats?.optInt("favorites", 0) ?: 0,
                     latencyMs = latency,
@@ -179,6 +183,103 @@ class FolioSyncClient {
 
     fun downloadOriginal(hubUrl: String, sha256: String): ByteArray? =
         downloadBytes("${normalizeBase(hubUrl)}/v1/original/$sha256", readMs = 45000)
+
+    /**
+     * Streams a potentially large original file (e.g. 4K video) directly to `destFile` via an
+     * atomic sibling `.tmp` file without ever allocating a heap ByteArray.
+     */
+    fun streamOriginalToFile(hubUrl: String, sha256: String, destFile: File): Boolean {
+        val urlStr = "${normalizeBase(hubUrl)}/v1/original/$sha256"
+        val tmpFile = File(destFile.parentFile, "${destFile.name}.part")
+        return try {
+            destFile.parentFile?.mkdirs()
+            val conn = openConn(urlStr, "GET", connectMs = 6000, readMs = 180_000)
+            try {
+                if (conn.responseCode !in 200..299) return false
+                var total = 0L
+                BufferedInputStream(conn.inputStream).use { input ->
+                    FileOutputStream(tmpFile).use { out ->
+                        val buf = ByteArray(64 * 1024)
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n <= 0) break
+                            out.write(buf, 0, n)
+                            total += n
+                        }
+                        out.flush()
+                    }
+                }
+                if (total <= 0L) {
+                    tmpFile.delete()
+                    return false
+                }
+                if (destFile.exists()) destFile.delete()
+                tmpFile.renameTo(destFile)
+            } finally {
+                conn.disconnect()
+            }
+        } catch (_: Throwable) {
+            runCatching { tmpFile.delete() }
+            false
+        }
+    }
+
+    /**
+     * Streams a photo or large video directly from `openStream()` to `POST /v1/upload` in 64 KiB
+     * chunks so 4K camera roll videos never allocate a full-file ByteArray on Android's heap.
+     */
+    fun uploadMediaStream(
+        hubUrl: String,
+        openStream: () -> InputStream?,
+        contentLength: Long,
+        filename: String,
+        source: String = "phone",
+    ): PhotoAsset? {
+        val base = normalizeBase(hubUrl)
+        val qSource = URLEncoder.encode(source, "UTF-8")
+        val qFile = URLEncoder.encode(filename, "UTF-8")
+        return try {
+            val input = openStream() ?: return null
+            input.use { stream ->
+                val conn = openConn(
+                    "$base/v1/upload?source=$qSource&filename=$qFile",
+                    "POST",
+                    connectMs = 6000,
+                    readMs = 180_000,
+                )
+                try {
+                    conn.doOutput = true
+                    conn.setRequestProperty("Content-Type", "application/octet-stream")
+                    if (contentLength in 1L..Int.MAX_VALUE.toLong()) {
+                        conn.setFixedLengthStreamingMode(contentLength.toInt())
+                    } else if (contentLength > Int.MAX_VALUE.toLong()) {
+                        conn.setFixedLengthStreamingMode(contentLength)
+                    } else {
+                        conn.setChunkedStreamingMode(64 * 1024)
+                    }
+                    var written = 0L
+                    conn.outputStream.use { out ->
+                        val buf = ByteArray(64 * 1024)
+                        while (true) {
+                            val n = stream.read(buf)
+                            if (n <= 0) break
+                            out.write(buf, 0, n)
+                            written += n
+                        }
+                        out.flush()
+                    }
+                    if (written <= 0L || conn.responseCode !in 200..299) return null
+                    val root = JSONObject(readString(conn))
+                    val assetObj = root.optJSONObject("asset") ?: return null
+                    PhotoAsset.fromHubJson(assetObj)
+                } finally {
+                    conn.disconnect()
+                }
+            }
+        } catch (_: Throwable) {
+            null
+        }
+    }
 
     fun uploadPhoto(
         hubUrl: String,

@@ -42,22 +42,27 @@ class DcimBackupWorker(
         val pending = repo.db.listUnbackedUpLocalAssets(limit = MAX_UPLOAD_BATCH)
         var uploaded = 0
         for (asset in pending) {
-            val bytes = repo.vaultManager.readLocalPathBytes(asset.localPath) ?: continue
-            if (bytes.isEmpty()) continue
-
-            val uploadedAsset = repo.syncClient.uploadPhoto(
+            val localPath = asset.localPath ?: continue
+            val uploadedAsset = repo.syncClient.uploadMediaStream(
                 hubUrl = settings.hubUrl,
-                bytes = bytes,
+                openStream = { repo.vaultManager.openLocalPathStream(localPath) },
+                contentLength = asset.sizeBytes,
                 filename = asset.filename,
                 source = asset.source.wireName,
             )
             if (uploadedAsset != null) {
-                val mediaId = asset.localPath
-                    ?.takeIf { it.startsWith("content://") }
+                val rawMediaId = localPath
+                    .takeIf { it.startsWith("content://") }
                     ?.let { runCatching { Uri.parse(it).lastPathSegment?.toLongOrNull() }.getOrNull() }
                     ?: 0L
+                val mediaId = if (asset.isVideo && rawMediaId > 0L) -rawMediaId else rawMediaId
                 repo.db.recordDcimUpload(uploadedAsset.sha256, mediaId, asset.filename)
-                repo.db.upsertAsset(uploadedAsset.copy(localPath = asset.localPath))
+                repo.db.upsertAsset(
+                    uploadedAsset.copy(
+                        localPath = asset.localPath,
+                        durationMs = if (uploadedAsset.durationMs > 0L) uploadedAsset.durationMs else asset.durationMs,
+                    ),
+                )
                 uploaded++
             }
         }
