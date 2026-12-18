@@ -663,18 +663,22 @@ private def applyUpdateModel (m : LiveModel) (u : BgUpdate) : LiveModel :=
     let (stFinal, extraCmds) :=
       if !resp.selectedSha.isEmpty then
         let opened := reduce stBase (.openViewer resp.selectedSha)
+        let stripTiles := filmstripWindowTiles opened
+        let stripCmds : List BgCommand :=
+          if !opened.demoMode && !stripTiles.isEmpty then [BgCommand.hydrateFilmstrip stripTiles] else []
         match findTileBySha lib.tiles resp.selectedSha with
         | some tile =>
           if tile.isVideo then
-            ({ opened with videoPlaying := true }, [BgCommand.startVideoStream tile 0 opened.videoMuted false])
+            ({ opened with videoPlaying := true }, [BgCommand.startVideoStream tile 0 opened.videoMuted false] ++ stripCmds)
           else
-            (opened, [])
-        | none => (opened, [])
+            (opened, stripCmds)
+        | none => (opened, stripCmds)
       else
         (stBase, [])
     { m with
       viewerTexKey := none
       viewerHiResSha := none
+      lightboxComp := none
       pendingCmds := m.pendingCmds ++ extraCmds
       ui := stFinal }
   | .photoRendered sha texKey assetOpt =>
@@ -1961,6 +1965,19 @@ def runSelfTest : IO UInt32 := do
     IO.eprintln "FAIL: parseOpenTarget CLI parsing mismatch"
     return 1
 
+  -- Verify `.folderLoaded` resets stale `lightboxComp` and queues `.hydrateFilmstrip` for neighbor thumbnails
+  let staleComp := Ui.buildLightboxComposite none sOpenLb demoBank none 1
+  let folderResp : OpenFolderResponse := {
+    library := { demo with tiles := demo.tiles }
+    folderPath := "/tmp/album"
+    selectedSha := (demo.tiles[1]!).sha256
+  }
+  let mAfterFolder := applyUpdateModel { ui := demoSt, lightboxComp := staleComp } (.folderLoaded folderResp)
+  let hasHydrate := mAfterFolder.pendingCmds.any fun c => match c with | .hydrateFilmstrip ts => !ts.isEmpty | _ => false
+  if mAfterFolder.lightboxComp.isSome || !hasHydrate || mAfterFolder.ui.viewerSha != some (demo.tiles[1]!).sha256 then
+    IO.eprintln "FAIL: folderLoaded did not reset lightboxComp and enqueue hydrateFilmstrip"
+    return 1
+
   IO.println s!"folio-photos-desktop self-test ok (tiles={grouped.tiles.length}, videos={visVids.length}, months={grouped.headers.length}, filmstrip9=ok, touchpadPinchSwipe=ok, gpuZoomAnim=ok, multiSelect=ok, sidebar220=ok)"
   return 0
 
@@ -2147,6 +2164,11 @@ def main (args : List String) : IO UInt32 := do
               pressedEntity := rt.pressedEntity }
           let res ← Ui.buildFrame rtUi extraFonts bank rt.app.viewerTexKey rt.app.spinnerPhase lbComp
           hitMapsRef.set (res.gridHitShas, res.filmstripHitShas, res.missingThumbShas)
+          if !res.missingThumbShas.isEmpty && !rt.app.ui.demoMode && rt.app.ui.daemonOnline then
+            let inFlight ← inFlightThumbsRef.get
+            let failed ← failedThumbsRef.get
+            if res.missingThumbShas.any (fun s => !inFlight.contains s && !failed.contains s) then
+              notify
           return (res.view, res.scrollRegions))
         (fun rt => do
           let mut model := rt.app
