@@ -133,4 +133,19 @@ class FolioVideoAndSyncTest {
         assertTrue(recipe.favorite)
         assertTrue(recipe.pinOriginal)
     }
+
+    @Test
+    fun batchShareMimeTypeResolution() {
+        val photo1 = PhotoAsset(sha256 = "1".repeat(64), stem = "DSCF0001", ext = "jpg", source = PhotoSource.FUJI, mediaKind = "photo")
+        val photo2 = PhotoAsset(sha256 = "2".repeat(64), stem = "DSCF0002", ext = "png", source = PhotoSource.PHONE, mediaKind = "photo")
+        val video1 = PhotoAsset(sha256 = "3".repeat(64), stem = "VID_0001", ext = "mp4", source = PhotoSource.PHONE, mediaKind = "video")
+        val video2 = PhotoAsset(sha256 = "4".repeat(64), stem = "DSCF0003", ext = "mov", source = PhotoSource.FUJI, mediaKind = "video")
+
+        assertEquals("*/*", FolioRepository.resolveBatchShareMimeType(emptyList()))
+        assertEquals("image/jpeg", FolioRepository.resolveBatchShareMimeType(listOf(photo1)))
+        assertEquals("video/mp4", FolioRepository.resolveBatchShareMimeType(listOf(video1)))
+        assertEquals("image/*", FolioRepository.resolveBatchShareMimeType(listOf(photo1, photo2)))
+        assertEquals("video/*", FolioRepository.resolveBatchShareMimeType(listOf(video1, video2)))
+        assertEquals("*/*", FolioRepository.resolveBatchShareMimeType(listOf(photo1, video1)))
+    }
 }

@@ -259,4 +259,32 @@ theorem lru_touchOrInsert_bounded (lru : ImageLruSpec) (key : String)
         simp only [List.length_cons, List.length_reverse] at hlenRev ⊢
         omega
 
+private theorem firstVisibleTileIdxAux_bounds (tiles : Array PlacedTile) (minBottomY : Int)
+    (lo hi : Nat) (hle : lo ≤ hi) (hhi : hi ≤ tiles.size) :
+    lo ≤ firstVisibleTileIdxAux tiles minBottomY lo hi ∧
+    firstVisibleTileIdxAux tiles minBottomY lo hi ≤ hi := by
+  unfold firstVisibleTileIdxAux
+  split
+  · rename_i hlt
+    dsimp only
+    split
+    · have ih := firstVisibleTileIdxAux_bounds tiles minBottomY (lo + (hi - lo) / 2 + 1) hi (by omega) hhi
+      omega
+    · have ih := firstVisibleTileIdxAux_bounds tiles minBottomY lo (lo + (hi - lo) / 2) (by omega) (by omega)
+      omega
+  · omega
+termination_by hi - lo
+decreasing_by
+  all_goals omega
+
+theorem firstVisibleTileIdx_le_size (tiles : Array PlacedTile) (minBottomY : Int) :
+    firstVisibleTileIdx tiles minBottomY ≤ tiles.size :=
+  (firstVisibleTileIdxAux_bounds tiles minBottomY 0 tiles.size (Nat.zero_le _) (Nat.le_refl _)).2
+
+theorem formatFileUriList_concrete_encoding :
+    formatFileUriList [] = "" ∧
+    formatFileUriList ["", "/tmp/a b#1.jpg", "/tmp/clip.mp4"] =
+      "file:///tmp/a%20b%231.jpg\r\nfile:///tmp/clip.mp4\r\n" := by
+  decide
+
 end FolioDesktop.Spec

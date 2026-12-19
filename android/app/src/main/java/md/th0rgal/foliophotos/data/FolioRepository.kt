@@ -1400,6 +1400,17 @@ class FolioRepository private constructor(private val appContext: Context) {
         vaultManager.materializeForShare(asset, remoteBytes = raw)
     }
 
+    /**
+     * Prepare shareable FileProvider URIs for one or more selected photos/videos in order.
+     */
+    suspend fun prepareShareUris(assets: List<PhotoAsset>): List<Pair<PhotoAsset, Uri>> =
+        withContext(Dispatchers.IO) {
+            assets.mapNotNull { asset ->
+                val uri = prepareShareUri(asset)
+                if (uri != null) asset to uri else null
+            }
+        }
+
     fun testHubConnection() {
         scope.launch {
             val health = syncClient.checkHealth(_settings.value.hubUrl)
@@ -1637,5 +1648,20 @@ class FolioRepository private constructor(private val appContext: Context) {
             }
 
         fun get(context: Context): FolioRepository = getInstance(context)
+
+        /**
+         * Resolve the optimal Android share-intent MIME type for a selection of photos and/or videos.
+         */
+        fun resolveBatchShareMimeType(assets: List<PhotoAsset>): String {
+            if (assets.isEmpty()) return "*/*"
+            if (assets.size == 1) return assets.first().mimeType
+            val anyVideo = assets.any { it.isVideo }
+            val anyPhoto = assets.any { !it.isVideo }
+            return when {
+                anyVideo && !anyPhoto -> "video/*"
+                anyPhoto && !anyVideo -> "image/*"
+                else -> "*/*"
+            }
+        }
     }
 }
