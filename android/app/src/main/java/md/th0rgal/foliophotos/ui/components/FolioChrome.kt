@@ -24,6 +24,8 @@ import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.RestoreFromTrash
 import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -203,6 +205,120 @@ fun FolioBottomPillBar(
                 accentTint = null,
                 colors = c,
                 onClick = { onSelect(FolioTab.VAULT) },
+            )
+        }
+    }
+}
+
+/**
+ * Clean frosted bottom action pills shown in Select Mode (Share + Delete) with no double border.
+ */
+@Composable
+fun SelectionActionsPill(
+    selectedCount: Int,
+    isSharing: Boolean,
+    onShare: () -> Unit,
+    onDelete: () -> Unit,
+    modifier: Modifier = Modifier,
+    hazeState: HazeState? = null,
+) {
+    val c = FolioThemeTokens.colors
+    val shape = RoundedCornerShape(999.dp)
+    val accentRed = Color(0xFFE55B5B)
+    val borderRed = accentRed.copy(alpha = if (c.isDark) 0.42f else 0.35f)
+    val darkStyle = remember {
+        HazeStyle(
+            backgroundColor = Color(0xFF281212),
+            tint = HazeTint(Color(0xFF3A1515).copy(alpha = 0.72f)),
+            blurRadius = 22.dp,
+            noiseFactor = 0.02f,
+        )
+    }
+    val lightStyle = remember {
+        HazeStyle(
+            backgroundColor = Color(0xFFFDF0F0),
+            tint = HazeTint(Color(0xFFFDE8E8).copy(alpha = 0.82f)),
+            blurRadius = 22.dp,
+            noiseFactor = 0.02f,
+        )
+    }
+    val redSurfaceModifier = if (hazeState != null) {
+        Modifier
+            .clip(shape)
+            .hazeEffect(state = hazeState, style = if (c.isDark) darkStyle else lightStyle)
+            .border(0.75.dp, borderRed, shape)
+    } else {
+        Modifier
+            .clip(shape)
+            .background(
+                if (c.isDark) Color(0xFF3A1515).copy(alpha = 0.88f)
+                else Color(0xFFFDE8E8).copy(alpha = 0.94f),
+            )
+            .border(0.75.dp, borderRed, shape)
+    }
+
+    Row(
+        modifier = modifier,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        FrostedGlassPill(
+            hazeState = hazeState,
+            cornerRadius = 999.dp,
+            darkGlass = c.isDark,
+            modifier = Modifier.orbPressClickable(onClick = { if (!isSharing) onShare() }),
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 18.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(7.dp),
+            ) {
+                if (isSharing) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(15.dp),
+                        strokeWidth = 2.dp,
+                        color = c.blue,
+                    )
+                } else {
+                    Icon(
+                        imageVector = Icons.Rounded.Share,
+                        contentDescription = "Share selected",
+                        tint = c.blue,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+                Text(
+                    text = if (isSharing) "Sharing…" else "Share ($selectedCount)",
+                    fontFamily = FolioBodySans,
+                    fontSize = 13.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = c.ink,
+                    maxLines = 1,
+                )
+            }
+        }
+
+        Row(
+            modifier = Modifier
+                .then(redSurfaceModifier)
+                .orbPressClickable(onClick = { if (!isSharing) onDelete() })
+                .padding(horizontal = 18.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(7.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.DeleteOutline,
+                contentDescription = "Delete selected",
+                tint = accentRed,
+                modifier = Modifier.size(18.dp),
+            )
+            Text(
+                text = "Delete ($selectedCount)",
+                fontFamily = FolioBodySans,
+                fontSize = 13.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = accentRed,
+                maxLines = 1,
             )
         }
     }

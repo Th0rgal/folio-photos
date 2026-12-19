@@ -81,6 +81,7 @@ def idBatchTag : EntityId := 51
 def idBatchExport : EntityId := 52
 def idBatchTrash : EntityId := 53
 def idBatchClear : EntityId := 54
+def idBatchShare : EntityId := 55
 
 -- Lightbox controls
 def idViewerPrev : EntityId := 60
@@ -102,6 +103,7 @@ def idVideoCenterPlay : EntityId := 75
 def idVideoMute : EntityId := 76
 def idVideoScrubBar : EntityId := 77
 def idVideoExternal : EntityId := 78
+def idViewerShare : EntityId := 79
 
 -- Crop overlay preset bar
 def idCropFree : EntityId := 80
@@ -203,6 +205,7 @@ def buildLibraryContextMenu (st : FolioState) (x y : Int) : LeanUI.Kit.ContextMe
   if !allVideos then
     menuItems := menuItems.push (MenuItem.action "ctx:rotate" ("Rotate 90°" ++ suffix) "refresh" "R")
   menuItems := menuItems.push MenuItem.separator
+  menuItems := menuItems.push (MenuItem.action "ctx:share" ("Share" ++ suffix) "upload" "⇧⌘S")
   menuItems := menuItems.push (MenuItem.action "ctx:export" ("Export / Save As" ++ suffix ++ "…") "download" "⌘E")
   menuItems := menuItems.push (MenuItem.action "ctx:copy" (if anyVideo then "Copy Poster JPEG" else "Copy Edited JPEG") "copy" "⌘C")
   menuItems := menuItems.push (MenuItem.action "ctx:path" "Copy File Path" "note")
@@ -615,7 +618,7 @@ private def activeSidebarRowId (st : FolioState) : String :=
     | .recentEdits => "nav:edits"
     | _ => "nav:all"
 
-private def buildFolioSidebarRows (st : FolioState) : Array SidebarRow := Id.run do
+def buildFolioSidebarRows (st : FolioState) : Array SidebarRow := Id.run do
   let totalCount := max st.stats.totalAssets st.tiles.length
   let favCount := max st.stats.favorites (st.tiles.filter (·.favorite)).length
   let vidCount := max st.stats.videos (st.tiles.filter (·.isVideo)).length
@@ -687,7 +690,7 @@ private def buildFolioSidebarRows (st : FolioState) : Array SidebarRow := Id.run
   return rows
 
 private def buildFolioStageTopbar (theme : LeanUI.Theme) (st : FolioState)
-    (stageW : Nat) (hovered : Option EntityId) : WidgetNode :=
+    (stageW : Nat) (hovered : Option EntityId) (visArr : Array PhotoTile) : WidgetNode :=
   let tabs : List SegmentedTab := [
     { widgetId := idSrcAll, id := "all", label := "All" },
     { widgetId := idSrcFuji, id := "fuji", label := "Fuji", icon := "camera" },
@@ -711,9 +714,8 @@ private def buildFolioStageTopbar (theme : LeanUI.Theme) (st : FolioState)
     | .tags => if st.activeTag.isEmpty then "Tags" else s!"#{st.activeTag}"
     | .recipes => if st.activeRecipe.isEmpty then "Recipes" else st.activeRecipe
     | .sync => "B2 Vault"
-  let visList := visibleTiles st
-  let visVidCount := (visList.filter (·.isVideo)).length
-  let visPhotoCount := visList.length - visVidCount
+  let visVidCount := visArr.foldl (fun acc t => if t.isVideo then acc + 1 else acc) 0
+  let visPhotoCount := visArr.size - visVidCount
   let subStr :=
     if selCount > 0 then s!"{selCount} selected"
     else if st.navSection == .videos then
@@ -723,7 +725,7 @@ private def buildFolioStageTopbar (theme : LeanUI.Theme) (st : FolioState)
     else if visVidCount > 0 then
       if visVidCount == 1 then "1 video" else s!"{visVidCount} videos"
     else
-      if visList.length == 1 then "1 photo" else s!"{visList.length} photos"
+      if visArr.size == 1 then "1 photo" else s!"{visArr.size} photos"
   let centerNodes : List WidgetNode :=
     if stageW >= 720 && st.navSection != .sync then
       [buildSegmentedTabs theme tabs st.sourceFilter.toRpcString hovered]
@@ -732,7 +734,8 @@ private def buildFolioStageTopbar (theme : LeanUI.Theme) (st : FolioState)
     if selCount > 1 then
       [ buildActionPill theme { widgetId := idBatchFav, label := "Favorite", icon := "heart", variant := .subtle, hovered := hovered == some idBatchFav }
       , buildActionPill theme { widgetId := idBatchTag, label := "Tag", icon := "tag", variant := .subtle, hovered := hovered == some idBatchTag }
-      , buildActionPill theme { widgetId := idBatchExport, label := s!"Export {selCount}", icon := "download", variant := .primary, hovered := hovered == some idBatchExport }
+      , buildActionPill theme { widgetId := idBatchShare, label := s!"Share {selCount}", icon := "upload", variant := .primary, hovered := hovered == some idBatchShare }
+      , buildActionPill theme { widgetId := idBatchExport, label := "Export", icon := "download", variant := .subtle, hovered := hovered == some idBatchExport }
       , buildActionPill theme { widgetId := idBatchTrash, icon := "trash", variant := .danger, hovered := hovered == some idBatchTrash }
       , buildActionPill theme { widgetId := idBtnTheme, icon := if st.theme.isDark then "sun" else "moon", variant := .quiet, hovered := hovered == some idBtnTheme }
       ]
@@ -755,7 +758,11 @@ def buildFrame (rt : Runtime.RuntimeState FolioState) (fonts : ExtraFonts)
     (bank : TwoTierImageBank)
     (viewerTexKey : Option String := none)
     (spinnerPhase : Nat := 0)
-    (lightboxComp : Option LightboxComposite := none) : IO BuildFrameResult := do
+    (lightboxComp : Option LightboxComposite := none)
+    (precomputedVis : Option (Array PhotoTile) := none)
+    (precomputedGrid : Option (GridLayoutResult × Array PlacedTile) := none)
+    (precomputedSidebarRows : Option (Array SidebarRow) := none)
+    (scrollDirY : Int := 0) : IO BuildFrameResult := do
   let st := rt.app
   let pal := palette st.theme
   let sc := rt.wayland.scale120
@@ -983,7 +990,7 @@ def buildFrame (rt : Runtime.RuntimeState FolioState) (fonts : ExtraFonts)
         b ← drawButton b rt.semiboldFont idCropSave (barX + 390) (barY + 8) 86 28 "Done"
               (hov == some idCropSave) pal.accent 0x3D9EFFFF 0 0xFFFFFFFF 11 14
       else
-        let dockW : Int := 268
+        let dockW : Int := 306
         let dockH : Int := 44
         let dockX := (stageW - dockW) / 2
         let dockY := vh - dockH - 18
@@ -1112,9 +1119,11 @@ def buildFrame (rt : Runtime.RuntimeState FolioState) (fonts : ExtraFonts)
               0 (if st.tagPromptOpen then pal.accent else drFg) 15 17 14
         b := drawVectorIconButton b idViewerCopy (dockX + 186) btnY 34 34 "copy"
               (hov == some idViewerCopy) 0 glassHov 0 drFg 15 17 14
+        b := drawVectorIconButton b idViewerShare (dockX + 224) btnY 34 34 "upload"
+              (hov == some idViewerShare) 0 glassHov 0 drFg 15 17 14
         let isZoomed := st.viewerZoomBps > minZoomBps
         let zoomBtnId := if isZoomed then idViewerZoomReset else idViewerZoomIn
-        b := drawVectorIconButton b zoomBtnId (dockX + 224) btnY 34 34 "expand"
+        b := drawVectorIconButton b zoomBtnId (dockX + 262) btnY 34 34 "expand"
               (hov == some zoomBtnId)
               (if isZoomed then glassActBg else 0) glassHov
               0 (if isZoomed then pal.accent else drFg) 15 17 14
@@ -1200,6 +1209,7 @@ def buildFrame (rt : Runtime.RuntimeState FolioState) (fonts : ExtraFonts)
   let primaryBtnHov : Color := if st.theme.isDark then 0xFFFFFFFF else 0x2B2823FF
   let primaryBtnFg := pal.bg
 
+  let visArr : Array PhotoTile := precomputedVis.getD (visibleTiles st).toArray
   if st.navSection == .sync then
     let cardW := min 740 bodyW
     b ← drawText b headFont 22 bodyX (bodyY + 26) pal.fgStrong "Backblaze B2 & Favorites Vault"
@@ -1255,8 +1265,7 @@ def buildFrame (rt : Runtime.RuntimeState FolioState) (fonts : ExtraFonts)
           (hov == some idBtnClearCache) pal.surfaceElevated pal.rowHover pal.border pal.bad 12 7
     b ← drawText b rt.monoFont 11 bodyX (c2Y + 148) pal.fgMuted st.statusMessage
   else
-    let vis := visibleTiles st
-    if vis.isEmpty then
+    if visArr.isEmpty then
       let stillLoading :=
         st.tiles.isEmpty && st.stats.totalAssets > 0 && st.sourceFilter == .all &&
         st.activeTag.isEmpty && st.activeRecipe.isEmpty && st.searchQuery.isEmpty
@@ -1269,17 +1278,28 @@ def buildFrame (rt : Runtime.RuntimeState FolioState) (fonts : ExtraFonts)
         b ← drawText b rt.primaryFont 13 (bodyX + 12) (bodyY + 76) pal.fgMuted
               "Press Esc to clear active filters or switch sources in the top bar."
     else
-      let gridRes := layoutGroupedGrid vis st.rowHeightPx 10 42 22 bodyW.toNat
+      let (gridRes, placedArr) :=
+        match precomputedGrid with
+        | some pair => pair
+        | none =>
+          let g := layoutGroupedGrid visArr.toList st.rowHeightPx 10 42 22 bodyW.toNat
+          (g, g.tiles.toArray)
       let totalContentH := gridRes.totalHeight + 24
       let maxScrollPx : Nat := if totalContentH > bodyH.toNat then totalContentH - bodyH.toNat else 0
       let limitYSub : SubPx := maxScrollPx * subPerPx
-      let scrollPx : Int := (min st.scrollYSub limitYSub) / subPerPx
+      let effScrollSub : SubPx := min st.scrollYSub limitYSub
+      let scrollPx : Int := effScrollSub / subPerPx
+      -- Register `idGridScroll` over the full stage width `[mainX, mainX + mainW)` so the 12px
+      -- right-edge scrollbar hit gutter sits cleanly in the 20px margin (disjoint from photo tiles)
+      -- and matches `overlayScrollbarPrims` 1-to-1!
+      let gridBoundsSub : Rect := subRect mainX bodyY mainW bodyH
+      let gridDragActive : Bool := rt.activeScrollbarDrag.any (·.regionId == idGridScroll)
 
       scrollRegions :=
         [{ id := idGridScroll
-           bounds := subRect bodyX bodyY bodyW bodyH
+           bounds := gridBoundsSub
            limitY := limitYSub
-           offsetY := min st.scrollYSub limitYSub
+           offsetY := effScrollSub
            hasScrollbar := limitYSub > 0 }]
 
       b := { b with prims := b.prims.push (.clipPush (devRect sc bodyX bodyY bodyW bodyH)) }
@@ -1295,14 +1315,23 @@ def buildFrame (rt : Runtime.RuntimeState FolioState) (fonts : ExtraFonts)
           let countTxt := s!"{hdr.count} {unitWord}"
           b ← drawText b rt.monoFont 10 (bodyX + advW + 12) (hy + 25) pal.fgSubtle countTxt "tnum"
 
-      let visArr := vis.toArray
+      -- O(log N + visible) binary-search slice + directional thumbnail prefetch (`Orb #2905`)
+      let prefetchAbove : Int := if scrollDirY < 0 then 960 else 360
+      let prefetchBelow : Int := if scrollDirY > 0 then 960 else 540
+      let minTileBottomY : Int := scrollPx - prefetchAbove
+      let maxTileTopY : Int := scrollPx + bodyH + prefetchBelow
+      let startIdx : Nat := firstVisibleTileIdx placedArr minTileBottomY
       let multiActive := !st.selection.selected.isEmpty
-      for p in gridRes.tiles do
+      let mut idx := startIdx
+      while idx < placedArr.size do
+        let p := placedArr[idx]!
+        if (p.y : Int) > maxTileTopY then
+          break
         let tx : Int := bodyX + (p.x : Int)
         let ty : Int := bodyY + (p.y : Int) - scrollPx
         let tw : Int := p.w
         let th : Int := p.h
-        if ty + th >= bodyY - 420 && ty <= bodyY + bodyH + 840 then
+        if ty + th >= bodyY - prefetchAbove && ty <= bodyY + bodyH + prefetchBelow then
           if let some t := visArr[p.tileIdx]? then
             let key := if !t.thumbPath.isEmpty then t.thumbPath else t.sha256
             if !bank.hasThumb key && missingThumbShas.size < 64 then
@@ -1378,18 +1407,21 @@ def buildFrame (rt : Runtime.RuntimeState FolioState) (fonts : ExtraFonts)
                 else if !t.cameraModel.isEmpty then s!"{t.stem} · {t.cameraModel}"
                 else t.stem
               b ← drawText b rt.monoFont 10 (tx + 8) (ty + th - 9) 0xE6E6E5FF (truncateStr capRaw maxChars)
+        idx := idx + 1
 
       b := { b with prims := b.prims.push .clipPop }
 
+      -- Auto-hiding, gutter-hover-expanding overlay scrollbar aligned 1-to-1 with `idGridScroll`!
       if limitYSub > 0 then
-        let barH : Int := max 28 ((bodyH * bodyH) / (max 1 totalContentH : Int))
-        let barY : Int := bodyY + ((bodyH - barH) * scrollPx) / max 1 (maxScrollPx : Int)
-        b := pushQuad b (bodyX + bodyW + 6) barY 4 barH pal.fgSubtle 2
+        let sbPrims := overlayScrollbarPrims sc st.theme.isDark gridBoundsSub limitYSub effScrollSub
+          st.gridScrollbar st.nowMs gridDragActive
+        if !sbPrims.isEmpty then
+          b := { b with prims := b.prims ++ sbPrims }
 
   -- Compose the full `LeanUI.Kit.AppShell` scene (`220px` frosted sidebar + `35px` stage topbar +
   -- custom photo grid prims/hits + adaptive Dark/Light `ContextMenu` + `560px` `CommandPalette`)!
   let sbSel := ({} : SelectionState String).plainClick (activeSidebarRowId st)
-  let stageTopbar := buildFolioStageTopbar theme st mainW.toNat hov
+  let stageTopbar := buildFolioStageTopbar theme st mainW.toNat hov visArr
   let stageRoot :=
     WidgetNode.box
       (BoxStyle.col 0 |>.withFixedSize (pxToSub mainW.toNat) (pxToSub vh.toNat))
@@ -1400,13 +1432,20 @@ def buildFrame (rt : Runtime.RuntimeState FolioState) (fonts : ExtraFonts)
     showSearch := true
     showNew := false
   }
-  let palItems := st.kitPalette.filterItems (buildPaletteCatalog st)
+  let palItems := if st.kitPalette.isOpen then st.kitPalette.filterItems (buildPaletteCatalog st) else #[]
+  let sbRows := precomputedSidebarRows.getD (buildFolioSidebarRows st)
+  let sbDragActive := rt.activeScrollbarDrag.any (·.regionId == sidebarScrollId)
   let shellSpec : AppShellFrameSpec := {
     theme := theme
     layout := shellLayout
     topbar := topbarCfg
-    sidebarRows := buildFolioSidebarRows st
+    sidebarRows := sbRows
     sidebarSelection := sbSel
+    sidebarScrollYPx := st.sidebarScroll.offsetPx
+    sidebarScrollSub := some st.sidebarScroll.offsetSub
+    sidebarScrollbar := st.sidebarScrollbar
+    sidebarScrollbarDragging := sbDragActive
+    nowMs := st.nowMs
     hoveredHitId := hov
     spinnerPhase := spinnerPhase
     stageWidget := some stageRoot
@@ -1418,8 +1457,11 @@ def buildFrame (rt : Runtime.RuntimeState FolioState) (fonts : ExtraFonts)
     focus := effFocus
   }
 
-  let (acFinal, clearCol, shellPrims, shellHits, shellFocus) ←
-    composeAppShellScene (toTreeShaper kFonts) b.ac bw bh sc shellSpec
+  let ((acFinal, clearCol, shellPrims, shellHits, shellFocus), shellScrollBoxes) ←
+    composeAppShellSceneWithScroll (toTreeShaper kFonts) b.ac bw bh sc shellSpec
+  let allScrollRegions :=
+    if st.kitContextMenu.isSome || st.kitPalette.isOpen then []
+    else toScrollRegions shellScrollBoxes ++ scrollRegions
 
   -- In headless golden renders (`rt.wayland.headless`), paint a subtle desktop wallpaper gradient
   -- behind the frosted sidebar (`0..sbDevW`) so `78%` (`0xC7`) Dark / `86%` (`0xDB`) Light
@@ -1440,7 +1482,7 @@ def buildFrame (rt : Runtime.RuntimeState FolioState) (fonts : ExtraFonts)
 
   return {
     view := (acFinal, finalClear, finalPrims, shellHits, finalFocus)
-    scrollRegions := scrollRegions
+    scrollRegions := allScrollRegions
     gridHitShas := gridHitShas
     filmstripHitShas := #[]
     missingThumbShas := missingThumbShas

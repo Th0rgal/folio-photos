@@ -488,6 +488,25 @@ def computeLightboxGeomDev (bw bh scale120 : Nat) (cropActive : Bool)
   { stageDevW, stageDevH, baseDevW, baseDevH, drawDevW, drawDevH,
     maxPanSubX, maxPanSubY, panSubX, panSubY, imgDevX, imgDevY }
 
+/-- Percent-encode a local filesystem path into a standards-compliant `file://` URI (RFC 8089). -/
+def formatFileUri (path : String) : String :=
+  let encodeChar (c : Char) : String :=
+    match c with
+    | '%' => "%25"
+    | ' ' => "%20"
+    | '#' => "%23"
+    | '?' => "%3F"
+    | '\r' => "%0D"
+    | '\n' => "%0A"
+    | _ => String.singleton c
+  "file://" ++ String.join (path.toList.map encodeChar)
+
+/-- Format a list of non-empty local paths as an RFC 2483 `text/uri-list` payload (`\r\n`-terminated)
+for Wayland clipboard sharing (`wl-copy --type text/uri-list`). -/
+def formatFileUriList (paths : List String) : String :=
+  let clean := paths.filter (!·.isEmpty)
+  String.join (clean.map fun p => formatFileUri p ++ "\r\n")
+
 structure ContextMenuState where
   sha : String
   x : Int
@@ -543,6 +562,11 @@ structure FolioState where
   videoDurationMs : Nat := 0
   rowHeightPx : Nat := 204
   scrollYSub : Nat := 0
+  gridScroll : LeanUI.Kit.AppShell.ScrollPhysics := {}
+  sidebarScroll : LeanUI.Kit.AppShell.ScrollPhysics := {}
+  gridScrollbar : LeanUI.Kit.AppShell.OverlayScrollbarState := {}
+  sidebarScrollbar : LeanUI.Kit.AppShell.OverlayScrollbarState := {}
+  nowMs : Nat := 0
   daemonOnline : Bool := false
   demoMode : Bool := false
   deviceId : String := "folio-desktop"

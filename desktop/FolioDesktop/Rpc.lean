@@ -845,6 +845,54 @@ def copyTextToClipboard (txt : String) : IO (Except String String) := do
   catch e =>
     return .error s!"wl-copy failed: {e}"
 
+private def sanitizeShareStem (s : String) : String :=
+  let mapped := s.toList.map fun c =>
+    if c.isAlphanum || c == '_' || c == '-' || c == '.' then c else '_'
+  let out := String.ofList mapped
+  if out.isEmpty then "folio_media" else out
+
+/-- Stage one or more selected photos/videos as shareable local files and publish them to the
+Wayland clipboard as RFC 2483 `text/uri-list` (`wl-copy --type text/uri-list`) so they can be
+pasted directly into Relay, Telegram, Slack, browsers, or file managers. -/
+def shareMediaTiles (tiles : List PhotoTile) : IO (Except String String) := do
+  if tiles.isEmpty then
+    return .error "No media selected to share"
+  let runtimeDir := (← IO.getEnv "XDG_RUNTIME_DIR").getD "/tmp"
+  let shareDir := s!"{runtimeDir}/folio-share"
+  let mut stagedPaths : Array String := #[]
+  for tile in tiles do
+    if !tile.hasEdits && (← fileExists tile.localPath) then
+      stagedPaths := stagedPaths.push tile.localPath
+    else
+      let _ ← IO.Process.output { cmd := "mkdir", args := #["-p", shareDir] }
+      let ext := if tile.ext.isEmpty then (if tile.isVideo then "mp4" else "jpg") else tile.ext
+      let safeStem := sanitizeShareStem tile.stem
+      let shortSha := (tile.sha256.take 8).toString
+      let dest := s!"{shareDir}/{safeStem}_{shortSha}.{ext}"
+      match ← exportPhotoToPath tile dest with
+      | .ok p => stagedPaths := stagedPaths.push p
+      | .error _ =>
+        if (← fileExists tile.localPath) then
+          stagedPaths := stagedPaths.push tile.localPath
+  if stagedPaths.isEmpty then
+    return .error "Selected media unavailable locally or from hub"
+  let uriList := formatFileUriList stagedPaths.toList
+  try
+    let child ← IO.Process.spawn {
+      cmd := "wl-copy"
+      args := #["--type", "text/uri-list"]
+      stdin := .piped
+    }
+    child.stdin.putStr uriList
+    child.stdin.flush
+    let (_, child) ← child.takeStdin
+    let _ ← child.wait
+    let n := stagedPaths.size
+    let noun := if n == 1 then "item" else "items"
+    return .ok s!"Ready to share {n} {noun} — paste into any app"
+  catch e =>
+    return .error s!"Share clipboard failed: {e}"
+
 def rpcSyncNow : IO (Except String String) := do
   match ← runRpcRaw "sync_now" "{}" with
   | .error e => return .error e

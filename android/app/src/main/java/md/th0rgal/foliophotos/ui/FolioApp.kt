@@ -1,7 +1,11 @@
 package md.th0rgal.foliophotos.ui
 
 import android.Manifest
+import android.content.ClipData
+import android.content.Intent
+import android.net.Uri
 import android.os.Build
+import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -32,21 +36,24 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.max
 import dev.chrisbanes.haze.HazeState
 import dev.chrisbanes.haze.hazeSource
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import md.th0rgal.foliophotos.data.FolioDatabase
 import md.th0rgal.foliophotos.data.FolioRepository
 import md.th0rgal.foliophotos.data.FolioTab
 import md.th0rgal.foliophotos.data.PhotoAsset
 import md.th0rgal.foliophotos.ui.components.FolioBottomPillBar
-import md.th0rgal.foliophotos.ui.components.SelectionDeletePill
+import md.th0rgal.foliophotos.ui.components.SelectionActionsPill
 import md.th0rgal.foliophotos.ui.components.SelectionTrashActionsPill
 import md.th0rgal.foliophotos.ui.components.UndoTrashToastPill
 import md.th0rgal.foliophotos.ui.screens.LibraryScreen
@@ -67,7 +74,10 @@ fun FolioApp(repo: FolioRepository) {
 
     var activeTab by remember { mutableStateOf(FolioTab.FAVORITES) }
     var selectedShas by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var isSharingSelected by remember { mutableStateOf(false) }
     var inTrashFilter by remember { mutableStateOf(false) }
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     var undoTrashShas by remember { mutableStateOf<List<String>>(emptyList()) }
     var viewerOpen by remember { mutableStateOf(false) }
     var viewerShas by remember { mutableStateOf<List<String>>(emptyList()) }
@@ -298,8 +308,60 @@ fun FolioApp(repo: FolioRepository) {
                             hazeState = appHazeState,
                         )
 
-                        inSelection -> SelectionDeletePill(
+                        inSelection -> SelectionActionsPill(
                             selectedCount = selectedShas.size,
+                            isSharing = isSharingSelected,
+                            onShare = {
+                                if (!isSharingSelected && selectedShas.isNotEmpty()) {
+                                    val chosenAssets = assets.filter { it.sha256 in selectedShas }
+                                    if (chosenAssets.isNotEmpty()) {
+                                        isSharingSelected = true
+                                        scope.launch {
+                                            val prepared = repo.prepareShareUris(chosenAssets)
+                                            isSharingSelected = false
+                                            if (prepared.isEmpty()) {
+                                                Toast.makeText(
+                                                    context,
+                                                    "Could not prepare selected media for sharing",
+                                                    Toast.LENGTH_SHORT,
+                                                ).show()
+                                            } else {
+                                                val readyAssets = prepared.map { it.first }
+                                                val readyUris = ArrayList<Uri>(prepared.map { it.second })
+                                                val mime = FolioRepository.resolveBatchShareMimeType(readyAssets)
+                                                val sendIntent = if (readyUris.size == 1) {
+                                                    val uri = readyUris.first()
+                                                    Intent(Intent.ACTION_SEND).apply {
+                                                        type = mime
+                                                        putExtra(Intent.EXTRA_STREAM, uri)
+                                                        clipData = ClipData.newRawUri("Folio media", uri)
+                                                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                                    }
+                                                } else {
+                                                    Intent(Intent.ACTION_SEND_MULTIPLE).apply {
+                                                        type = mime
+                                                        putParcelableArrayListExtra(Intent.EXTRA_STREAM, readyUris)
+                                                        clipData = ClipData.newRawUri("Folio media", readyUris.first()).apply {
+                                                            for (i in 1 until readyUris.size) {
+                                                                addItem(ClipData.Item(readyUris[i]))
+                                                            }
+                                                        }
+                                                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                                    }
+                                                }
+                                                val title = when {
+                                                    readyAssets.size == 1 -> if (readyAssets.first().isVideo) "Share video" else "Share photo"
+                                                    readyAssets.all { it.isVideo } -> "Share ${readyAssets.size} videos"
+                                                    readyAssets.all { !it.isVideo } -> "Share ${readyAssets.size} photos"
+                                                    else -> "Share ${readyAssets.size} items"
+                                                }
+                                                selectedShas = emptySet()
+                                                context.startActivity(Intent.createChooser(sendIntent, title))
+                                            }
+                                        }
+                                    }
+                                }
+                            },
                             onDelete = {
                                 val toDelete = selectedShas.toList()
                                 selectedShas = emptySet()
