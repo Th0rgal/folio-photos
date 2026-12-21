@@ -74,6 +74,7 @@ def idBtnSyncPill : EntityId := 45
 def idBtnSyncNowBig : EntityId := 46
 def idBtnWarmThumbs : EntityId := 47
 def idBtnClearCache : EntityId := 48
+def idBtnOpenFujiBridge : EntityId := 49
 
 -- Multi-selection batch action pills in stage topbar
 def idBatchFav : EntityId := 50
@@ -104,6 +105,7 @@ def idVideoMute : EntityId := 76
 def idVideoScrubBar : EntityId := 77
 def idVideoExternal : EntityId := 78
 def idViewerShare : EntityId := 79
+def idViewerOpenFujiBridge : EntityId := 93
 
 -- Crop overlay preset bar
 def idCropFree : EntityId := 80
@@ -744,6 +746,9 @@ private def buildFolioStageTopbar (theme : LeanUI.Theme) (st : FolioState)
         let chip := if !st.activeTag.isEmpty then s!"#{st.activeTag} ×" else s!"{truncateStr st.activeRecipe 14} ×"
         [buildActionPill theme { widgetId := idBtnClearFilter, label := chip, variant := .subtle, active := true, hovered := hovered == some idBtnClearFilter }]
        else []) ++
+      (if st.sourceFilter == .fuji then
+        [buildActionPill theme { widgetId := idBtnOpenFujiBridge, label := "Fuji Bridge", icon := "camera", variant := .subtle, hovered := hovered == some idBtnOpenFujiBridge }]
+       else []) ++
       [ buildActionPill theme { widgetId := idBtnSync, icon := "refresh", variant := .quiet, hovered := hovered == some idBtnSync }
       , buildActionPill theme { widgetId := idBtnTheme, icon := if st.theme.isDark then "sun" else "moon", variant := .quiet, hovered := hovered == some idBtnTheme }
       ]
@@ -942,8 +947,14 @@ def buildFrame (rt : Runtime.RuntimeState FolioState) (fonts : ExtraFonts)
       let closeX := stageW - 16 - 36
       b := drawVectorIconButton b idViewerClose closeX 14 36 36 "close"
             (hov == some idViewerClose) glassBg glassHov glassBorder drFg 16 18 18 true
+      let mut rightCursorX := closeX
+      if curTile.any (fun t => t.source == "fuji") then
+        rightCursorX := rightCursorX - 104
+        b := pushDarkroomGlass b rightCursorX 14 96 36 glassBg glassBorder 18
+        b ← drawButton b rt.primaryFont idViewerOpenFujiBridge rightCursorX 14 96 36 "Fuji Bridge"
+              (hov == some idViewerOpenFujiBridge) 0 glassHov 0 drFg 11 18
       if st.viewerZoomBps != minZoomBps then
-        let zpX := closeX - 62
+        let zpX := rightCursorX - 62
         let dispPct := max 100 ((st.viewerZoomBps + 50) / 100)
         b := pushDarkroomGlass b zpX 14 54 36 glassBg glassBorder 18
         b ← drawButton b rt.monoFont idViewerZoomReset zpX 14 54 36 s!"{dispPct}%"

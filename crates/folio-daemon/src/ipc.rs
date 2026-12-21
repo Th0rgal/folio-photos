@@ -1167,6 +1167,28 @@ async fn dispatch(req: RpcRequest, ctx: &DaemonCtx) -> RpcResponse {
             }
         }
 
+        "reconcile_b2" => {
+            let Ok(cat) = ctx.catalog.lock() else {
+                return RpcResponse::err("catalog lock poisoned");
+            };
+            let mut updated = 0usize;
+            if let Some(items) = req.params.get("items").and_then(|v| v.as_array()) {
+                for item in items {
+                    let sha = item.get("sha256").and_then(|v| v.as_str()).unwrap_or("");
+                    let stem = item.get("stem").and_then(|v| v.as_str()).unwrap_or("");
+                    let b2_key = item.get("b2_key").and_then(|v| v.as_str()).unwrap_or("");
+                    if let Ok(n) = cat.mark_archived_b2_by_sha_or_stem(sha, stem, b2_key) {
+                        updated += n;
+                    }
+                }
+            }
+            let archived_stems = cat.list_archived_fuji_stems().unwrap_or_default();
+            RpcResponse::ok(serde_json::json!({
+                "updated": updated,
+                "archived_stems": archived_stems,
+            }))
+        }
+
         "import_takeout" => {
             let Some(path) = req.params.get("path").and_then(|v| v.as_str()) else {
                 return RpcResponse::err("missing params.path");
