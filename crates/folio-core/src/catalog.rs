@@ -595,6 +595,47 @@ impl Catalog {
             .map_err(Into::into)
     }
 
+    pub fn mark_archived_b2_by_sha_or_stem(
+        &self,
+        sha256: &str,
+        stem: &str,
+        b2_key: &str,
+    ) -> Result<usize, CatalogError> {
+        let mut updated = 0usize;
+        if !sha256.is_empty() {
+            updated = self.conn.execute(
+                "UPDATE assets
+                 SET archived_b2 = 1,
+                     b2_original_key = CASE WHEN b2_original_key = '' AND ?2 != '' THEN ?2 ELSE b2_original_key END
+                 WHERE sha256 = ?1 AND (archived_b2 = 0 OR (b2_original_key = '' AND ?2 != ''))",
+                params![sha256, b2_key],
+            )?;
+        }
+        if updated == 0 && !stem.is_empty() {
+            updated = self.conn.execute(
+                "UPDATE assets
+                 SET archived_b2 = 1,
+                     b2_original_key = CASE WHEN b2_original_key = '' AND ?2 != '' THEN ?2 ELSE b2_original_key END
+                 WHERE UPPER(stem) = UPPER(?1) AND source = 'fuji'
+                   AND (archived_b2 = 0 OR (b2_original_key = '' AND ?2 != ''))",
+                params![stem, b2_key],
+            )?;
+        }
+        Ok(updated)
+    }
+
+    pub fn list_archived_fuji_stems(&self) -> Result<Vec<String>, CatalogError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT UPPER(stem) FROM assets WHERE source = 'fuji' AND archived_b2 = 1 AND stem != '' ORDER BY 1 ASC",
+        )?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
     /// List B2-archived assets that do not yet have Tier-0 / Tier-1 derivatives built,
     /// newest first, for background hub warming.
     pub fn list_unhydrated_b2_assets(&self, limit: usize) -> Result<Vec<AssetRecord>, CatalogError> {

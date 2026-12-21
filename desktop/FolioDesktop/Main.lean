@@ -175,6 +175,7 @@ inductive BgCommand where
   | copyClipboard (sha : String)
   | openInFolder (tile : PhotoTile)
   | openVideoPlayer (tile : PhotoTile)
+  | openFujiBridge
   | startVideoStream (tile : PhotoTile) (startMs : Nat) (muted : Bool) (demoMode : Bool)
   | stopVideoStream
   | saveAs (tile : PhotoTile)
@@ -200,6 +201,7 @@ inductive BgUpdate where
   | systemTheme (mode : ThemeMode)
   | syncFinished (msg : String)
   | message (msg : String)
+  | deepLink (fujiFilter : Bool) (openStem : Option String)
   | syncBusy (busy : Bool)
   | videoFrame (sha : String) (texKey : String) (posMs durMs : Nat)
   | videoStopped (sha : String) (atEnd : Bool)
@@ -465,6 +467,10 @@ private def spawnCommand (cmd : BgCommand) (qRef : IO.Ref (Array BgUpdate))
       match ← openVideoExternal tile with
       | .ok msg => pushUpdate qRef notify (.message msg)
       | .error err => pushUpdate qRef notify (.message s!"Video player: {err}")
+    | .openFujiBridge =>
+      match ← openFujiBridge with
+      | .ok msg => pushUpdate qRef notify (.message msg)
+      | .error err => pushUpdate qRef notify (.message err)
     | .startVideoStream .. | .stopVideoStream =>
       pure ()
     | .saveAs tile =>
@@ -644,6 +650,7 @@ private structure LiveModel where
   currentImages : ImageStore := #[]
   gridHitShas : Array String := #[]
   filmstripHitShas : Array String := #[]
+  pendingOpenStem : Option String := none
   deriving Inhabited
 
 private def applyUpdateModel (m : LiveModel) (u : BgUpdate) : LiveModel :=
@@ -660,9 +667,8 @@ private def applyUpdateModel (m : LiveModel) (u : BgUpdate) : LiveModel :=
         stats := s.stats
         cache := s.cache } }
   | .library lib isDemo =>
-    { m with
-      tilesGen := m.tilesGen + 1
-      ui := { st with
+    let stBase : FolioState :=
+      { st with
         daemonOnline := !isDemo
         demoMode := isDemo
         stats := lib.stats
@@ -672,7 +678,28 @@ private def applyUpdateModel (m : LiveModel) (u : BgUpdate) : LiveModel :=
         tiles := lib.tiles
         statusMessage :=
           if isDemo then s!"Demo library ({lib.tiles.length} photos) · folio-photosd offline"
-          else s!"Loaded {lib.tiles.length} photos from folio-photosd" } }
+          else s!"Loaded {lib.tiles.length} photos from folio-photosd" }
+    let (stFinal, extraCmds, remPending) :=
+      match m.pendingOpenStem with
+      | some targetStem =>
+        let upper := targetStem.toUpper
+        match lib.tiles.find? (fun t => t.stem.toUpper == upper) with
+        | some tile =>
+          let opened := reduce stBase (.openViewer tile.sha256)
+          let stripTiles := filmstripWindowTiles opened
+          let stripCmds : List BgCommand :=
+            if !opened.demoMode && !stripTiles.isEmpty then [BgCommand.hydrateFilmstrip stripTiles] else []
+          let mainCmds : List BgCommand :=
+            if tile.isVideo then [BgCommand.startVideoStream tile 0 opened.videoMuted false]
+            else [BgCommand.renderLightbox tile.sha256 2048 []]
+          (opened, mainCmds ++ stripCmds, none)
+        | none => (stBase, [], none)
+      | none => (stBase, [], none)
+    { m with
+      tilesGen := m.tilesGen + 1
+      pendingOpenStem := remPending
+      pendingCmds := m.pendingCmds ++ extraCmds
+      ui := stFinal }
   | .folderLoaded resp =>
     let lib := resp.library
     let stBase : FolioState :=
@@ -738,6 +765,39 @@ private def applyUpdateModel (m : LiveModel) (u : BgUpdate) : LiveModel :=
     if st.theme == mode then m else { m with ui := { st with theme := mode } }
   | .syncFinished msg => { m with ui := { st with syncBusy := false, statusMessage := msg } }
   | .message msg => { m with ui := { st with statusMessage := msg } }
+  | .deepLink fujiFilter stemOpt =>
+    let st0 :=
+      if fujiFilter then
+        reduce (reduce st (.setNavSection .allPhotos)) (.setSourceFilter .fuji)
+      else st
+    match stemOpt with
+    | some rawStem =>
+      let upper := rawStem.trimAscii.toString.toUpper
+      if upper.isEmpty then
+        { m with ui := { st0 with viewerSha := none, statusMessage := "Showing Fujifilm photos" } }
+      else
+        match st0.tiles.find? (fun t => t.stem.toUpper == upper) with
+        | some tile =>
+          let opened := reduce st0 (.openViewer tile.sha256)
+          let stripTiles := filmstripWindowTiles opened
+          let stripCmds : List BgCommand :=
+            if !opened.demoMode && !stripTiles.isEmpty then [BgCommand.hydrateFilmstrip stripTiles] else []
+          let mainCmds : List BgCommand :=
+            if tile.isVideo then [BgCommand.startVideoStream tile 0 opened.videoMuted false]
+            else [BgCommand.renderLightbox tile.sha256 2048 []]
+          { m with
+            viewerTexKey := none
+            viewerHiResSha := none
+            lightboxComp := none
+            pendingCmds := m.pendingCmds ++ mainCmds ++ stripCmds
+            ui := opened }
+        | none =>
+          { m with
+            pendingOpenStem := some upper
+            pendingCmds := m.pendingCmds ++ [.refreshAll m.demoForced]
+            ui := { st0 with statusMessage := s!"Loading {upper} from library…" } }
+    | none =>
+      { m with ui := { st0 with viewerSha := none } }
   | .syncBusy b => { m with ui := { st with syncBusy := b } }
   | .videoFrame sha texKey posMs durMs =>
     if st.viewerSha == some sha && st.videoPlaying then
@@ -1187,6 +1247,8 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
       withCmd { st with statusMessage := "Warming thumbnail cache…" } .warmThumbs
     else if eid == Ui.idBtnClearCache then
       withCmd { st with statusMessage := "Clearing volatile image cache…" } .clearCache
+    else if eid == Ui.idBtnOpenFujiBridge || eid == Ui.idViewerOpenFujiBridge then
+      withCmd { st with statusMessage := "Opening Fuji Bridge…" } .openFujiBridge
     else if eid == Ui.idBtnClearFilter then
       onlyUi { st with activeTag := "", activeRecipe := "", navSection := .allPhotos }
     else if eid == Ui.idViewerClose then
@@ -1895,6 +1957,7 @@ private def parseOpenTarget (args : List String) : Option String :=
   let rec go : List String → Option String
     | [] => none
     | "--open" :: p :: _ => some p
+    | "--open-stem" :: _ :: rest
     | "--width" :: _ :: rest
     | "--height" :: _ :: rest
     | "--scale" :: _ :: rest
@@ -1902,6 +1965,16 @@ private def parseOpenTarget (args : List String) : Option String :=
     | "--headless-golden" :: _ :: rest => go rest
     | a :: rest =>
       if a.startsWith "-" then go rest else some a
+  go args
+
+/-- Extract a Fujifilm/photo stem passed via `--open-stem <DSCFxxxx>` for deep-linking into the library. -/
+private def parseOpenStem (args : List String) : Option String :=
+  let rec go : List String → Option String
+    | [] => none
+    | "--open-stem" :: s :: _ =>
+      let trimmed := s.trimAscii.toString
+      if trimmed.isEmpty then none else some trimmed
+    | _ :: rest => go rest
   go args
 
 def runSelfTest : IO UInt32 := do
@@ -2194,6 +2267,25 @@ private def spawnSystemThemeWatcher (initial : ThemeMode)
         last := cur
         pushUpdate qRef notify (.systemTheme cur)
 
+private def spawnUiDeepLinkWatcher (qRef : IO.Ref (Array BgUpdate)) (notify : IO Unit) : IO Unit := do
+  let _ ← IO.asTask do
+    let cmdPath ← folioUiCmdPath
+    while true do
+      IO.sleep 250
+      if ← cmdPath.pathExists then
+        try
+          let raw := (← IO.FS.readFile cmdPath).trimAscii.toString
+          let _ ← IO.Process.output { cmd := "rm", args := #["-f", cmdPath.toString] }
+          if !raw.isEmpty then
+            let parts := raw.splitOn "\t"
+            let fuji := parts.head? == some "fuji"
+            let stem? := match parts with
+              | _ :: s :: _ => if s.trimAscii.toString.isEmpty then none else some s.trimAscii.toString
+              | _ => none
+            pushUpdate qRef notify (.deepLink fuji stem?)
+        catch _ =>
+          pure ()
+
 def main (args : List String) : IO UInt32 := do
   if args.contains "--self-test" then
     return ← runSelfTest
@@ -2206,6 +2298,7 @@ def main (args : List String) : IO UInt32 := do
     else detectSystemThemeMode .dark
   let demoForced := args.contains "--demo"
   let openTarget := parseOpenTarget args
+  let openStem := parseOpenStem args
   let openViewerFlag := args.contains "--viewer"
   let videosFlag := args.contains "--videos"
   let videoViewerFlag := args.contains "--video-viewer"
@@ -2214,6 +2307,10 @@ def main (args : List String) : IO UInt32 := do
   let multiSelectFlag := args.contains "--multi-select"
   let ctxMenuFlag := args.contains "--context-menu"
   let paletteFlag := args.contains "--palette"
+
+  if baseCfg.headlessGolden.isNone && (fujiFlag || openStem.isSome) && openTarget.isNone then
+    if ← tryForwardDeepLinkToRunningFolio fujiFlag openStem then
+      return 0
 
   -- Use `baseCfg.gpuMode` (`.auto`) so `LeanUI.Vulkan` activates Phase 2 Vulkan 1.3 Instanced GPU
   -- SDF + hardware `uImage` texture rendering (`backend := .vkInstanced`) with 0 texture re-uploads per zoom/pan tick.
@@ -2276,14 +2373,21 @@ def main (args : List String) : IO UInt32 := do
 
   -- Interactive live Wayland + Vulkan window
   try
+    let pidPath ← folioUiPidPath
+    let myPid ← IO.Process.getPID
+    try IO.FS.writeFile pidPath s!"{myPid}\n" catch _ => pure ()
     let initSt : FolioState :=
       { theme := mode
         demoMode := demoForced
+        sourceFilter := if fujiFlag then .fuji else .all
         statusMessage :=
           match openTarget with
           | some p => s!"Opening {p}…"
-          | none => if demoForced then "Loading curated demo library…" else "Connecting to folio-photosd…" }
-    let initModel : LiveModel := { ui := initSt, demoForced := demoForced }
+          | none =>
+            match openStem with
+            | some st => s!"Opening {st}…"
+            | none => if demoForced then "Loading curated demo library…" else "Connecting to folio-photosd…" }
+    let initModel : LiveModel := { ui := initSt, demoForced := demoForced, pendingOpenStem := openStem }
     let rt0 ← Runtime.openWindowRuntime rcfg "folio-photos" initModel
     let extraFonts ← openExtraFonts
     let qRef ← IO.mkRef (#[] : Array BgUpdate)
@@ -2311,6 +2415,7 @@ def main (args : List String) : IO UInt32 := do
         spawnCommand (.refreshAll demoForced) qRef bankRef inFlightThumbsRef failedThumbsRef videoGenRef notify
       if !explicitTheme then
         spawnSystemThemeWatcher mode qRef notify
+      spawnUiDeepLinkWatcher qRef notify
       Runtime.runWindow rt0
         handleEvent
         (fun rt => do

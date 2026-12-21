@@ -901,6 +901,50 @@ def rpcSyncNow : IO (Except String String) := do
     let pulled := res.getNat "ops_pulled" 0
     return .ok s!"Synced · {pushed}↑ {pulled}↓ ops"
 
+def folioUiPidPath : IO System.FilePath := do
+  let runtimeDir := (← IO.getEnv "XDG_RUNTIME_DIR").getD "/tmp"
+  return s!"{runtimeDir}/folio-photos-ui.pid"
+
+def folioUiCmdPath : IO System.FilePath := do
+  let runtimeDir := (← IO.getEnv "XDG_RUNTIME_DIR").getD "/tmp"
+  return s!"{runtimeDir}/folio-photos-ui.cmd"
+
+/-- Best-effort window focus via Hyprland `hyprctl` (silently ignored on other compositors). -/
+def focusWindowClass (cls : String) : IO Bool := do
+  try
+    let out ← IO.Process.output { cmd := "hyprctl", args := #["dispatch", "focuswindow", s!"class:^{cls}$"] }
+    return out.exitCode == 0 && !(out.stdout.splitOn "No such window").length > 1
+  catch _ =>
+    return false
+
+/-- Check if another `folio-photos-desktop` process is already running; if so, forward a deep-link
+    command (`fuji\t<stem>`) to `$XDG_RUNTIME_DIR/folio-photos-ui.cmd`, focus its window, and return `true`. -/
+def tryForwardDeepLinkToRunningFolio (fujiFilter : Bool) (openStem : Option String) : IO Bool := do
+  let pidPath ← folioUiPidPath
+  if !(← pidPath.pathExists) then return false
+  try
+    let rawPid := (← IO.FS.readFile pidPath).trimAscii.toString
+    if rawPid.isEmpty then return false
+    let alive ← IO.Process.output { cmd := "kill", args := #["-0", rawPid] }
+    if alive.exitCode != 0 then return false
+    let cmdPath ← folioUiCmdPath
+    let line := s!"{if fujiFilter then "fuji" else "all"}\t{openStem.getD ""}\n"
+    IO.FS.writeFile cmdPath line
+    let _ ← focusWindowClass "folio-photos"
+    return true
+  catch _ =>
+    return false
+
+/-- Focus an already-running Fuji Bridge Desktop window or spawn `fuji-bridge-desktop`. -/
+def openFujiBridge : IO (Except String String) := do
+  if (← focusWindowClass "fuji-bridge") then
+    return .ok "Switched to Fuji Bridge"
+  try
+    let _ ← IO.Process.spawn { cmd := "fuji-bridge-desktop", args := #[] }
+    return .ok "Launched Fuji Bridge"
+  catch e =>
+    return .error s!"Could not launch fuji-bridge-desktop: {e}"
+
 -- =============================================================================
 -- Curated offline demo library (when daemon is offline or `--demo` is passed)
 -- =============================================================================
