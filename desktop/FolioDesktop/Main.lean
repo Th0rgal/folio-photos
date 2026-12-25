@@ -58,6 +58,28 @@ private def loadRgbaIntoBank (bankRef : IO.Ref TwoTierImageBank) (path : String)
   catch _ =>
     return false
 
+/-- Decode a thumbnail batch, then commit it with one `putThumbsBatch` (one sheet copy, one generation). -/
+private def loadThumbBatchIntoBank (bankRef : IO.Ref TwoTierImageBank)
+    (items : Array (String × Nat × Nat)) : IO (Array (String × Nat × Nat)) := do
+  let mut loaded : Array (String × RasterImage) := #[]
+  let mut ready : Array (String × Nat × Nat) := #[]
+  for (path, w, h) in items do
+    if path.isEmpty || w == 0 || h == 0 then continue
+    let cur ← bankRef.get
+    if cur.hasThumb path then
+      ready := ready.push (path, w, h)
+      continue
+    try
+      let bytes ← IO.FS.readBinFile path
+      if bytes.size >= w * h * 4 then
+        let img : RasterImage := { width := w, height := h, rgba := bytes, generation := 1 }
+        loaded := loaded.push (path, img)
+        ready := ready.push (path, w, h)
+    catch _ => pure ()
+  if !loaded.isEmpty then
+    bankRef.modify fun b => b.putThumbsBatch loaded
+  return ready
+
 /-- Synthesize a warm, film-inspired RGBA8 photographic scene buffer (with optional `animPhase`
 motion for in-window `--demo` video playback!) for `--demo` / `--headless-golden`. -/
 private def makeDemoPhotoImage (variant : Nat) (w h : Nat) (animPhase : Nat := 0) : RasterImage := Id.run do
@@ -113,6 +135,7 @@ private def makeDemoPhotoImage (variant : Nat) (w h : Nat) (animPhase : Nat := 0
 private def populateDemoBank (bankRef : IO.Ref TwoTierImageBank) (tiles : List PhotoTile) :
     IO (List PhotoTile) := do
   let mut out : Array PhotoTile := #[]
+  let mut batch : Array (String × RasterImage) := #[]
   let mut idx := 0
   for t in tiles do
     let key := s!"demo://{t.sha256}"
@@ -120,10 +143,11 @@ private def populateDemoBank (bankRef : IO.Ref TwoTierImageBank) (tiles : List P
       if t.heightPx > t.widthPx then (160, 240)
       else if t.widthPx * 10 > t.heightPx * 16 then (256, 144)
       else (240, 160)
-    let img := makeDemoPhotoImage idx bw bh
-    bankRef.modify fun cur => (cur.putThumb key img).1
+    batch := batch.push (key, makeDemoPhotoImage idx bw bh)
     out := out.push { t with texId := some 0, thumbPath := key, thumbW := bw, thumbH := bh, thumbRotateCw := t.rotateCw }
     idx := idx + 1
+  if !batch.isEmpty then
+    bankRef.modify fun b => b.putThumbsBatch batch
   return out.toList
 
 private def defaultThumbBankCap : Nat := 128
@@ -131,16 +155,16 @@ private def defaultViewerBankCap : Nat := 16
 
 private def attachThumbsToTiles (bankRef : IO.Ref TwoTierImageBank) (tiles : List PhotoTile)
     (maxLoad : Nat := defaultThumbBankCap) : IO (List PhotoTile) := do
-  let mut out : Array PhotoTile := Array.mkEmpty tiles.length
-  let mut loaded : Nat := 0
+  let mut pending : Array (String × Nat × Nat) := #[]
   for t in tiles do
-    if loaded < maxLoad && !t.thumbPath.isEmpty && t.thumbW > 0 && t.thumbH > 0 then
-      let ok ← loadRgbaIntoBank bankRef t.thumbPath t.thumbW t.thumbH false
-      if ok then loaded := loaded + 1
-      out := out.push { t with texId := if ok then some 0 else none, thumbRotateCw := t.rotateCw }
-    else
-      out := out.push { t with texId := none, thumbRotateCw := t.rotateCw }
-  return out.toList
+    if pending.size < maxLoad && !t.thumbPath.isEmpty && t.thumbW > 0 && t.thumbH > 0 then
+      pending := pending.push (t.thumbPath, t.thumbW, t.thumbH)
+  let ready ← loadThumbBatchIntoBank bankRef pending
+  let readySet := ready.foldl (fun acc (p, _, _) => acc.insert p) ({} : Std.HashSet String)
+  return tiles.map fun t =>
+    { t with
+      texId := if readySet.contains t.thumbPath then some 0 else none
+      thumbRotateCw := t.rotateCw }
 
 private def demoStateWithBank (mode : ThemeMode) (bankRef : IO.Ref TwoTierImageBank) : IO FolioState := do
   let demo := curatedDemoLibrary
@@ -515,11 +539,13 @@ private def spawnCommand (cmd : BgCommand) (qRef : IO.Ref (Array BgUpdate))
     | .loadViewportThumbs shas =>
       match ← rpcRenderThumbs shas 320 with
       | .ok items =>
+        let batch := items.toArray.map fun it => (it.thumbPath, it.thumbW, it.thumbH)
+        let loaded ← loadThumbBatchIntoBank bankRef batch
+        let loadedSet := loaded.foldl (fun acc (p, _, _) => acc.insert p) ({} : Std.HashSet String)
         let mut ready : Array (String × String × Nat × Nat) := #[]
         let mut okSet : Std.HashSet String := {}
         for it in items do
-          let ok ← loadRgbaIntoBank bankRef it.thumbPath it.thumbW it.thumbH false
-          if ok then
+          if loadedSet.contains it.thumbPath then
             okSet := okSet.insert it.sha256
             ready := ready.push (it.sha256, it.thumbPath, it.thumbW, it.thumbH)
         inFlightRef.modify fun s => shas.foldl (fun acc x => acc.erase x) s
@@ -531,20 +557,25 @@ private def spawnCommand (cmd : BgCommand) (qRef : IO.Ref (Array BgUpdate))
     | .hydrateFilmstrip stripTiles =>
       let mut ready : Array (String × String × Nat × Nat) := #[]
       let mut needRpc : Array String := #[]
+      let mut onDisk : Array (String × String × Nat × Nat) := #[]
       for t in stripTiles do
         if !t.thumbPath.isEmpty && t.thumbW > 0 && t.thumbH > 0 then
-          let ok ← loadRgbaIntoBank bankRef t.thumbPath t.thumbW t.thumbH false
-          if ok then
-            ready := ready.push (t.sha256, t.thumbPath, t.thumbW, t.thumbH)
-          else
-            needRpc := needRpc.push t.sha256
+          onDisk := onDisk.push (t.sha256, t.thumbPath, t.thumbW, t.thumbH)
         else
           needRpc := needRpc.push t.sha256
+      let loadedLocal ← loadThumbBatchIntoBank bankRef (onDisk.map fun (_, p, w, h) => (p, w, h))
+      let localSet := loadedLocal.foldl (fun acc (p, _, _) => acc.insert p) ({} : Std.HashSet String)
+      for (sha, path, w, h) in onDisk do
+        if localSet.contains path then
+          ready := ready.push (sha, path, w, h)
+        else
+          needRpc := needRpc.push sha
       if !needRpc.isEmpty then
         if let .ok items ← rpcRenderThumbs needRpc.toList 320 then
+          let loadedRpc ← loadThumbBatchIntoBank bankRef (items.toArray.map fun it => (it.thumbPath, it.thumbW, it.thumbH))
+          let rpcSet := loadedRpc.foldl (fun acc (p, _, _) => acc.insert p) ({} : Std.HashSet String)
           for it in items do
-            let ok ← loadRgbaIntoBank bankRef it.thumbPath it.thumbW it.thumbH false
-            if ok then
+            if rpcSet.contains it.thumbPath then
               ready := ready.push (it.sha256, it.thumbPath, it.thumbW, it.thumbH)
       if !ready.isEmpty then
         pushUpdate qRef notify (.thumbsReady ready.toList)
@@ -2246,15 +2277,29 @@ private def activeViewerImageKey (st : FolioState) (viewerTexKey : Option String
     viewerTexKey.orElse fun _ =>
       (findTileBySha st.tiles sha).map (·.thumbPath) |>.filter (!·.isEmpty)
 
+/-- Bind `ImageStore[0]` and consume sheet dirty rects (`takeImageStore`), so the next frame
+sub-uploads only the cells `putThumbsBatch` rewrote. Lightbox composites copy those rects onto
+the atlas; the grid path returns the cleared bank so it can be written back. -/
 private def resolveSlot0Images (prevComp : Option Ui.LightboxComposite) (st : FolioState)
     (bank : TwoTierImageBank) (viewerTexKey : Option String) (genBump : Nat := 1) :
-    Option Ui.LightboxComposite × ImageStore :=
+    Option Ui.LightboxComposite × ImageStore × TwoTierImageBank :=
   if st.viewerSha.isNone then
-    (none, bank.toImageStore none)
+    let (store, bank') := bank.takeImageStore none
+    (none, store, bank')
   else
     match Ui.buildLightboxComposite prevComp st bank viewerTexKey genBump with
-    | some comp => (some comp, #[comp.image])
-    | none => (none, bank.toImageStore (activeViewerImageKey st viewerTexKey))
+    | some comp =>
+      let (sheet, bank') := bank.takeImageStore none
+      let img := match sheet[0]? with
+        | some s =>
+          if s.width == comp.image.width && s.height == comp.image.height then
+            { comp.image with dirtyRects := s.dirtyRects }
+          else comp.image
+        | none => comp.image
+      (some { comp with image := img }, #[img], bank')
+    | none =>
+      let (store, bank') := bank.takeImageStore (activeViewerImageKey st viewerTexKey)
+      (none, store, bank')
 
 private def spawnSystemThemeWatcher (initial : ThemeMode)
     (qRef : IO.Ref (Array BgUpdate)) (notify : IO Unit) : IO Unit := do
@@ -2355,8 +2400,9 @@ def main (args : List String) : IO UInt32 := do
           initSt := reduce initSt (.setZoomAt 220 90 (-40) 600 400)
         if args.contains "--crop" then
           initSt := reduce initSt (.applyCropPreset .ratio3x2)
-    let bank ← bankRef.get
-    let (lbComp, imgStore) := resolveSlot0Images none initSt bank none 1
+    let bank0 ← bankRef.get
+    let (lbComp, imgStore, bank) := resolveSlot0Images none initSt bank0 none 1
+    bankRef.set bank
     let rt0 ← Runtime.initRuntime { rcfg with headless := true } initSt
     let extraFonts ← openExtraFonts
     let rtWithImgs := { rt0 with vulkan := { rt0.vulkan with images := imgStore } }
@@ -2419,9 +2465,9 @@ def main (args : List String) : IO UInt32 := do
       Runtime.runWindow rt0
         handleEvent
         (fun rt => do
-          let bank := rt.app.bankSnap
+          let bank0 := rt.app.bankSnap
           let st := rt.app.ui
-          let (lbComp, curStore) := resolveSlot0Images rt.app.lightboxComp st bank rt.app.viewerTexKey rt.app.compSeq
+          let (lbComp, curStore, _bank) := resolveSlot0Images rt.app.lightboxComp st bank0 rt.app.viewerTexKey rt.app.compSeq
           lbCompRef.set lbComp
           imgStoreRef.set curStore
           -- Reuse cached `visibleTiles` + `layoutGroupedGrid` across scroll/hover frames (O(1) on 120 Hz scroll!)
@@ -2491,7 +2537,7 @@ def main (args : List String) : IO UInt32 := do
               activeScrollbarDrag := rt.activeScrollbarDrag
               focusableOrder := rt.focusableOrder
               pressedEntity := rt.pressedEntity }
-          let res ← Ui.buildFrame rtUi extraFonts bank rt.app.viewerTexKey rt.app.spinnerPhase lbComp
+          let res ← Ui.buildFrame rtUi extraFonts bank0 rt.app.viewerTexKey rt.app.spinnerPhase lbComp
             visOpt gridOpt (some sbRows) rt.app.scrollDirY
           hitMapsRef.set (res.gridHitShas, res.filmstripHitShas, res.missingThumbShas)
           if !res.missingThumbShas.isEmpty && !st.demoMode && st.daemonOnline then
@@ -2506,9 +2552,10 @@ def main (args : List String) : IO UInt32 := do
           let (gShas, fShas, missingShas) ← hitMapsRef.get
           model := { model with gridHitShas := gShas, filmstripHitShas := fShas }
 
-          let bank ← bankRef.get
+          let bank0 ← bankRef.get
           let prevComp ← lbCompRef.get
-          let (lbComp, nextStore) := resolveSlot0Images prevComp model.ui bank model.viewerTexKey model.compSeq
+          let (lbComp, nextStore, bank) := resolveSlot0Images prevComp model.ui bank0 model.viewerTexKey model.compSeq
+          bankRef.set bank
           lbCompRef.set lbComp
           imgStoreRef.set nextStore
           let nextGen := (nextStore[0]?).map (·.generation) |>.getD 0
@@ -2615,12 +2662,13 @@ def main (args : List String) : IO UInt32 := do
             model := ups.foldl applyUpdateModel model
             let bank2 ← bankRef.get
             let prevComp2 ← lbCompRef.get
-            let (lbComp2, nextStore2) := resolveSlot0Images prevComp2 model.ui bank2 model.viewerTexKey model.compSeq
+            let (lbComp2, nextStore2, bank2') := resolveSlot0Images prevComp2 model.ui bank2 model.viewerTexKey model.compSeq
+            bankRef.set bank2'
             lbCompRef.set lbComp2
             imgStoreRef.set nextStore2
             let nextGen2 := (nextStore2[0]?).map (·.generation) |>.getD 0
             model := { model with
-              bankSnap := bank2
+              bankSnap := bank2'
               lastPresentedImgGen := nextGen2
               currentImages := nextStore2
               lightboxComp := lbComp2 }
@@ -2664,7 +2712,7 @@ def main (args : List String) : IO UInt32 := do
           else if st.gridScrollbar.needsAnimationTick (m.gridLimitSub > 0) st.nowMs false ||
                   st.sidebarScrollbar.needsAnimationTick (m.sidebarLimitSub > 0) st.nowMs false then 16
           else 83)
-        (images := fun m => (resolveSlot0Images m.lightboxComp m.ui m.bankSnap m.viewerTexKey m.compSeq).2)
+        (images := fun m => (resolveSlot0Images m.lightboxComp m.ui m.bankSnap m.viewerTexKey m.compSeq).2.1)
         (cursorShape := fun rt =>
           let st := rt.app.ui
           if st.viewerSha.isNone && !st.sidebarHidden then
