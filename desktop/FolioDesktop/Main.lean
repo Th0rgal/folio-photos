@@ -34,6 +34,7 @@ open LeanUI.Kit.ContextMenu
 open LeanUI.Kit.CommandPalette
 open LeanUI.Kit.Media
 open LeanUI.Kit.AppShell
+open LeanUI.Kit.ShellController
 
 -- =============================================================================
 -- `TwoTierImageBank` Loader + Curated Demo Photographic Buffers
@@ -619,8 +620,11 @@ private structure GridLayoutCache where
   placedArr : Array PlacedTile := #[]
   deriving Inhabited
 
+instance : Inhabited ShellControllerState := ⟨{}⟩
+
 private structure LiveModel where
   ui : FolioState
+  shellCtrl : ShellControllerState := {}
   pendingCmds : List BgCommand := []
   modsHeld : UInt32 := 0
   lastPointerX : Int := 0
@@ -683,6 +687,25 @@ private structure LiveModel where
   filmstripHitShas : Array String := #[]
   pendingOpenStem : Option String := none
   deriving Inhabited
+
+/-- Copy live overlay flags onto the shell router, keeping the monotonic clock and a pending swallowed release. -/
+private def projectFolioShell (base : ShellControllerState) (st : FolioState)
+    (includeViewer : Bool := true) : ShellControllerState :=
+  { base with
+    darkTheme := st.theme.isDark
+    -- The lightbox peels crop, zoom, then the viewer across several Escapes, so key routing
+    -- keeps it out of the single-shot modal bit. Wheel and pointer still treat it as a modal.
+    modalOpen := st.tagPromptOpen || (includeViewer && st.viewerSha.isSome)
+    paletteOpen := st.kitPalette.isOpen || st.paletteOpen
+    contextMenuOpen := st.kitContextMenu.isSome
+    activeDividerDrag := st.shellLayout.resizingDivider }
+
+/-- Monotonic shell clock. Wayland time and the frame clock share one `stepClock`, lockstepped with `ui.nowMs`. -/
+private def folioNow (m : LiveModel) (st : FolioState) (raw : Nat) : LiveModel × Nat :=
+  let base0 := projectFolioShell m.shellCtrl st
+  let base := if base0.lastClockMs < st.nowMs then { base0 with lastClockMs := st.nowMs } else base0
+  let (shell, nowMs) := base.stepClock raw
+  ({ m with shellCtrl := shell }, nowMs)
 
 private def applyUpdateModel (m : LiveModel) (u : BgUpdate) : LiveModel :=
   let st := m.ui
@@ -1500,15 +1523,16 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
     let lx : Int := x / (subPerPx : Int)
     let isFinger := rt.wayland.axisSource == 1 || rt.wayland.axisSource == 2
     let ctrlHeld := (m.modsHeld &&& 0x0A) != 0
-    if st.tagPromptOpen || st.kitContextMenu.isSome then
-      (m, none)
-    else if st.kitPalette.isOpen then
-      let filtered := st.kitPalette.filterItems (Ui.buildPaletteCatalog st)
-      let kp' := st.kitPalette.onScroll filtered.size dy
-      if kp' == st.kitPalette then (m, none)
-      else onlyUi { st with kitPalette := kp' }
-        (if kp'.selectedIdx == st.kitPalette.selectedIdx then none else some vp)
-    else if st.viewerSha.isSome then
+    match (projectFolioShell m.shellCtrl st).routeWheel with
+    | .swallowed | .divider => (m, none)
+    | .overlay =>
+      if st.kitPalette.isOpen then
+        let filtered := st.kitPalette.filterItems (Ui.buildPaletteCatalog st)
+        let kp' := st.kitPalette.onScroll filtered.size dy
+        if kp' == st.kitPalette then (m, none)
+        else onlyUi { st with kitPalette := kp' }
+          (if kp'.selectedIdx == st.kitPalette.selectedIdx then none else some vp)
+      else if st.viewerSha.isSome then
       if !st.cropActive && (ctrlHeld || (!isFinger && dx == 0 && dy != 0)) then
         let (anchorSubX, anchorSubY) := stageAnchorSub rt x y
         if isFinger then
@@ -1550,9 +1574,11 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
           ({ m1 with swipeAccumX := 0, lastSwipeMs := m.lastEventMs }, d)
         else ({ m with swipeAccumX := nextAcc }, none)
       else (m, none)
-    else
+      else (m, none)
+    | .content =>
+      let (m, nowMs) := folioNow m st m.lastEventMs.toNat
+      let st := { st with nowMs := nowMs }
       let sbW : Int := if st.sidebarHidden then 0 else st.shellLayout.effectiveSidebarWidthPx
-      let nowMs := max st.nowMs m.lastEventMs.toNat
       if lx < sbW then
         let sbLimitSub :=
           (rt.scrollRegions.find? (·.id == sidebarScrollId)).map (·.limitY) |>.getD m.sidebarLimitSub
@@ -1595,7 +1621,8 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
         else ({ m with ui := nextSt, scrollOwner := 1, scrollDirY := dirY, gridLimitSub := limit }, none)
 
   | .scrollStop isFinger =>
-    let nowMs := max st.nowMs m.lastEventMs.toNat
+    let (m, nowMs) := folioNow m st m.lastEventMs.toNat
+    let st := { st with nowMs := nowMs }
     let modalOpen := st.tagPromptOpen || st.kitContextMenu.isSome || st.kitPalette.isOpen || st.viewerSha.isSome
     let launchGrid := isFinger && !modalOpen && m.scrollOwner == 1
     let launchSidebar := isFinger && !modalOpen && m.scrollOwner == 2
@@ -1606,40 +1633,72 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
     ({ m with ui := nextSt, scrollOwner := 0 }, dmg)
 
   | .scrollTo regId off =>
-    let nowMs := max st.nowMs m.lastEventMs.toNat
+    let (m, nowMs) := folioNow m st m.lastEventMs.toNat
+    let st := { st with nowMs := nowMs }
     if regId == sidebarScrollId then
       let lim := (rt.scrollRegions.find? (·.id == sidebarScrollId)).map (·.limitY) |>.getD m.sidebarLimitSub
       let sp' := st.sidebarScroll.setOffsetSub lim off
       let sbBar := (st.sidebarScrollbar.onScrollMoved true nowMs)
-      onlyUi { st with sidebarScroll := sp', sidebarScrollbar := sbBar, nowMs := nowMs }
+      ({ m with ui := { st with sidebarScroll := sp', sidebarScrollbar := sbBar, nowMs := nowMs } }, some vp)
     else
       let lim := (rt.scrollRegions.find? (·.id == Ui.idGridScroll)).map (·.limitY) |>.getD m.gridLimitSub
       let sp' := st.gridScroll.setOffsetSub lim off
       let clamped := min lim sp'.offsetSub
       let gBar := st.gridScrollbar.onScrollMoved true nowMs
-      onlyUi { st with scrollYSub := clamped, gridScroll := sp', gridScrollbar := gBar, nowMs := nowMs }
+      ({ m with ui := { st with scrollYSub := clamped, gridScroll := sp', gridScrollbar := gBar, nowMs := nowMs } }, some vp)
 
   | .pointerButton x y btn down =>
     let lx : Int := x / (subPerPx : Int)
     let ly : Int := y / (subPerPx : Int)
-    -- 1. Open context menu takes priority on primary click
-    if let some cm := st.kitContextMenu then
-      if btn == 0x110 && down then
-        let (nextMenu?, activated?) := ContextMenu.onPointerClick cm vw vh lx ly
-        match activated? with
-        | some it => executeContextAction { st with kitContextMenu := nextMenu? } it
-        | none => onlyUi { st with kitContextMenu := nextMenu? }
-      else (m, none)
-    -- 1b. Outside-click dismissal when `CommandPalette` modal is open
-    else if btn == 0x110 && down && st.kitPalette.isOpen then
-      let hitsAt := rt.hitRegions.filter (fun (_, r) => r.contains x y)
-      let inCard := hitsAt.any (fun (id, _) => id == paletteCardHitId || id >= paletteRowHitBase)
-      if !inCard then
-        onlyUi { st with paletteOpen := false, kitPalette := st.kitPalette.close }
-      else (m, none)
+    let shell0 := projectFolioShell m.shellCtrl st
+    let menuInside : Bool :=
+      match st.kitContextMenu with
+      | none => false
+      | some cm =>
+        (ContextMenu.primaryRect cm vw vh).contains lx ly
+          || (ContextMenu.secondaryRect cm vw vh).any (·.contains lx ly)
+          || (ContextMenu.tertiaryRect cm vw vh).any (·.contains lx ly)
+    let hitsAt := rt.hitRegions.filter (fun (_, r) => r.contains x y)
+    let paletteInside := hitsAt.any (fun (id, _) => id == paletteCardHitId || id >= paletteRowHitBase)
+    let insideTop :=
+      if shell0.paletteOpen then paletteInside
+      else if shell0.contextMenuOpen then menuInside
+      else false
+    let commitShell (shell : ShellControllerState) (pair : LiveModel × Damage) : LiveModel × Damage :=
+      let (m2, d) := pair
+      ({ m2 with shellCtrl := shell }, d)
+    -- Shell router for the top overlay. Lightbox presses stay on the legacy chain below.
+    if btn == 0x110 && !down && shell0.swallowNextPointerUp then
+      let (shell1, _) := shell0.routePointerUp
+      ({ m with shellCtrl := shell1 }, none)
+    else if btn == 0x110 && down && (shell0.paletteOpen || shell0.contextMenuOpen) then
+      let (shell1, tgt) := shell0.routePointerDown insideTop false
+      match tgt with
+      | .swallowed =>
+        let st1 := { st with
+          kitContextMenu := if shell1.contextMenuOpen then st.kitContextMenu else none
+          contextMenu := if shell1.contextMenuOpen then st.contextMenu else none
+          paletteOpen := if shell1.paletteOpen then st.paletteOpen else false
+          kitPalette := if shell1.paletteOpen then st.kitPalette else st.kitPalette.close }
+        commitShell shell1 (onlyUi st1)
+      | .overlay =>
+        if shell0.paletteOpen then
+          commitShell shell1 (m, none)
+        else if let some cm := st.kitContextMenu then
+          let (nextMenu?, activated?) := ContextMenu.onPointerClick cm vw vh lx ly
+          match activated? with
+          | some it =>
+            let (m2, d) := executeContextAction { st with kitContextMenu := nextMenu? } it
+            commitShell { shell1 with contextMenuOpen := m2.ui.kitContextMenu.isSome } (m2, d)
+          | none =>
+            commitShell { shell1 with contextMenuOpen := nextMenu?.isSome }
+              (onlyUi { st with kitContextMenu := nextMenu? })
+        else
+          commitShell shell1 (m, none)
+      | .divider | .content => commitShell shell1 (m, none)
     -- 2. Resizable 220px sidebar divider grab & double-click reset (when in Library view),
     --    plus fast-coast primary tap-to-brake (`LeanUI.Kernel.stepKineticButtonDown`)!
-    else if btn == 0x110 && st.viewerSha.isNone && !st.kitPalette.isOpen then
+    else if btn == 0x110 && st.viewerSha.isNone && !st.kitPalette.isOpen && st.kitContextMenu.isNone then
       let sh := { st.shellLayout with sidebarVisible := !st.sidebarHidden }
       let (sh', consumedDiv) :=
         if !st.sidebarHidden then sh.onDividerButton lx down m.lastEventMs.toNat
@@ -1833,9 +1892,20 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
     let ctrl := (nextMods &&& 0x0A) != 0
     let shift := (nextMods &&& 0x01) != 0
     let onlyUi0 (nextUi : FolioState) : LiveModel × Damage := ({ m0 with ui := nextUi }, some vp)
-
-    -- 1. Route to open `LeanUI.Kit.ContextMenu` first (keyboard Up/Down/Left/Right/Enter/Esc)
-    if let some cm := st.kitContextMenu then
+    let shell0 := projectFolioShell m0.shellCtrl st false
+    let (shell1, keyTgt) := shell0.routeKey true (sym == 0xFF1B)
+      (shell0.paletteOpen && !st.kitPalette.preedit.isEmpty)
+    if keyTgt == .swallowed then
+      let mClean := releaseAllDrags m0
+      let s1 :=
+        if shell0.paletteOpen then
+          { mClean.ui with paletteOpen := false, paletteQuery := "", kitPalette := mClean.ui.kitPalette.close }
+        else if shell0.contextMenuOpen then
+          { mClean.ui with contextMenu := none, kitContextMenu := none }
+        else
+          { mClean.ui with tagPromptOpen := false, tagDraft := "" }
+      ({ mClean with shellCtrl := shell1, ui := s1 }, some vp)
+    else if let some cm := st.kitContextMenu then
       let (nextCm, chosen?) := ContextMenu.onKey cm sym
       let s1 := { st with kitContextMenu := nextCm }
       match chosen? with
@@ -2586,7 +2656,9 @@ def main (args : List String) : IO UInt32 := do
               model := scheduleSharpen { model with zoomSeq := model.zoomSeq + 1 }
             dmg := some rt.viewportDeviceRect
 
-          let nowMs ← IO.monoMsNow
+          let rawNowMs ← IO.monoMsNow
+          let (modelClock, nowMs) := folioNow model model.ui rawNowMs
+          model := modelClock
           let prevNowMs := model.ui.nowMs
           let gLim := (rt.scrollRegions.find? (·.id == Ui.idGridScroll)).map (·.limitY) |>.getD model.gridLimitSub
           let sLim := (rt.scrollRegions.find? (·.id == sidebarScrollId)).map (·.limitY) |>.getD model.sidebarLimitSub
@@ -2701,10 +2773,11 @@ def main (args : List String) : IO UInt32 := do
           let gDrag := rt.activeScrollbarDrag.any (·.regionId == Ui.idGridScroll)
           let sDrag := rt.activeScrollbarDrag.any (·.regionId == sidebarScrollId)
           let spinnerVis := st.syncBusy && rt.windowFocused && !st.sidebarHidden && st.viewerSha.isNone
-          spinnerVis || st.videoPlaying || m.zoomAnimActive ||
-          st.gridScroll.coasting || st.sidebarScroll.coasting ||
-          st.gridScrollbar.needsAnimationTick (m.gridLimitSub > 0) st.nowMs gDrag ||
-          st.sidebarScrollbar.needsAnimationTick (m.sidebarLimitSub > 0) st.nowMs sDrag)
+          let gSb := if m.gridLimitSub > 0 then st.gridScrollbar else {}
+          let sSb := if m.sidebarLimitSub > 0 then st.sidebarScrollbar else {}
+          st.videoPlaying || m.zoomAnimActive ||
+          needsFrameFromShell st.gridScroll gSb st.nowMs gDrag false spinnerVis false false false ||
+          needsFrameFromShell st.sidebarScroll sSb st.nowMs sDrag false false false false false)
         (animationPeriodMs := fun rt =>
           let m := rt.app
           let st := m.ui

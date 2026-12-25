@@ -1,4 +1,5 @@
 import FolioDesktop.State
+import LeanUI.Kit.Media
 /-!
 # FolioDesktop.GridLayout — Pure Lean 4 justified masonry photo-row layout grouped by month (`0` FFI)
 
@@ -129,24 +130,13 @@ def layoutGroupedGrid (tiles : List PhotoTile) (targetH gap headerH sectionGap c
         go rest nextY (hdr :: hAcc) (tAcc ++ placed)
     go groups 0 [] []
 
-/-- Pure `O(log N)` lower-bound binary search over an array of `PlacedTile`s sorted by non-decreasing
-`p.y + p.h`: returns the smallest index `i ≤ tiles.size` such that `tiles[i].y + tiles[i].h ≥ minBottomY`
-(or `tiles.size` if all tiles lie strictly above `minBottomY`). -/
-def firstVisibleTileIdxAux (tiles : Array PlacedTile) (minBottomY : Int)
-    (lo hi : Nat) : Nat :=
-  if h : lo < hi then
-    let mid := lo + (hi - lo) / 2
-    let p := tiles[mid]!
-    if (p.y : Int) + (p.h : Int) < minBottomY then
-      firstVisibleTileIdxAux tiles minBottomY (mid + 1) hi
-    else
-      firstVisibleTileIdxAux tiles minBottomY lo mid
-  else lo
-termination_by hi - lo
-decreasing_by
-  all_goals omega
+/-- Tile bottoms (`y + h`) for `LeanUI.Kit.Media.firstVisibleByBottom`. -/
+def tileBottoms (tiles : Array PlacedTile) : Array Int :=
+  tiles.map fun p => (p.y : Int) + (p.h : Int)
 
+/-- Pure `O(log N)` lower bound: smallest index whose tile bottom reaches `minBottomY`
+(or `tiles.size`). Shared with Fuji via `LeanUI.Kit.Media.firstVisibleByBottom` (Wave R1). -/
 def firstVisibleTileIdx (tiles : Array PlacedTile) (minBottomY : Int) : Nat :=
-  firstVisibleTileIdxAux tiles minBottomY 0 tiles.size
+  LeanUI.Kit.Media.firstVisibleByBottom (tileBottoms tiles) minBottomY
 
 end FolioDesktop

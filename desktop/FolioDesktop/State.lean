@@ -875,7 +875,8 @@ def reduce (s : FolioState) (act : FolioAction) : FolioState :=
       sourceFilter := src
       activeRecipe := if clearRec then "" else s.activeRecipe
       navSection := nextNav
-      scrollYSub := 0 }
+      scrollYSub := 0
+      gridScroll := s.gridScroll.resetKeepingGain }
   | .setNavSection nav =>
     let clearTag := match nav with | .tags => s.activeTag | _ => ""
     let clearRec := match nav with | .recipes => s.activeRecipe | _ => ""
@@ -884,19 +885,20 @@ def reduce (s : FolioState) (act : FolioAction) : FolioState :=
       activeTag := clearTag
       activeRecipe := clearRec
       paletteOpen := false
-      scrollYSub := 0 }
+      scrollYSub := 0
+      gridScroll := s.gridScroll.resetKeepingGain }
   | .setTagFilter tag =>
     if s.activeTag == tag then
-      { s with activeTag := "", navSection := .allPhotos, scrollYSub := 0 }
+      { s with activeTag := "", navSection := .allPhotos, scrollYSub := 0, gridScroll := s.gridScroll.resetKeepingGain }
     else
-      { s with activeTag := tag, activeRecipe := "", navSection := .tags, scrollYSub := 0 }
+      { s with activeTag := tag, activeRecipe := "", navSection := .tags, scrollYSub := 0, gridScroll := s.gridScroll.resetKeepingGain }
   | .setRecipeFilter film =>
     if s.activeRecipe == film then
-      { s with activeRecipe := "", navSection := .allPhotos, scrollYSub := 0 }
+      { s with activeRecipe := "", navSection := .allPhotos, scrollYSub := 0, gridScroll := s.gridScroll.resetKeepingGain }
     else
-      { s with activeRecipe := film, activeTag := "", navSection := .recipes, scrollYSub := 0 }
+      { s with activeRecipe := film, activeTag := "", navSection := .recipes, scrollYSub := 0, gridScroll := s.gridScroll.resetKeepingGain }
   | .setSearchQuery q =>
-    { s with searchQuery := q, scrollYSub := 0 }
+    { s with searchQuery := q, scrollYSub := 0, gridScroll := s.gridScroll.resetKeepingGain }
   | .openViewer sha =>
     let curTile := findTileBySha s.tiles sha
     let initCrop := curTile.bind (·.crop) |>.getD {}
