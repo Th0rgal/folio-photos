@@ -1327,10 +1327,15 @@ def buildFrame (rt : Runtime.RuntimeState FolioState) (fonts : ExtraFonts)
           b ← drawText b rt.monoFont 10 (bodyX + advW + 12) (hy + 25) pal.fgSubtle countTxt "tnum"
 
       -- O(log N + visible) binary-search slice + directional thumbnail prefetch (`Orb #2905`)
-      let prefetchAbove : Int := if scrollDirY < 0 then 960 else 360
-      let prefetchBelow : Int := if scrollDirY > 0 then 960 else 540
-      let minTileBottomY : Int := scrollPx - prefetchAbove
-      let maxTileTopY : Int := scrollPx + bodyH + prefetchBelow
+      -- Idle (no direction) keeps 360 above / 540 below; lead/trail swap only while scrolling.
+      let (lookTop, lookBot) :=
+        if scrollDirY < 0 then directionalPrefetchWindow scrollPx bodyH true 960 540
+        else if scrollDirY > 0 then directionalPrefetchWindow scrollPx bodyH false 960 360
+        else directionalPrefetchWindow scrollPx bodyH false 540 360
+      let prefetchAbove : Int := scrollPx - lookTop
+      let prefetchBelow : Int := lookBot - scrollPx - bodyH
+      let minTileBottomY : Int := lookTop
+      let maxTileTopY : Int := lookBot
       let startIdx : Nat := firstVisibleTileIdx placedArr minTileBottomY
       let multiActive := !st.selection.selected.isEmpty
       let mut idx := startIdx

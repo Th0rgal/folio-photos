@@ -2,6 +2,7 @@ import FolioDesktop.Theme
 import FolioDesktop.State
 import FolioDesktop.GridLayout
 import LeanUI.Spec.SelectionSpec
+import LeanUI.Spec.VirtualMediaSpec
 /-!
 # FolioDesktop.Spec — Kernel-checked UI contracts (`0 import Lean`, `0 sorryAx`, `0 native_decide`)
 
@@ -259,27 +260,12 @@ theorem lru_touchOrInsert_bounded (lru : ImageLruSpec) (key : String)
         simp only [List.length_cons, List.length_reverse] at hlenRev ⊢
         omega
 
-private theorem firstVisibleTileIdxAux_bounds (tiles : Array PlacedTile) (minBottomY : Int)
-    (lo hi : Nat) (hle : lo ≤ hi) (hhi : hi ≤ tiles.size) :
-    lo ≤ firstVisibleTileIdxAux tiles minBottomY lo hi ∧
-    firstVisibleTileIdxAux tiles minBottomY lo hi ≤ hi := by
-  unfold firstVisibleTileIdxAux
-  split
-  · rename_i hlt
-    dsimp only
-    split
-    · have ih := firstVisibleTileIdxAux_bounds tiles minBottomY (lo + (hi - lo) / 2 + 1) hi (by omega) hhi
-      omega
-    · have ih := firstVisibleTileIdxAux_bounds tiles minBottomY lo (lo + (hi - lo) / 2) (by omega) (by omega)
-      omega
-  · omega
-termination_by hi - lo
-decreasing_by
-  all_goals omega
-
 theorem firstVisibleTileIdx_le_size (tiles : Array PlacedTile) (minBottomY : Int) :
-    firstVisibleTileIdx tiles minBottomY ≤ tiles.size :=
-  (firstVisibleTileIdxAux_bounds tiles minBottomY 0 tiles.size (Nat.zero_le _) (Nat.le_refl _)).2
+    firstVisibleTileIdx tiles minBottomY ≤ tiles.size := by
+  unfold firstVisibleTileIdx tileBottoms
+  simpa [Array.size_map] using
+    LeanUI.Spec.VirtualMediaSpec.firstVisibleByBottom_le_size
+      (tiles.map fun p => (p.y : Int) + (p.h : Int)) minBottomY
 
 theorem formatFileUriList_concrete_encoding :
     formatFileUriList [] = "" ∧
